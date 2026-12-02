@@ -29,6 +29,10 @@ entity columns are an ordered identity definition, not instructions to create
 one table per entity. `exchange_id` is an Arrow Int32 column, so the example
 also shows a numeric identity component.
 
+Creation commits an empty table; the first append is a separate commit. To keep
+an incomplete import out of readers' view, use the
+[complete snapshot publication guide](../guides/publish_complete_snapshot.md).
+
 ## 2. Append a Parquet segment
 
 The example opens the Parquet file lazily as a `RecordBatchReader` and passes

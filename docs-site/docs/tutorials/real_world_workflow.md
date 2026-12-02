@@ -36,6 +36,10 @@ Checking the path first avoids hiding permission errors, damaged metadata, or
 other failures from `TimeSeriesTable.open(...)`. An existing invalid table root
 should fail instead of being silently replaced.
 
+An existing table does not mean a previous import finished. This workflow makes
+each successful append visible separately. If readers need the entire dataset
+at once, [publish a complete snapshot](../guides/publish_complete_snapshot.md).
+
 ## Append the new files
 
 Append files in a stable order so job logs and table versions are predictable:
@@ -65,6 +69,10 @@ pairs inside one file raise `DuplicateIndexIntervalError` before commit.
     An overlap can mean a fully duplicated file or a file containing both old
     and new time windows. Skipping every overlap could silently discard new
     data. Inspect the input and resolve the overlap before continuing.
+
+For downloads containing unchanged rows, revisions, and new rows, follow
+[Reconcile overlapping downloads](../guides/reconcile_overlapping_downloads.md).
+It includes a runnable comparison, update, and append example.
 
 ## Verify the result
 

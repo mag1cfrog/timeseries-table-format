@@ -553,6 +553,8 @@ jobs:
           if not isinstance(result, pyarrow.Table) or result.to_pydict() != {"value": [1]}:
               raise SystemExit(f"unexpected SQL result: {result}")
           PY
+          python crates/timeseries-table-python/examples/reconcile_overlapping_download.py
+          python crates/timeseries-table-python/examples/publish_complete_snapshot.py
 
   test-linux-wheel:
     name: test Linux wheel (py${{ matrix.python-version }})

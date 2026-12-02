@@ -68,6 +68,8 @@ nav:
       - Add nullable columns: guides/add_nullable_columns.md
       - Update row values: guides/update_rows.md
       - Incremental ingestion: tutorials/real_world_workflow.md
+      - Reconcile overlapping downloads: guides/reconcile_overlapping_downloads.md
+      - Publish a complete snapshot: guides/publish_complete_snapshot.md
       - Register and join tables: tutorials/register_and_join.md
       - Parameterized queries: tutorials/parameterized_queries.md
       - Stream query results: guides/stream_query_results.md

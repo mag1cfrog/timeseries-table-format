@@ -15,6 +15,18 @@ Adds a nullable destination, captures the version before reading and computing v
 updates selected rows and checks the report and reopened SQL results. Run with
 `python crates/timeseries-table-python/examples/update_rows.py` from the repository root.
 
+## `reconcile_overlapping_download.py`
+
+Compares a daily-price download with stored rows, skips unchanged closes, updates revisions,
+and appends new keys. Replays the download to check that it makes no further changes. Run with
+`python crates/timeseries-table-python/examples/reconcile_overlapping_download.py` from the repository root.
+
+## `publish_complete_snapshot.py`
+
+Builds a table in a temporary sibling directory, validates its row count, and publishes it
+at a previously unused path. Reopens and queries the published table. Run with
+`python crates/timeseries-table-python/examples/publish_complete_snapshot.py` from the repository root.
+
 ## `create_append_sql.py`
 
 Creates a table in a temporary directory, writes a tiny Parquet file with
