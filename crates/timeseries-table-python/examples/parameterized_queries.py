@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
+
 import pyarrow as pa
 
 import timeseries_table_format as ttf
@@ -17,13 +19,20 @@ def run() -> list[pa.Table]:
         params={"a": 2, "b": "world"},
     )
 
-    return [out_positional, out_named]
+    out_temporal = sess.sql(
+        "select $day as day, $start as start",
+        params={
+            "day": date(2026, 10, 1),
+            "start": datetime(2026, 10, 1, 9, 30, tzinfo=timezone.utc),
+        },
+    )
+
+    return [out_positional, out_named, out_temporal]
 
 
 def main() -> None:
-    out_positional, out_named = run()
-    print(out_positional)
-    print(out_named)
+    for result in run():
+        print(result)
 
 
 if __name__ == "__main__":

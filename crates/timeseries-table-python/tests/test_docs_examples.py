@@ -191,8 +191,9 @@ def test_docs_example_parameterized_queries_runs():
     )
     outs = mod["run"]()
     assert isinstance(outs, list)
-    assert len(outs) == 2
+    assert len(outs) == 3
     assert all(isinstance(t, pa.Table) for t in outs)
+    assert outs[2].schema.types == [pa.date32(), pa.timestamp("us", "UTC")]
 
 
 def test_docs_example_add_nullable_columns_runs(tmp_path):

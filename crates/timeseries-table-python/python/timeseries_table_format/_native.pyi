@@ -306,7 +306,13 @@ class Session:
             - Named: pass a dict to bind `$name` placeholders (keys may optionally start with `$`).
               Example: `sess.sql("select * from t where x = $a", params={"a": 1})`
 
-            Supported Python value types: `None`, `bool`, `int` (i64 range), `float`, `str`, `bytes`.
+            Supported Python value types: `None`, `bool`, `int` (i64 range), `float`, `str`,
+            `bytes`, `datetime.date`, and `datetime.datetime`. Dates bind as Date32.
+            Datetimes bind as microsecond timestamps: naive values retain their wall time
+            without a timezone, and aware values are normalized to UTC. A non-None tzinfo
+            must supply a UTC offset. UTC conversion outside Python's date range raises
+            OverflowError. Bind a one-dimensional list or tuple as one array parameter
+            for `= ANY($symbols)`. All non-null elements must bind to the same Arrow type.
 
         Notes
         -----
@@ -329,7 +335,9 @@ class Session:
         query:
             SQL query string.
         params:
-            Optional query parameter values for DataFusion SQL placeholders.
+            Optional query parameter values for DataFusion SQL placeholders. Accepts the
+            same positional/named containers and value types as `sql`, including dates and
+            datetimes with the same timezone and precision rules.
 
         Notes
         -----

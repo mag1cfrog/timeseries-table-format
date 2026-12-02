@@ -17,7 +17,7 @@ mod _native {
     use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
     use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 
-    use chrono::{DateTime, Utc};
+    use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
     use datafusion::arrow::datatypes::DataType;
     use datafusion::arrow::datatypes::SchemaRef;
     use datafusion::arrow::error::ArrowError;
@@ -105,8 +105,62 @@ mod _native {
         }
     }
 
-    fn py_any_to_scalar_value(v: &Bound<'_, pyo3::types::PyAny>) -> PyResult<ScalarValue> {
-        use pyo3::types;
+    fn query_parameter_value(v: &Bound<'_, pyo3::types::PyAny>) -> PyResult<ScalarValue> {
+        use datafusion::arrow::array::new_empty_array;
+        use datafusion::common::utils::SingleRowListArrayBuilder;
+
+        if !v.is_instance_of::<PyList>() && !v.is_instance_of::<PyTuple>() {
+            return scalar_parameter_value(v);
+        }
+
+        let mut values = Vec::new();
+        let mut variable_width_bytes = 0_u64;
+        for item in v.try_iter()? {
+            if values.len() == i32::MAX as usize {
+                return Err(PyValueError::new_err(
+                    "list parameter exceeds Arrow's element limit",
+                ));
+            }
+            let value = scalar_parameter_value(&item?)?;
+            // Arrow Utf8 and Binary use signed 32-bit offsets into one values buffer.
+            variable_width_bytes += match &value {
+                ScalarValue::Utf8(Some(text)) => text.len() as u64,
+                ScalarValue::Binary(Some(bytes)) => bytes.len() as u64,
+                _ => 0,
+            };
+            if variable_width_bytes > i32::MAX as u64 {
+                return Err(PyValueError::new_err(
+                    "list parameter exceeds Arrow's byte limit",
+                ));
+            }
+            values.push(value);
+        }
+        let data_type = values
+            .iter()
+            .find(|value| !value.is_null())
+            .map(ScalarValue::data_type)
+            .unwrap_or(DataType::Null);
+        for value in &mut values {
+            if value.is_null() {
+                *value = ScalarValue::try_from(&data_type)
+                    .map_err(|err| datafusion_error_to_py(v.py(), err))?;
+            } else if value.data_type() != data_type {
+                return Err(PyTypeError::new_err(format!(
+                    "list parameter elements must have the same type: expected {data_type}, got {}",
+                    value.data_type()
+                )));
+            }
+        }
+        let array = if values.is_empty() {
+            new_empty_array(&data_type)
+        } else {
+            ScalarValue::iter_to_array(values).map_err(|err| datafusion_error_to_py(v.py(), err))?
+        };
+        Ok(SingleRowListArrayBuilder::new(array).build_list_scalar())
+    }
+
+    fn scalar_parameter_value(v: &Bound<'_, pyo3::types::PyAny>) -> PyResult<ScalarValue> {
+        use pyo3::types::{self, PyTzInfoAccess};
 
         if v.is_none() {
             return Ok(ScalarValue::Null);
@@ -140,8 +194,27 @@ mod _native {
             return Ok(ScalarValue::Binary(Some(b)));
         }
 
+        // datetime must precede date because Python's datetime subclasses date.
+        if let Ok(datetime) = v.cast::<types::PyDateTime>() {
+            let (micros, timezone) = if datetime.get_tzinfo().is_none() {
+                let value: NaiveDateTime = datetime.extract()?;
+                (value.and_utc().timestamp_micros(), None)
+            } else {
+                let value = datetime_to_utc(v, "datetime parameter")?;
+                (value.timestamp_micros(), Some("UTC".into()))
+            };
+            return Ok(ScalarValue::TimestampMicrosecond(Some(micros), timezone));
+        }
+
+        if v.is_instance_of::<types::PyDate>() {
+            let value: NaiveDate = v.extract()?;
+            let days =
+                value.num_days_from_ce() - DateTime::UNIX_EPOCH.date_naive().num_days_from_ce();
+            return Ok(ScalarValue::Date32(Some(days)));
+        }
+
         Err(PyTypeError::new_err(
-            "params values must be one of: None, bool, int (i64), float, str, bytes",
+            "params values must be one of: None, bool, int (i64), float, str, bytes, date, datetime (or a one-dimensional list/tuple of these scalars)",
         ))
     }
 
@@ -154,7 +227,7 @@ mod _native {
                     .map_err(|_| PyTypeError::new_err("params dict keys must be str"))?;
 
                 let key = key.strip_prefix('$').unwrap_or(key.as_str()).to_string();
-                let sv = py_any_to_scalar_value(&v)?;
+                let sv = query_parameter_value(&v)?;
                 out.push((key, sv));
             }
             return Ok(QueryParams::Named(out));
@@ -163,7 +236,7 @@ mod _native {
         if let Ok(l) = params.cast::<PyList>() {
             let mut out: Vec<ScalarValue> = Vec::with_capacity(l.len());
             for v in l.iter() {
-                out.push(py_any_to_scalar_value(&v)?);
+                out.push(query_parameter_value(&v)?);
             }
             return Ok(QueryParams::Positional(out));
         }
@@ -171,7 +244,7 @@ mod _native {
         if let Ok(t) = params.cast::<PyTuple>() {
             let mut out: Vec<ScalarValue> = Vec::with_capacity(t.len());
             for v in t.iter() {
-                out.push(py_any_to_scalar_value(&v)?);
+                out.push(query_parameter_value(&v)?);
             }
             return Ok(QueryParams::Positional(out));
         }
@@ -1023,7 +1096,13 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
         ///     - Named: pass a dict to bind `$name` placeholders (keys may optionally start with `$`).
         ///       Example: `sess.sql("select * from t where x = $a", params={"a": 1})`
         ///
-        ///     Supported Python value types: `None`, `bool`, `int` (i64 range), `float`, `str`, `bytes`.
+        ///     Supported Python value types: `None`, `bool`, `int` (i64 range), `float`, `str`,
+        ///     `bytes`, `datetime.date`, and `datetime.datetime`. Dates bind as Date32.
+        ///     Datetimes bind as microsecond timestamps: naive values retain their wall time
+        ///     without a timezone, and aware values are normalized to UTC. A non-None tzinfo
+        ///     must supply a UTC offset. UTC conversion outside Python's date range raises
+        ///     OverflowError. Bind a one-dimensional list or tuple as one array parameter
+        ///     for `= ANY($symbols)`. All non-null elements must bind to the same Arrow type.
         ///
         /// Notes
         /// -----
@@ -1039,6 +1118,8 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
         ///     If the SQL fails to plan or execute.
         /// TypeError, ValueError:
         ///     If `params` has an invalid shape or contains unsupported value types.
+        /// OverflowError:
+        ///     If normalizing an aware datetime exceeds Python's supported date range.
         #[pyo3(signature = (query, *, params=None))]
         fn sql(
             &self,
@@ -1253,7 +1334,13 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
         ///     - Named: pass a dict to bind `$name` placeholders (keys may optionally start with `$`).
         ///       Example: `sess.sql_reader("select * from t where x = $a", params={"a": 1})`
         ///
-        ///     Supported Python value types: `None`, `bool`, `int` (i64 range), `float`, `str`, `bytes`.
+        ///     Supported Python value types: `None`, `bool`, `int` (i64 range), `float`, `str`,
+        ///     `bytes`, `datetime.date`, and `datetime.datetime`. Dates bind as Date32.
+        ///     Datetimes bind as microsecond timestamps: naive values retain their wall time
+        ///     without a timezone, and aware values are normalized to UTC. A non-None tzinfo
+        ///     must supply a UTC offset. UTC conversion outside Python's date range raises
+        ///     OverflowError. Bind a one-dimensional list or tuple as one array parameter
+        ///     for `= ANY($symbols)`. All non-null elements must bind to the same Arrow type.
         ///
         /// Notes
         /// -----
@@ -1275,6 +1362,8 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
         ///     If the result schema cannot be exported via Arrow C Stream.
         /// TypeError, ValueError:
         ///     If `params` has an invalid shape or contains unsupported value types.
+        /// OverflowError:
+        ///     If normalizing an aware datetime exceeds Python's supported date range.
         #[pyo3(signature = (query, *, params=None))]
         fn sql_reader(
             &self,
@@ -1765,12 +1854,12 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             .transpose()
     }
 
-    fn datetime_to_utc(value: &Bound<'_, PyAny>) -> PyResult<DateTime<Utc>> {
+    fn datetime_to_utc(value: &Bound<'_, PyAny>, argument: &str) -> PyResult<DateTime<Utc>> {
         let value = value.cast::<PyDateTime>()?;
         if value.call_method0("utcoffset")?.is_none() {
-            return Err(PyTypeError::new_err(
-                "older_than must be a timezone-aware datetime",
-            ));
+            return Err(PyTypeError::new_err(format!(
+                "{argument} must be a timezone-aware datetime"
+            )));
         }
         let utc = Utc.into_pyobject(value.py())?;
         value.call_method1("astimezone", (utc,))?.extract()
@@ -2393,7 +2482,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             older_than: &Bound<'_, PyAny>,
             apply: bool,
         ) -> PyResult<VacuumReport> {
-            let older_than = datetime_to_utc(older_than)?;
+            let older_than = datetime_to_utc(older_than, "older_than")?;
             let rt = tokio_runner::global_runtime()?;
             let table_root_for_err = self.table_root.clone();
             let entity_columns_for_err = self.inner.index_spec().entity_columns.clone();
