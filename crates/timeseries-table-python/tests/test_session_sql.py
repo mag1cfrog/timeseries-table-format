@@ -54,7 +54,7 @@ def test_session_sql_params_dict_key_must_be_str():
     [
         [{"x": 1}],
         [pa.scalar(1)],
-        [datetime.datetime.now()],
+        [datetime.time(12, 0)],
     ],
 )
 def test_session_sql_bad_params_value_type(params):
