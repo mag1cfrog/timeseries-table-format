@@ -940,6 +940,24 @@ fn total_rows(batches: &[RecordBatch]) -> usize {
     batches.iter().map(RecordBatch::num_rows).sum()
 }
 
+#[tokio::test]
+async fn scans_preserve_special_characters_in_table_paths() -> TestResult {
+    let tmp = TempDir::new()?;
+    for name in ["RUNNER~1", "literal%7E", "with space", "with#hash"] {
+        let location = TableLocation::local(tmp.path().join(name));
+        let mut table = TimeSeriesTable::create(location.clone(), make_table_meta(false)?).await?;
+        let expected = make_append_batch(&[(0, "ACME", 42.0)])?;
+        table.append(expected.clone()).await?;
+        let table = TimeSeriesTable::open(location).await?;
+        let ctx = SessionContext::new();
+        register_provider(&ctx, Arc::new(table))?;
+        let batches = collect_batches(&ctx, "SELECT * FROM t").await?;
+        let actual = arrow::compute::concat_batches(&expected.schema(), &batches)?;
+        assert_eq!(actual, expected, "table path: {name}");
+    }
+    Ok(())
+}
+
 fn explain_plan_text(batches: &[RecordBatch]) -> Result<String, Box<dyn std::error::Error>> {
     let mut out = Vec::new();
     for batch in batches {

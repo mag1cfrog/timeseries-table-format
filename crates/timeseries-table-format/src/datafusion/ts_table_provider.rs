@@ -460,7 +460,14 @@ impl TableProvider for TsTableProvider {
                 .location()
                 .object_store_path(Path::new(&seg.path))
                 .map_err(df_external)?;
-            let pf = PartitionedFile::new(location.as_ref(), file_size);
+            // Preserve the filesystem path; the string constructor percent-encodes it.
+            let pf = PartitionedFile::new_from_meta(object_store::ObjectMeta {
+                location,
+                last_modified: chrono::DateTime::UNIX_EPOCH,
+                size: file_size,
+                e_tag: None,
+                version: None,
+            });
 
             builder = builder.with_file(pf);
         }

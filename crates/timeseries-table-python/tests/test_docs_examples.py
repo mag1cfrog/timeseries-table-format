@@ -12,12 +12,15 @@ import timeseries_table_format as ttf
 EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
 
 
-def test_docs_example_reconcile_download_runs(tmp_path):
+@pytest.mark.parametrize("directory", ["plain", "RUNNER~1"])
+def test_docs_example_reconcile_download_runs(tmp_path, directory):
     mod = runpy.run_path(
         str(EXAMPLES_DIR / "reconcile_overlapping_download.py"),
         run_name="__doc_example__",
     )
-    out = mod["run"](base_dir=tmp_path)
+    base_dir = tmp_path / directory
+    base_dir.mkdir()
+    out = mod["run"](base_dir=base_dir)
     assert out.select(["symbol", "adjustment", "close"]).to_pydict() == {
         "symbol": ["ACME", "ACME", "ACME"],
         "adjustment": ["all", "raw", "raw"],
@@ -82,15 +85,16 @@ def test_reconcile_compares_nulls_and_recovers_after_update(tmp_path):
     ].to_pylist() == [91.0, 101.0, 102.0, 103.0]
 
 
-def test_docs_example_publish_snapshot_runs(tmp_path):
+@pytest.mark.parametrize("directory", ["readings", "RUNNER~1"])
+def test_docs_example_publish_snapshot_runs(tmp_path, directory):
     mod = runpy.run_path(str(EXAMPLES_DIR / "publish_complete_snapshot.py"))
-    out = mod["run"](table_root=tmp_path / "readings")
+    out = mod["run"](table_root=tmp_path / directory)
     assert out.to_pydict() == {
         "tick": [0, 1, 2],
         "device": ["A", "A", "A"],
         "reading": [1.0, 2.0, 3.0],
     }
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["readings"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [directory]
 
 
 @pytest.mark.parametrize("failure", ["source", "validation", "rename"])
