@@ -130,7 +130,7 @@ def test_multi_entity_optimize_preserves_queries_across_reopen(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("unit", "first_tick", "sql_timestamp", "expected_interval"),
+    ("unit", "first_tick", "sql_timestamp_function", "expected_interval"),
     [
         (
             "ms",
@@ -153,7 +153,7 @@ def test_multi_entity_optimize_preserves_queries_across_reopen(tmp_path):
     ],
 )
 def test_subsecond_fills_preserve_entity_intervals_across_reopen(
-    tmp_path, unit, first_tick, sql_timestamp, expected_interval
+    tmp_path, unit, first_tick, sql_timestamp_function, expected_interval
 ):
     root = str(tmp_path / "fills")
     table = ttf.TimeSeriesTable.create(
@@ -190,8 +190,8 @@ def test_subsecond_fills_preserve_entity_intervals_across_reopen(
     session.register_tstable("fills", root)
     for start, symbols in [(first_tick, ["QQQ", "SPY"]), (first_tick + 1, ["SPY"])]:
         rows = session.sql(
-            f"SELECT ts, symbol FROM fills WHERE ts >= {sql_timestamp}($1) "
-            f"AND ts < {sql_timestamp}($2) ORDER BY symbol",
+            f"SELECT ts, symbol FROM fills WHERE ts >= {sql_timestamp_function}($1) "
+            f"AND ts < {sql_timestamp_function}($2) ORDER BY symbol",
             params=[start, start + 1],
         )
         assert rows["symbol"].to_pylist() == symbols
