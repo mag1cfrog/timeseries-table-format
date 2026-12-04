@@ -567,6 +567,9 @@ mod tests {
     #[test]
     fn all_time_index_granularity_variants_roundtrip() {
         let granularities = vec![
+            TimeIndexGranularity::Nanoseconds(3),
+            TimeIndexGranularity::Microseconds(10),
+            TimeIndexGranularity::Milliseconds(25),
             TimeIndexGranularity::Seconds(15),
             TimeIndexGranularity::Minutes(5),
             TimeIndexGranularity::Hours(24),

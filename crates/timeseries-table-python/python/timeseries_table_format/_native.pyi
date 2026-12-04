@@ -386,7 +386,7 @@ class TimeSeriesTable:
         index_type:
             One of `"timestamp"`, `"int64"`, or `"uint64"`.
         index_granularity:
-            Timestamp interval string such as `"1h"`, or a positive integer for `"int64"`
+            Timestamp interval string such as `"1us"` or `"1h"`, or a positive integer for `"int64"`
             and `"uint64"` indexes.
         entity_columns:
             Ordered column names that define independent identities within the table. One

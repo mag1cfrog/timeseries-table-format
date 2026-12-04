@@ -30,6 +30,7 @@ pub fn reset_rebuild_table_state_count() {
 
 use crate::{
     metadata::{
+        protocol::SUBSECOND_TIME_GRANULARITY_FEATURE,
         schema_compat::{ensure_entity_identity_matches_schema, ensure_index_spec_matches_schema},
         segments::sort_segment_meta_by_index,
     },
@@ -141,6 +142,7 @@ impl TransactionLogStore {
                 });
             }
 
+            let mut commit_has_subsecond_coverage = false;
             for action in commit.actions {
                 observe(v, &action);
                 match action {
@@ -166,23 +168,26 @@ impl TransactionLogStore {
                         validate_persisted_storage_path(&path, "segment path")?;
                         segments.remove(&path);
                     }
-                    LogAction::UpdateTableMeta(delta) => {
+                    LogAction::UpdateTableMeta(replacement_meta) => {
+                        replacement_meta
+                            .ensure_read_compatible()
+                            .map_err(CommitError::from)?;
                         if let Some(previous) = &table_meta {
                             previous
-                                .ensure_valid_protocol_transition_to(&delta)
+                                .ensure_valid_protocol_transition_to(&replacement_meta)
                                 .map_err(CommitError::from)?;
                             previous
-                                .ensure_valid_schema_transition_to(&delta)
+                                .ensure_valid_schema_transition_to(&replacement_meta)
                                 .map_err(CommitError::from)?;
                         }
-                        // Full replacement of TableMeta.
-                        table_meta = Some(delta);
+                        table_meta = Some(replacement_meta);
                     }
                     LogAction::UpdateTableCoverage {
                         index_kind,
                         coverage_path,
                     } => {
                         validate_persisted_storage_path(&coverage_path, "table coverage path")?;
+                        commit_has_subsecond_coverage |= index_kind.uses_subsecond_unit();
                         table_coverage = Some(TableCoveragePointer {
                             index_kind,
                             coverage_path,
@@ -191,15 +196,21 @@ impl TransactionLogStore {
                     }
                 }
             }
+            // The feature declaration can follow the coverage pointer in the same commit.
+            if commit_has_subsecond_coverage
+                && !table_meta.as_ref().is_some_and(|meta| {
+                    meta.required_reader_features()
+                        .contains(SUBSECOND_TIME_GRANULARITY_FEATURE)
+                })
+            {
+                return Err(TableProtocolError::MissingSubsecondTimeGranularityFeature.into());
+            }
         }
 
         let table_meta = table_meta.ok_or_else(|| CommitError::MissingTableMetadata {
             current_version,
             backtrace: snafu::Backtrace::capture(),
         })?;
-        table_meta
-            .ensure_read_compatible()
-            .map_err(CommitError::from)?;
 
         if let TableKind::TimeSeries(index) = &table_meta.kind {
             index
@@ -431,6 +442,34 @@ mod tests {
         let mut expected = ordered.clone();
         expected.sort();
         assert_eq!(ordered, expected);
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_subsecond_feature_declared_after_first_use() -> TestResult {
+        let (_tmp, store) = create_test_log_store();
+        let declared = TableMeta::new_time_series(IndexSpec {
+            column: "ts".into(),
+            entity_columns: vec![],
+            kind: IndexKind::Timestamp {
+                index_granularity: TimeIndexGranularity::Nanoseconds(1),
+                timezone: None,
+            },
+        });
+        let mut undeclared = declared.clone();
+        undeclared.required_reader_features.clear();
+        let first = store
+            .commit_with_expected_version(0, vec![LogAction::UpdateTableMeta(undeclared)])
+            .await?;
+        store
+            .commit_with_expected_version(first, vec![LogAction::UpdateTableMeta(declared)])
+            .await?;
+        assert!(matches!(
+            store.rebuild_table_state().await,
+            Err(CommitError::Protocol {
+                source: crate::metadata::protocol::TableProtocolError::MissingSubsecondTimeGranularityFeature, ..
+            })
+        ));
+        Ok(())
     }
 
     #[tokio::test]

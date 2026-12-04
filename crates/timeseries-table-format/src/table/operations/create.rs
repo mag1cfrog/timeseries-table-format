@@ -249,6 +249,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_checks_subsecond_width_against_explicit_schema() -> TestResult {
+        use crate::metadata::index::{IndexKind, TimeIndexGranularity};
+        let baseline = make_basic_table_meta();
+        let TableKind::TimeSeries(mut index) = baseline.kind else {
+            unreachable!()
+        };
+        let schema = baseline.logical_schema.unwrap(); // The index column uses milliseconds.
+        for (micros, valid) in [(1_000, true), (999, false)] {
+            let tmp = TempDir::new()?;
+            let location = TableLocation::local(tmp.path());
+            index.kind = IndexKind::Timestamp {
+                index_granularity: TimeIndexGranularity::Microseconds(micros),
+                timezone: None,
+            };
+            let meta = TableMeta::new_time_series_with_schema(index.clone(), schema.clone());
+            let result = TimeSeriesTable::create(location, meta).await;
+            if valid {
+                result?;
+            } else {
+                assert!(matches!(result, Err(TableError::Create {
+                    source: CreateTableError::SchemaValidation { source, .. }
+                }) if matches!(*source, SchemaCompatibilityError::IndexGranularityTooFine { .. })));
+                assert!(!tmp.path().join(layout::log_rel_dir()).exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn create_rejects_invalid_metadata_without_writing_log() -> TestResult {
         let tmp = TempDir::new()?;
         let location = TableLocation::local(tmp.path());

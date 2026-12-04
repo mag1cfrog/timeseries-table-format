@@ -127,3 +127,98 @@ def test_multi_entity_optimize_preserves_queries_across_reopen(tmp_path):
     assert no_op.rows_written == 0
     assert no_op.no_op is True
     assert reopened.version() == 5
+
+
+@pytest.mark.parametrize(
+    ("unit", "first_tick", "sql_timestamp_function", "expected_interval"),
+    [
+        (
+            "ms",
+            1_519_681_801_001,
+            "to_timestamp_millis",
+            "[2018-02-26T21:50:01.001Z, 2018-02-26T21:50:01.002Z)",
+        ),
+        (
+            "us",
+            1_519_681_801_000_001,
+            "to_timestamp_micros",
+            "[2018-02-26T21:50:01.000001Z, 2018-02-26T21:50:01.000002Z)",
+        ),
+        (
+            "ns",
+            1_519_681_801_000_000_001,
+            "to_timestamp_nanos",
+            "[2018-02-26T21:50:01.000000001Z, 2018-02-26T21:50:01.000000002Z)",
+        ),
+    ],
+)
+def test_subsecond_fills_preserve_entity_intervals_across_reopen(
+    tmp_path, unit, first_tick, sql_timestamp_function, expected_interval
+):
+    root = str(tmp_path / "fills")
+    table = ttf.TimeSeriesTable.create(
+        table_root=root,
+        index_column="ts",
+        index_type="timestamp",
+        index_granularity=f"1{unit}",
+        entity_columns=["symbol"],
+    )
+    fills = pa.table(
+        {
+            "ts": pa.array(
+                [first_tick, first_tick + 1, first_tick], type=pa.timestamp(unit)
+            ),
+            "symbol": ["SPY", "SPY", "QQQ"],
+        }
+    )
+    with pytest.raises(ttf.DuplicateIndexIntervalError) as duplicate:
+        table.append(fills.take([0, 0]))
+    assert duplicate.value.example_identity == {"symbol": "SPY"}
+    assert duplicate.value.example_index_interval == expected_interval
+
+    table.append(fills.slice(0, 2))
+    reopened = ttf.TimeSeriesTable.open(root)
+    version = reopened.version()
+    with pytest.raises(ttf.IndexIntervalOverlapError) as overlap:
+        reopened.append(fills.slice(0, 1))
+    assert overlap.value.example_identity == {"symbol": "SPY"}
+    assert overlap.value.example_index_interval == expected_interval
+    assert reopened.version() == version
+    reopened.append(fills.slice(2, 1))
+
+    session = ttf.Session()
+    session.register_tstable("fills", root)
+    for start, symbols in [(first_tick, ["QQQ", "SPY"]), (first_tick + 1, ["SPY"])]:
+        rows = session.sql(
+            f"SELECT ts, symbol FROM fills WHERE ts >= {sql_timestamp_function}($1) "
+            f"AND ts < {sql_timestamp_function}($2) ORDER BY symbol",
+            params=[start, start + 1],
+        )
+        assert rows["symbol"].to_pylist() == symbols
+        assert rows["ts"].type == pa.timestamp(unit)
+        assert rows["ts"].cast(pa.int64()).to_pylist() == [start] * len(symbols)
+
+
+def test_distinct_fill_times_conflict_in_the_same_entity_interval(tmp_path):
+    table = ttf.TimeSeriesTable.create(
+        table_root=str(tmp_path / "fills"),
+        index_column="ts",
+        index_type="timestamp",
+        index_granularity="1500ns",
+        entity_columns=["symbol"],
+    )
+    fills = pa.table(
+        {"ts": pa.array([0, 1, 2], type=pa.timestamp("us")), "symbol": ["SPY"] * 3}
+    )
+    with pytest.raises(ttf.DuplicateIndexIntervalError):
+        table.append(fills.slice(0, 2))
+
+    first = table.append(fills.slice(0, 1))
+    with pytest.raises(ttf.IndexIntervalOverlapError) as overlap:
+        table.append(fills.slice(1, 1))
+    assert overlap.value.example_index_interval == (
+        "[1970-01-01T00:00:00Z, 1970-01-01T00:00:00.000001500Z)"
+    )
+    assert (
+        table.append(fills.slice(2, 1)).committed_version == first.committed_version + 1
+    )

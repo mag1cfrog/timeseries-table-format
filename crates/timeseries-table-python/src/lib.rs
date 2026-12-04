@@ -1892,7 +1892,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// index_type:
         ///     One of `"timestamp"`, `"int64"`, or `"uint64"`.
         /// index_granularity:
-        ///     Timestamp interval string such as `"1h"`, or a positive Python integer for
+        ///     Timestamp interval string such as `"1us"` or `"1h"`, or a positive Python integer for
         ///     `"int64"` and `"uint64"` indexes.
         /// entity_columns:
         ///     Column names that define ordered entity identities for this table. Segments may
@@ -1945,29 +1945,14 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
             let kind = match index_type.as_str() {
                 "timestamp" => {
-                    if !index_granularity.is_instance_of::<pyo3::types::PyString>() {
-                        return Err(invalid(
-                            "index_granularity",
-                            "must be a string using s, m, h, or d units for timestamp indexes"
-                                .to_string(),
-                        ));
-                    }
                     let value = index_granularity.extract::<String>().map_err(|_| {
                         invalid(
                             "index_granularity",
-                            "must be a string using s, m, h, or d units for timestamp indexes"
-                                .to_string(),
+                            "must be a time interval string such as '1us'".into(),
                         )
                     })?;
                     let index_granularity = TimeIndexGranularity::parse(&value)
-                        .map_err(|error| {
-                            invalid(
-                                "index_granularity",
-                                format!(
-                                    "must be a string using s, m, h, or d units for timestamp indexes: {error}"
-                                ),
-                            )
-                        })?;
+                        .map_err(|error| invalid("index_granularity", error.to_string()))?;
                     IndexKind::Timestamp {
                         index_granularity,
                         timezone,
@@ -2143,7 +2128,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         ///     }
         ///     ```
         fn index_spec<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-            use timeseries_table_format::transaction_log::{IndexKind, TimeIndexGranularity};
+            use timeseries_table_format::transaction_log::IndexKind;
 
             let spec = self.inner.index_spec();
             let d = PyDict::new(py);
@@ -2155,13 +2140,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                     index_granularity,
                     timezone,
                 } => {
-                    let index_granularity = match index_granularity {
-                        TimeIndexGranularity::Seconds(n) => format!("{n}s"),
-                        TimeIndexGranularity::Minutes(n) => format!("{n}m"),
-                        TimeIndexGranularity::Hours(n) => format!("{n}h"),
-                        TimeIndexGranularity::Days(n) => format!("{n}d"),
-                    };
-                    d.set_item("index_granularity", index_granularity)?;
+                    d.set_item("index_granularity", index_granularity.to_string())?;
                     d.set_item("timezone", timezone.clone())?;
                 }
                 IndexKind::Int64 { index_granularity }

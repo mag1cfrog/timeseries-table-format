@@ -1440,7 +1440,7 @@ fn cli_invalid_timestamp_granularity_reports_user_friendly_error()
         "unexpected stderr: {stderr}"
     );
     assert!(
-        stderr.contains("expected s|m|h|d"),
+        stderr.contains("expected ns|us|ms|s|m|h|d"),
         "unexpected stderr: {stderr}"
     );
     assert!(!table_root.exists());

@@ -23,7 +23,7 @@ pub enum ParseTimeIndexGranularityError {
 
     /// The spec did not include a required unit suffix.
     #[snafu(display(
-        "time index granularity '{spec}' is missing a unit suffix (expected s|m|h|d)"
+        "time index granularity '{spec}' is missing a unit suffix (expected ns|us|ms|s|m|h|d)"
     ))]
     MissingUnit {
         /// The original spec string.
@@ -59,7 +59,7 @@ pub enum ParseTimeIndexGranularityError {
 
     /// The spec used an unsupported unit suffix.
     #[snafu(display(
-        "unknown time index granularity unit '{unit}' in '{spec}' (expected s|m|h|d)"
+        "unknown time index granularity unit '{unit}' in '{spec}' (expected ns|us|ms|s|m|h|d)"
     ))]
     UnknownUnit {
         /// The original spec string.
@@ -83,6 +83,12 @@ pub enum TimeIndexGranularity {
     Hours(u32),
     /// A fixed number of days.
     Days(u32),
+    /// A fixed number of nanoseconds.
+    Nanoseconds(u32),
+    /// A fixed number of microseconds.
+    Microseconds(u32),
+    /// A fixed number of milliseconds.
+    Milliseconds(u32),
 }
 
 impl FromStr for TimeIndexGranularity {
@@ -149,6 +155,9 @@ impl FromStr for TimeIndexGranularity {
         let unit = unit_str.to_ascii_lowercase();
 
         match unit.as_str() {
+            "ns" | "nanos" | "nanosecond" | "nanoseconds" => Ok(Self::Nanoseconds(v)),
+            "us" | "micros" | "microsecond" | "microseconds" => Ok(Self::Microseconds(v)),
+            "ms" | "millis" | "millisecond" | "milliseconds" => Ok(Self::Milliseconds(v)),
             "s" | "sec" | "secs" | "second" | "seconds" => Ok(TimeIndexGranularity::Seconds(v)),
             "m" | "min" | "mins" | "minute" | "minutes" => Ok(TimeIndexGranularity::Minutes(v)),
             "h" | "hr" | "hrs" | "hour" | "hours" => Ok(TimeIndexGranularity::Hours(v)),
@@ -161,7 +170,35 @@ impl FromStr for TimeIndexGranularity {
     }
 }
 
+impl fmt::Display for TimeIndexGranularity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (n, unit) = match self {
+            Self::Nanoseconds(n) => (n, "ns"),
+            Self::Microseconds(n) => (n, "us"),
+            Self::Milliseconds(n) => (n, "ms"),
+            Self::Seconds(n) => (n, "s"),
+            Self::Minutes(n) => (n, "m"),
+            Self::Hours(n) => (n, "h"),
+            Self::Days(n) => (n, "d"),
+        };
+        write!(f, "{n}{unit}")
+    }
+}
+
 impl TimeIndexGranularity {
+    pub(crate) fn width_nanos(&self) -> i128 {
+        let (n, nanos_per_unit) = match self {
+            Self::Nanoseconds(n) => (n, 1),
+            Self::Microseconds(n) => (n, 1_000),
+            Self::Milliseconds(n) => (n, 1_000_000),
+            Self::Seconds(n) => (n, 1_000_000_000),
+            Self::Minutes(n) => (n, 60 * 1_000_000_000),
+            Self::Hours(n) => (n, 3_600 * 1_000_000_000),
+            Self::Days(n) => (n, 86_400 * 1_000_000_000),
+        };
+        i128::from(*n) * nanos_per_unit
+    }
+
     /// Parse a human-friendly time index granularity (e.g. `1h`, `15m`, `30s`, `2d`).
     ///
     /// This is a convenience wrapper around `str::parse` for [`TimeIndexGranularity`], and
@@ -250,6 +287,18 @@ pub enum IndexKind {
 }
 
 impl IndexKind {
+    pub(crate) fn uses_subsecond_unit(&self) -> bool {
+        matches!(
+            self,
+            Self::Timestamp {
+                index_granularity: TimeIndexGranularity::Milliseconds(_)
+                    | TimeIndexGranularity::Microseconds(_)
+                    | TimeIndexGranularity::Nanoseconds(_),
+                ..
+            }
+        )
+    }
+
     /// Stable user-facing domain name.
     pub fn name(&self) -> &'static str {
         match self {
@@ -264,16 +313,9 @@ impl IndexKind {
         if let Self::Timestamp {
             index_granularity, ..
         } = self
+            && index_granularity.width_nanos() == 0
         {
-            let width = match index_granularity {
-                TimeIndexGranularity::Seconds(width)
-                | TimeIndexGranularity::Minutes(width)
-                | TimeIndexGranularity::Hours(width)
-                | TimeIndexGranularity::Days(width) => *width,
-            };
-            if width == 0 {
-                return Err(IndexSpecError::ZeroTimeIndexGranularity);
-            }
+            return Err(IndexSpecError::ZeroTimeIndexGranularity);
         }
         Ok(())
     }
@@ -637,6 +679,9 @@ mod tests {
     #[test]
     fn time_index_granularity_parse_accepts_basic_units() {
         let cases = [
+            ("1ns", TimeIndexGranularity::Nanoseconds(1)),
+            ("2us", TimeIndexGranularity::Microseconds(2)),
+            ("3ms", TimeIndexGranularity::Milliseconds(3)),
             ("1s", TimeIndexGranularity::Seconds(1)),
             ("2m", TimeIndexGranularity::Minutes(2)),
             ("3h", TimeIndexGranularity::Hours(3)),
@@ -651,6 +696,9 @@ mod tests {
     #[test]
     fn time_index_granularity_parse_accepts_aliases_case_and_whitespace() {
         let cases = [
+            ("1millis", TimeIndexGranularity::Milliseconds(1)),
+            ("2micros", TimeIndexGranularity::Microseconds(2)),
+            ("3nanos", TimeIndexGranularity::Nanoseconds(3)),
             ("1sec", TimeIndexGranularity::Seconds(1)),
             ("1secs", TimeIndexGranularity::Seconds(1)),
             ("1second", TimeIndexGranularity::Seconds(1)),
@@ -751,7 +799,7 @@ mod tests {
 
     #[test]
     fn time_index_granularity_parse_rejects_unknown_units() {
-        let cases = ["1w", "1ms", "1mo", "10msec"];
+        let cases = ["1w", "1mss", "1mo", "10msec"];
         for input in cases {
             let err = input.parse::<TimeIndexGranularity>().unwrap_err();
             assert!(

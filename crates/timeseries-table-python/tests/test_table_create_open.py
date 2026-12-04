@@ -1,6 +1,7 @@
 import inspect
 from typing import Any, cast
 
+import pyarrow as pa
 import pytest
 import timeseries_table_format as ttf
 
@@ -20,6 +21,40 @@ def test_create_then_open(tmp_path):
 
     t2 = ttf.TimeSeriesTable.open(str(root))
     assert isinstance(t2, ttf.TimeSeriesTable)
+
+
+@pytest.mark.parametrize(
+    ("unit", "canonical"), [("millis", "ms"), ("micros", "us"), ("nanos", "ns")]
+)
+def test_subsecond_granularity_survives_reopen(tmp_path, unit, canonical):
+    root = str(tmp_path / "table")
+    ttf.TimeSeriesTable.create(
+        table_root=root,
+        index_column="ts",
+        index_type="timestamp",
+        index_granularity=f"1{unit}",
+    )
+    assert (
+        ttf.TimeSeriesTable.open(root).index_spec()["index_granularity"]
+        == f"1{canonical}"
+    )
+
+
+def test_first_append_checks_timestamp_precision_before_adopting_schema(tmp_path):
+    table = ttf.TimeSeriesTable.create(
+        table_root=str(tmp_path / "table"),
+        index_column="ts",
+        index_type="timestamp",
+        index_granularity="1000ns",
+    )
+    version = table.version()
+    with pytest.raises(
+        ttf.SchemaMismatchError, match=r"1000ns is finer than timestamp\[ms\]"
+    ):
+        table.append(pa.table({"ts": pa.array([1], type=pa.timestamp("ms"))}))
+    assert table.version() == version
+    table.append(pa.table({"ts": pa.array([1], type=pa.timestamp("us"))}))
+    assert table.version() == version + 1
 
 
 def test_open_error_includes_root_in_message(tmp_path):
@@ -152,8 +187,6 @@ def test_create_rejects_invalid_index_options_before_io(
 @pytest.mark.parametrize(
     ("index_type", "index_granularity"),
     [
-        ("timestamp", None),
-        ("timestamp", "1"),
         ("int64", None),
         ("int64", True),
         ("int64", 0),
@@ -169,7 +202,7 @@ def test_create_rejects_invalid_index_options_before_io(
         ("uint64", "1"),
     ],
 )
-def test_create_rejects_invalid_index_granularity_before_io(
+def test_create_rejects_invalid_integer_granularity_before_io(
     tmp_path, index_type, index_granularity
 ):
     root = tmp_path / "table"
@@ -182,12 +215,31 @@ def test_create_rejects_invalid_index_granularity_before_io(
             index_granularity=index_granularity,
         )
 
-    required_form = (
-        "string using s, m, h, or d units"
-        if index_type == "timestamp"
-        else "Python int in 1..="
-    )
-    assert required_form in str(excinfo.value)
+    assert "Python int in 1..=" in str(excinfo.value)
+    assert not root.exists()
+
+
+@pytest.mark.parametrize(
+    ("granularity", "reason"),
+    [
+        (None, "must be a time interval string"),
+        (b"1ns", "must be a time interval string"),
+        ("1", "time index granularity '1' is missing a unit suffix"),
+        ("1xs", "unknown time index granularity unit 'xs' in '1xs'"),
+    ],
+)
+def test_create_reports_timestamp_granularity_error_before_io(
+    tmp_path, granularity, reason
+):
+    root = tmp_path / "table"
+    with pytest.raises(ttf.TimeseriesTableError, match="index_granularity") as excinfo:
+        ttf.TimeSeriesTable.create(
+            table_root=str(root),
+            index_column="ts",
+            index_type="timestamp",
+            index_granularity=granularity,
+        )
+    assert f"(table_root={root}): {reason}" in str(excinfo.value)
     assert not root.exists()
 
 

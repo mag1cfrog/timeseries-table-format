@@ -120,7 +120,7 @@ enum Command {
         #[arg(long = "index-type", value_enum)]
         index_type: IndexTypeArg,
 
-        /// Time interval for timestamp, or positive integer for int64 and uint64
+        /// Time interval for timestamp (ns, us, ms, s, m, h, d), or positive integer for int64 and uint64
         #[arg(long = "index-granularity", allow_hyphen_values = true)]
         index_granularity: String,
 

@@ -211,24 +211,17 @@ fn hash_time_index_granularity(
     hasher: &mut blake3::Hasher,
     index_granularity: &TimeIndexGranularity,
 ) {
-    match index_granularity {
-        TimeIndexGranularity::Seconds(n) => {
-            hasher.update(b"S");
-            hasher.update(&n.to_le_bytes());
-        }
-        TimeIndexGranularity::Minutes(n) => {
-            hasher.update(b"M");
-            hasher.update(&n.to_le_bytes());
-        }
-        TimeIndexGranularity::Hours(n) => {
-            hasher.update(b"H");
-            hasher.update(&n.to_le_bytes());
-        }
-        TimeIndexGranularity::Days(n) => {
-            hasher.update(b"D");
-            hasher.update(&n.to_le_bytes());
-        }
-    }
+    let (tag, n): (&[u8], _) = match index_granularity {
+        TimeIndexGranularity::Nanoseconds(n) => (b"ns", n),
+        TimeIndexGranularity::Microseconds(n) => (b"us", n),
+        TimeIndexGranularity::Milliseconds(n) => (b"ms", n),
+        TimeIndexGranularity::Seconds(n) => (b"S", n),
+        TimeIndexGranularity::Minutes(n) => (b"M", n),
+        TimeIndexGranularity::Hours(n) => (b"H", n),
+        TimeIndexGranularity::Days(n) => (b"D", n),
+    };
+    hasher.update(tag);
+    hasher.update(&n.to_le_bytes());
 }
 
 /// Deterministically derive a safe content id for segment coverage.
@@ -333,6 +326,24 @@ mod tests {
         assert!(id1.starts_with("segcov-"));
         assert_eq!(id1.len(), "segcov-".len() + 32, "prefix + 32 hex chars");
         validate_coverage_id(&id1).expect("derived id should be valid");
+    }
+
+    #[test]
+    fn subsecond_units_have_distinct_coverage_ids() {
+        let ids = [
+            TimeIndexGranularity::Nanoseconds(1),
+            TimeIndexGranularity::Microseconds(1),
+            TimeIndexGranularity::Milliseconds(1),
+            TimeIndexGranularity::Seconds(1),
+            TimeIndexGranularity::Minutes(1),
+            TimeIndexGranularity::Hours(1),
+            TimeIndexGranularity::Days(1),
+        ]
+        .map(|unit| segment_coverage_id_v2(&timestamp_index("ts", unit), b"bytes"));
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            ids.len()
+        );
     }
 
     #[test]

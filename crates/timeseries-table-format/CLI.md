@@ -88,7 +88,7 @@ tstable create \
 
 | Index type | `--index-granularity` value | Optional |
 |------------|-------------------------------|----------|
-| `timestamp` | Time interval using `s`, `m`, `h`, or `d` units | `--timezone` |
+| `timestamp` | Time interval using `ns`, `us`, `ms`, `s`, `m`, `h`, or `d` | `--timezone` |
 | `int64` | Positive integer in index-value units | None |
 | `uint64` | Positive integer in index-value units | None |
 

@@ -26,8 +26,11 @@ Every `UpdateTableMeta` replacement contains this compatibility header:
 ```
 
 All three fields are required. Feature lists cannot be null, and an empty list means that only
-baseline protocol-7 behavior is required. New tables without schema or field metadata start with
-both lists empty. Creating a table with an annotated schema declares `schema_metadata` in both lists.
+baseline protocol-7 behavior is required. Creating a table with an annotated schema declares
+`schema_metadata` in both lists. A timestamp index declared in milliseconds, microseconds, or
+nanoseconds adds `subsecond_time_granularity` to the reader list at creation, even if a schema
+has yet to be supplied. The unit stored in the log determines the requirement, so `1000ms`
+requires the feature and `1s` uses the baseline format.
 
 ## Read and write checks
 

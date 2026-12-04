@@ -2,7 +2,7 @@
 
 use std::{fmt, ops::RangeInclusive};
 
-use chrono::{DateTime, Duration, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use snafu::Snafu;
 
 use crate::{
@@ -13,9 +13,7 @@ use crate::{
 };
 
 const SIGN_BIT: u64 = 0x8000_0000_0000_0000;
-const SECONDS_PER_MINUTE: u64 = 60;
-const SECONDS_PER_HOUR: u64 = 60 * 60;
-const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
 /// Errors produced while mapping ordered values to index interval IDs.
 #[derive(Debug, Snafu, PartialEq, Eq)]
@@ -30,6 +28,12 @@ pub enum IndexIntervalMappingError {
     /// A directly constructed timestamp index granularity has a zero width.
     #[snafu(display("Timestamp index granularity must be nonzero"))]
     ZeroTimeIndexGranularity,
+    /// The timestamp bucket ordinal does not fit in the signed interval ID domain.
+    #[snafu(display("Timestamp interval ordinal {ordinal} is outside the i64 range"))]
+    TimestampOrdinalOutOfRange {
+        /// Signed bucket ordinal before encoding.
+        ordinal: i128,
+    },
     /// A validated range end could not be adjusted to the final included value.
     #[snafu(display("Ordered range end cannot be adjusted to its predecessor: {end}"))]
     RangeEndUnderflow {
@@ -102,19 +106,14 @@ impl fmt::Display for IndexInterval {
     }
 }
 
-fn time_index_granularity_seconds(
+fn nonzero_width_nanos(
     index_granularity: &TimeIndexGranularity,
-) -> Result<u64, IndexIntervalMappingError> {
-    let (value, multiplier) = match *index_granularity {
-        TimeIndexGranularity::Seconds(value) => (value, 1),
-        TimeIndexGranularity::Minutes(value) => (value, SECONDS_PER_MINUTE),
-        TimeIndexGranularity::Hours(value) => (value, SECONDS_PER_HOUR),
-        TimeIndexGranularity::Days(value) => (value, SECONDS_PER_DAY),
-    };
-    if value == 0 {
+) -> Result<i128, IndexIntervalMappingError> {
+    let width = index_granularity.width_nanos();
+    if width == 0 {
         return Err(IndexIntervalMappingError::ZeroTimeIndexGranularity);
     }
-    Ok(u64::from(value) * multiplier)
+    Ok(width)
 }
 
 fn signed_index_interval_id(ordinal: i64) -> IndexIntervalId {
@@ -122,22 +121,30 @@ fn signed_index_interval_id(ordinal: i64) -> IndexIntervalId {
 }
 
 /// Map seconds since the Unix epoch to a timestamp index interval ID.
-///
-/// This lower-level helper is shared by the timestamp Parquet coverage path.
 pub fn index_interval_id_from_epoch_secs(
     index_granularity: &TimeIndexGranularity,
     seconds: i64,
 ) -> Result<IndexIntervalId, IndexIntervalMappingError> {
-    let width = i128::from(time_index_granularity_seconds(index_granularity)?);
-    let ordinal = i128::from(seconds).div_euclid(width) as i64;
-    Ok(signed_index_interval_id(ordinal))
+    timestamp_index_interval_id(
+        i128::from(seconds) * NANOS_PER_SECOND,
+        nonzero_width_nanos(index_granularity)?,
+    )
+}
+
+fn epoch_nanos(value: DateTime<Utc>) -> i128 {
+    // Chrono represents a leap second inside the preceding Unix second. Keep it in that bucket.
+    let fraction = value.timestamp_subsec_nanos().min(999_999_999);
+    i128::from(value.timestamp()) * NANOS_PER_SECOND + i128::from(fraction)
 }
 
 fn timestamp_index_interval_id(
-    index_granularity: &TimeIndexGranularity,
-    value: DateTime<Utc>,
+    epoch_nanos: i128,
+    width_nanos: i128,
 ) -> Result<IndexIntervalId, IndexIntervalMappingError> {
-    index_interval_id_from_epoch_secs(index_granularity, value.timestamp())
+    let ordinal = epoch_nanos.div_euclid(width_nanos);
+    let ordinal = i64::try_from(ordinal)
+        .map_err(|_| IndexIntervalMappingError::TimestampOrdinalOutOfRange { ordinal })?;
+    Ok(signed_index_interval_id(ordinal))
 }
 
 fn int64_index_interval_id(value: i64, index_granularity: u64) -> IndexIntervalId {
@@ -160,7 +167,10 @@ pub fn index_interval_id_for_value(
                 index_granularity, ..
             },
             IndexValue::Timestamp(value),
-        ) => timestamp_index_interval_id(index_granularity, *value),
+        ) => timestamp_index_interval_id(
+            epoch_nanos(*value),
+            nonzero_width_nanos(index_granularity)?,
+        ),
         (IndexKind::Int64 { index_granularity }, IndexValue::Int64(value)) => {
             Ok(int64_index_interval_id(*value, index_granularity.get()))
         }
@@ -169,6 +179,45 @@ pub fn index_interval_id_for_value(
         }
         _ => unreachable!("value domain was validated above"),
     }
+}
+
+fn timestamp_interval_for_id(
+    width_nanos: i128,
+    index_interval_id: IndexIntervalId,
+) -> Result<IndexInterval, IndexIntervalMappingError> {
+    let ordinal = i128::from((index_interval_id ^ SIGN_BIT) as i64);
+    let domain_end = epoch_nanos(DateTime::<Utc>::MAX_UTC) + 1;
+    // An arbitrary ID times a wide bucket can exceed i128 before clipping to Chrono's domain.
+    let start = ordinal
+        .saturating_mul(width_nanos)
+        .max(epoch_nanos(DateTime::<Utc>::MIN_UTC));
+    let end = (ordinal + 1).saturating_mul(width_nanos).min(domain_end);
+    let outside_domain = || IndexIntervalMappingError::IntervalIdOutsideDomain {
+        kind: "timestamp",
+        index_interval_id,
+    };
+    if start >= end {
+        return Err(outside_domain());
+    }
+
+    let to_timestamp = |nanos: i128| {
+        DateTime::from_timestamp(
+            nanos.div_euclid(NANOS_PER_SECOND) as i64,
+            nanos.rem_euclid(NANOS_PER_SECOND) as u32,
+        )
+        .ok_or_else(outside_domain)
+    };
+    let end_inclusive = end == domain_end;
+    let end = if end_inclusive {
+        DateTime::<Utc>::MAX_UTC
+    } else {
+        to_timestamp(end)?
+    };
+    Ok(IndexInterval::new(
+        to_timestamp(start)?.into(),
+        end.into(),
+        end_inclusive,
+    ))
 }
 
 /// Decode one index interval ID into its logical ordered-index interval.
@@ -184,31 +233,7 @@ pub fn index_interval_for_id(
     match kind {
         IndexKind::Timestamp {
             index_granularity, ..
-        } => {
-            let ordinal = i128::from((index_interval_id ^ SIGN_BIT) as i64);
-            let width = i128::from(time_index_granularity_seconds(index_granularity)?);
-            let domain_start = i128::from(DateTime::<Utc>::MIN_UTC.timestamp());
-            let domain_end = i128::from(DateTime::<Utc>::MAX_UTC.timestamp()) + 1;
-            let start = (ordinal * width).max(domain_start);
-            let end = ((ordinal + 1) * width).min(domain_end);
-            if start >= end {
-                return Err(outside_domain());
-            }
-
-            let start = Utc
-                .timestamp_opt(start as i64, 0)
-                .single()
-                .ok_or_else(&outside_domain)?;
-            let end_inclusive = end == domain_end;
-            let end = if end_inclusive {
-                DateTime::<Utc>::MAX_UTC
-            } else {
-                Utc.timestamp_opt(end as i64, 0)
-                    .single()
-                    .ok_or_else(&outside_domain)?
-            };
-            Ok(IndexInterval::new(start.into(), end.into(), end_inclusive))
-        }
+        } => timestamp_interval_for_id(nonzero_width_nanos(index_granularity)?, index_interval_id),
         IndexKind::Int64 { index_granularity } => {
             let ordinal = i128::from((index_interval_id ^ SIGN_BIT) as i64);
             let width = i128::from(index_granularity.get());
@@ -346,6 +371,85 @@ mod tests {
             index_interval_id_from_epoch_secs(&index_granularity, 0).unwrap(),
             SIGN_BIT
         );
+    }
+
+    #[test]
+    fn whole_second_granularities_keep_existing_ids() {
+        let leap_second = Utc.timestamp_opt(86_399, 1_500_000_000).single().unwrap();
+        for (granularity, seconds) in [
+            (TimeIndexGranularity::Seconds(2), 2),
+            (TimeIndexGranularity::Minutes(2), 120),
+            (TimeIndexGranularity::Hours(2), 7_200),
+            (TimeIndexGranularity::Days(1), 86_400),
+        ] {
+            let kind = timestamp_kind(granularity);
+            for value in [
+                Utc.timestamp_opt(-seconds - 1, 999_999_999)
+                    .single()
+                    .unwrap(),
+                Utc.timestamp_opt(-seconds, 0).single().unwrap(),
+                Utc.timestamp_opt(seconds - 1, 999_999_999)
+                    .single()
+                    .unwrap(),
+                Utc.timestamp_opt(seconds, 0).single().unwrap(),
+                leap_second,
+            ] {
+                let expected = signed_index_interval_id(value.timestamp().div_euclid(seconds));
+                assert_eq!(
+                    index_interval_id_for_value(&kind, &value.into()),
+                    Ok(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn subsecond_buckets_round_trip_across_epoch() {
+        for (granularity, width) in [
+            (TimeIndexGranularity::Nanoseconds(1), 1_i64),
+            (TimeIndexGranularity::Microseconds(1), 1_000),
+            (TimeIndexGranularity::Milliseconds(1), 1_000_000),
+        ] {
+            let kind = timestamp_kind(granularity);
+            for nanos in [-width - 1, -width, -1, 0, width - 1, width] {
+                let value = DateTime::from_timestamp_nanos(nanos);
+                let id = index_interval_id_for_value(&kind, &value.into()).unwrap();
+                let ordinal = nanos.div_euclid(width);
+                assert_eq!(id, signed_index_interval_id(ordinal));
+                let interval = index_interval_for_id(&kind, id).unwrap();
+                assert_eq!(
+                    interval.start(),
+                    &DateTime::from_timestamp_nanos(ordinal * width).into()
+                );
+                assert_eq!(
+                    interval.end(),
+                    &DateTime::from_timestamp_nanos((ordinal + 1) * width).into()
+                );
+                assert!(!interval.end_inclusive());
+            }
+        }
+    }
+
+    #[test]
+    fn timestamp_ordinals_are_checked_at_both_extremes() {
+        for (ordinal, id) in [(i64::MIN, 0), (i64::MAX, u64::MAX)] {
+            assert_eq!(timestamp_index_interval_id(i128::from(ordinal), 1), Ok(id));
+            assert_eq!(
+                index_interval_id_from_epoch_secs(&TimeIndexGranularity::Seconds(1), ordinal),
+                Ok(id)
+            );
+            let wide = timestamp_kind(TimeIndexGranularity::Days(u32::MAX));
+            assert!(matches!(
+                index_interval_for_id(&wide, id),
+                Err(IndexIntervalMappingError::IntervalIdOutsideDomain { .. })
+            ));
+        }
+        for ordinal in [i128::from(i64::MIN) - 1, i128::from(i64::MAX) + 1] {
+            assert_eq!(
+                timestamp_index_interval_id(ordinal, 1),
+                Err(IndexIntervalMappingError::TimestampOrdinalOutOfRange { ordinal })
+            );
+        }
     }
 
     #[test]
