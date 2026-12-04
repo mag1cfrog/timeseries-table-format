@@ -321,3 +321,61 @@ async fn compare_checkpoint_reads() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn checkpoint_and_log_check_reader_features_before_decoding_the_schema() -> TestResult {
+    use crate::{OpenTableError, TableError, TimeSeriesTable};
+    use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
+    use parquet::file::properties::WriterProperties;
+
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    table.write_checkpoint().await?;
+    let commit_path = tmp.path().join(layout::commit_rel_path(1));
+    let mut commit: serde_json::Value = serde_json::from_slice(&fs::read(&commit_path)?)?;
+    let meta = &mut commit["actions"][0]["UpdateTableMeta"];
+    meta["required_reader_features"] = serde_json::json!(["future_type"]);
+    meta["logical_schema"]["columns"][0]["data_type"] = serde_json::json!("FutureType");
+
+    let path = tmp.path().join(layout::checkpoint_rel_path(1));
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(fs::read(&path)?))?;
+    let mut metadata = reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .unwrap()
+        .clone();
+    let entry = metadata
+        .iter_mut()
+        .find(|kv| kv.key == "tsf.checkpoint.v1")
+        .unwrap();
+    let mut header: serde_json::Value = serde_json::from_str(entry.value.as_ref().unwrap())?;
+    header["table_meta"] = meta.clone();
+    entry.value = Some(serde_json::to_string(&header)?);
+    let properties = WriterProperties::builder()
+        .set_key_value_metadata(Some(metadata))
+        .build();
+    ArrowWriter::try_new(
+        fs::File::create(path)?,
+        reader.schema().clone(),
+        Some(properties),
+    )?
+    .close()?;
+    fs::write(commit_path, serde_json::to_vec(&commit)?)?;
+
+    for from_checkpoint in [true, false] {
+        if !from_checkpoint {
+            fs::remove_file(tmp.path().join(layout::latest_checkpoint_rel_path()))?;
+        }
+        let error = TimeSeriesTable::open(store.location().clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, TableError::Open { source: OpenTableError::Commit {
+            source: CommitError::Protocol { source: TableProtocolError::UnsupportedReaderFeatures { ref features }, .. }
+        }} if features == &["future_type"]),
+            "{error}"
+        );
+    }
+    Ok(())
+}

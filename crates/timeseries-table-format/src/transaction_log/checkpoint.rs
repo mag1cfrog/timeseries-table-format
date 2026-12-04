@@ -16,12 +16,16 @@ use chrono::DateTime;
 use parquet::{
     arrow::{
         ArrowWriter,
-        arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
+        arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
         arrow_writer::ArrowWriterOptions,
     },
     basic::Compression,
     errors::{ParquetError, Result},
-    file::{metadata::KeyValue, properties::WriterProperties, reader::ChunkReader},
+    file::{
+        metadata::{KeyValue, ParquetMetaDataReader},
+        properties::WriterProperties,
+        reader::ChunkReader,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +35,7 @@ use super::{
 };
 use crate::{
     coverage::serde::{read_entity_identity, write_entity_identity},
-    metadata::protocol::SUBSECOND_TIME_GRANULARITY_FEATURE,
+    metadata::protocol::{RawTableProtocolRequirements, SUBSECOND_TIME_GRANULARITY_FEATURE},
 };
 
 const HEADER_KEY: &str = "tsf.checkpoint.v1";
@@ -274,15 +278,8 @@ pub fn decode_checkpoint(
     input: impl ChunkReader + 'static,
     expected_version: u64,
 ) -> Result<TableState> {
-    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(input, options)?;
-    if reader.schema().fields() != schema().fields() {
-        return Err(ParquetError::General(
-            "invalid checkpoint segment schema".into(),
-        ));
-    }
-    let mut headers = reader
-        .metadata()
+    let footer = ParquetMetaDataReader::new().parse_and_finish(&input)?;
+    let mut headers = footer
         .file_metadata()
         .key_value_metadata()
         .into_iter()
@@ -294,12 +291,30 @@ pub fn decode_checkpoint(
     if headers.next().is_some() {
         return Err(ParquetError::General("duplicate checkpoint header".into()));
     }
+    // A future reader feature can introduce types inside TableMeta or segment rows.
+    #[derive(Deserialize)]
+    struct ProtocolHeader {
+        table_meta: RawTableProtocolRequirements,
+    }
+    let protocol: ProtocolHeader = serde_json::from_str(metadata).map_err(external)?;
+    protocol
+        .table_meta
+        .ensure_read_compatible()
+        .map_err(external)?;
     let header: Header = serde_json::from_str(metadata).map_err(external)?;
     if header.version != expected_version {
         return Err(ParquetError::General(format!(
             "unexpected checkpoint version {} (expected {expected_version})",
             header.version
         )));
+    }
+    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+    let metadata = ArrowReaderMetadata::try_new(Arc::new(footer), options)?;
+    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(input, metadata);
+    if reader.schema().fields() != schema().fields() {
+        return Err(ParquetError::General(
+            "invalid checkpoint segment schema".into(),
+        ));
     }
     let mut segments = HashMap::new();
     for batch in reader.build()? {

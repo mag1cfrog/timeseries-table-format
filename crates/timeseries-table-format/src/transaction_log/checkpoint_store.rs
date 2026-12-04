@@ -7,7 +7,7 @@ use snafu::{Backtrace, ResultExt, Snafu};
 use crate::{
     storage::{self, StorageError, layout},
     transaction_log::{
-        CommitError, TableState, TransactionLogStore,
+        CommitError, TableProtocolError, TableState, TransactionLogStore,
         checkpoint::{decode_checkpoint, encode_checkpoint},
     },
 };
@@ -166,6 +166,13 @@ impl TransactionLogStore {
         .await
         .map_err(|source| CommitError::Storage { source })?;
         let state = decode_checkpoint(Bytes::from(bytes), version).map_err(|source| {
+            let source = match source {
+                ParquetError::External(error) => match error.downcast::<TableProtocolError>() {
+                    Ok(protocol) => return CommitError::from(*protocol),
+                    Err(error) => ParquetError::External(error),
+                },
+                other => other,
+            };
             CommitError::CheckpointDecode {
                 version,
                 source,
