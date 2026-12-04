@@ -166,18 +166,19 @@ impl TransactionLogStore {
                         validate_persisted_storage_path(&path, "segment path")?;
                         segments.remove(&path);
                     }
-                    LogAction::UpdateTableMeta(delta) => {
-                        delta.ensure_read_compatible().map_err(CommitError::from)?;
+                    LogAction::UpdateTableMeta(replacement_meta) => {
+                        replacement_meta
+                            .ensure_read_compatible()
+                            .map_err(CommitError::from)?;
                         if let Some(previous) = &table_meta {
                             previous
-                                .ensure_valid_protocol_transition_to(&delta)
+                                .ensure_valid_protocol_transition_to(&replacement_meta)
                                 .map_err(CommitError::from)?;
                             previous
-                                .ensure_valid_schema_transition_to(&delta)
+                                .ensure_valid_schema_transition_to(&replacement_meta)
                                 .map_err(CommitError::from)?;
                         }
-                        // Full replacement of TableMeta.
-                        table_meta = Some(delta);
+                        table_meta = Some(replacement_meta);
                     }
                     LogAction::UpdateTableCoverage {
                         index_kind,
