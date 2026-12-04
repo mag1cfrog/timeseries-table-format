@@ -1680,19 +1680,27 @@ fn cli_invalid_timestamp_granularity_reports_user_friendly_error()
 #[cfg(unix)]
 #[test]
 fn retry_cleans_up_interrupted_csv_export() -> StdResult<(), Box<dyn std::error::Error>> {
-    check_interrupted_export("csv", libc::SIGINT)
+    check_interrupted_export("csv", libc::SIGINT, "0200")
 }
 
 #[cfg(unix)]
 #[test]
-fn retry_cleans_up_killed_jsonl_export() -> StdResult<(), Box<dyn std::error::Error>> {
-    check_interrupted_export("jsonl", libc::SIGKILL)
+fn retry_cleans_up_write_only_killed_jsonl_export() -> StdResult<(), Box<dyn std::error::Error>> {
+    check_interrupted_export("jsonl", libc::SIGKILL, "0400")
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_skips_inaccessible_staging_after_killed_export()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    check_interrupted_export("csv", libc::SIGKILL, "0600")
 }
 
 #[cfg(unix)]
 fn check_interrupted_export(
     format: &str,
     signal: i32,
+    umask: &str,
 ) -> StdResult<(), Box<dyn std::error::Error>> {
     use std::{
         fs,
@@ -1724,7 +1732,14 @@ fn check_interrupted_export(
             "--output",
         ])
         .arg(&output);
-    let mut writer = query.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    // Change the umask only for the interrupted writer. The retry inherits the test environment.
+    let mut writer = Command::new("sh")
+        .args(["-c", "umask \"$1\"; shift; exec \"$@\"", "sh", umask])
+        .arg(query.get_program())
+        .args(query.get_args())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let staging = loop {
         let mut staged = None;
@@ -1767,12 +1782,14 @@ fn check_interrupted_export(
             "expected a partial export for retry to reclaim"
         );
     }
+    let inaccessible = umask == "0600"
+        && fs::File::open(&staging).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
     let retry = assert_cmd::Command::from_std(query)
         .timeout(Duration::from_secs(30))
         .output()?;
     assert_cli_success(&retry);
-    assert!(!staging.exists(), "retry left a partial export");
-    assert_eq!(fs::read_dir(&dir)?.count(), 2);
+    assert_eq!(staging.exists(), inaccessible);
+    assert_eq!(fs::read_dir(&dir)?.count(), 2 + usize::from(inaccessible));
     assert_eq!(fs::read(&unrelated)?, b"keep");
     let contents = fs::read_to_string(output)?;
     assert_eq!(

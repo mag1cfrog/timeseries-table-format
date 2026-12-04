@@ -220,7 +220,7 @@ enum Command {
         max_rows: usize,
 
         /// Replace this file once the export completes. Retrying the same path
-        /// cleans up interrupted exports if the directory can be listed.
+        /// cleans up interrupted exports that can be listed, locked, and removed.
         /// On Unix the exported file is owner-only.
         #[arg(long)]
         output: Option<PathBuf>,

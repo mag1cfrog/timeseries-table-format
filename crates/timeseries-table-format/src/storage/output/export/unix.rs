@@ -100,8 +100,13 @@ impl ExportDirectory {
         {
             return Ok(());
         }
-        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let file = File::from(fs::openat(&self.0, name, flags, Mode::empty())?);
+        let flags = OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let open = |access| fs::openat(&self.0, name, flags | access, Mode::empty());
+        // The original writer's umask may have left only one access mode available.
+        let file = File::from(match open(OFlags::WRONLY) {
+            Err(Errno::ACCESS | Errno::PERM) => open(OFlags::RDONLY)?,
+            result => result?,
+        });
         let meta = fs::fstat(&file)?;
         if meta.st_ino != stat.st_ino || meta.st_dev != stat.st_dev {
             return Ok(());

@@ -8,7 +8,7 @@ use unix::ExportDirectory;
 use std::ffi::OsStr;
 use std::{
     fs::{File, TryLockError},
-    io,
+    io::{self, ErrorKind},
     path::Path,
 };
 
@@ -20,7 +20,7 @@ use crate::storage::{OtherIoSnafu, StorageBackendError, StorageResult, join_loca
 
 impl OutputLocation {
     /// Stage a private sibling of the destination and reclaim abandoned attempts.
-    /// Cleanup on retry requires permission to list the output directory.
+    /// Cleanup requires directory listing access and skips attempts the caller cannot lock or remove.
     pub async fn open_export_sink(&self) -> StorageResult<OutputSink> {
         let dest = join_local(&self.storage, &self.rel_path)?;
         #[cfg(not(unix))]
@@ -59,7 +59,11 @@ async fn open_export(dest: &Path) -> io::Result<LocalSink> {
                     .is_ok_and(|id| id.get_version_num() == 4 && id.hyphenated().to_string() == s)
             }) {
                 match dir.reclaim(entry) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::NotFound | ErrorKind::PermissionDenied
+                        ) => {}
                     result => result?,
                 }
             }
