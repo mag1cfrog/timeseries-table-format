@@ -84,6 +84,9 @@ impl TransactionLogStore {
         if let Some(version) = first_unknown_action {
             return Err(CheckpointError::UnknownAction { version });
         }
+        // CURRENT can become visible before the commit writer syncs its directory.
+        // Make the selected version durable before a checkpoint can reference it.
+        storage::sync_file_parent(location, &layout::current_rel_path())?;
         let version = state.version;
         let latest = self
             .read_checkpoint_pointer()

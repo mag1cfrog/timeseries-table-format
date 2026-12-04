@@ -193,3 +193,33 @@ async fn failed_parquet_write_preserves_the_previous_latest() -> TestResult {
     assert_eq!(fs::read_to_string(latest)?, "2\n");
     Ok(())
 }
+
+#[tokio::test]
+async fn checkpoint_requires_a_durable_current_before_publishing() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    table.write_checkpoint().await?;
+    let current = tmp.path().join(layout::current_rel_path());
+    storage::inject_parent_sync_failure(current.clone());
+    assert!(matches!(
+        store
+            .commit_with_expected_version(1, vec![LogAction::AddSegment(sample_segment("new", 1))])
+            .await,
+        Err(CommitError::PublicationUncertain { .. })
+    ));
+    assert_eq!(store.load_current_version().await?, 2);
+    storage::inject_parent_sync_failure(current);
+    assert!(matches!(
+        table.write_checkpoint().await,
+        Err(TableError::Checkpoint {
+            source: CheckpointError::Storage { .. }
+        })
+    ));
+    assert!(!tmp.path().join(layout::checkpoint_rel_path(2)).exists());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join(layout::latest_checkpoint_rel_path()))?,
+        "1\n"
+    );
+    assert_eq!(table.write_checkpoint().await?, 2);
+    Ok(())
+}
