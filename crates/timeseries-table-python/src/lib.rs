@@ -1945,29 +1945,14 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
             let kind = match index_type.as_str() {
                 "timestamp" => {
-                    if !index_granularity.is_instance_of::<pyo3::types::PyString>() {
-                        return Err(invalid(
-                            "index_granularity",
-                            "must be a string using ns, us, ms, s, m, h, or d units for timestamp indexes"
-                                .to_string(),
-                        ));
-                    }
                     let value = index_granularity.extract::<String>().map_err(|_| {
                         invalid(
                             "index_granularity",
-                            "must be a string using ns, us, ms, s, m, h, or d units for timestamp indexes"
-                                .to_string(),
+                            "must be a time interval string such as '1us'".into(),
                         )
                     })?;
                     let index_granularity = TimeIndexGranularity::parse(&value)
-                        .map_err(|error| {
-                            invalid(
-                                "index_granularity",
-                                format!(
-                                    "must be a string using ns, us, ms, s, m, h, or d units for timestamp indexes: {error}"
-                                ),
-                            )
-                        })?;
+                        .map_err(|error| invalid("index_granularity", error.to_string()))?;
                     IndexKind::Timestamp {
                         index_granularity,
                         timezone,
