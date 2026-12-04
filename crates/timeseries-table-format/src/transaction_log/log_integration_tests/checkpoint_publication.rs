@@ -54,6 +54,30 @@ async fn publication_pins_one_version_and_allows_concurrent_commits() -> TestRes
 }
 
 #[tokio::test]
+async fn a_newer_checkpoint_supersedes_an_earlier_replay() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    let earlier = table.state();
+    store
+        .commit_with_expected_version(1, vec![LogAction::AddSegment(sample_segment("new", 2))])
+        .await?;
+    assert_eq!(table.write_checkpoint().await?, 2);
+    assert!(matches!(
+        store.publish_checkpoint(earlier).await,
+        Err(CheckpointError::Superseded {
+            selected: 1,
+            published: 2
+        })
+    ));
+    assert!(!tmp.path().join(layout::checkpoint_rel_path(1)).exists());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join(layout::latest_checkpoint_rel_path()))?,
+        "2\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn retry_reuses_the_finished_file_before_and_after_pointer_rename() -> TestResult {
     let (tmp, store) = create_test_log_store();
     let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
@@ -160,12 +184,7 @@ async fn checkpoint_requires_writer_support_and_all_log_actions() -> TestResult 
             }
         })
     ));
-    assert!(
-        !tmp.path()
-            .join(layout::latest_checkpoint_rel_path())
-            .exists()
-    );
-    assert!(!tmp.path().join(layout::checkpoint_rel_path(1)).exists());
+    assert!(!tmp.path().join("_checkpoints").exists());
     Ok(())
 }
 

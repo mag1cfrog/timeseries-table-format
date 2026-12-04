@@ -30,6 +30,14 @@ pub enum CheckpointError {
     /// Another checkpoint writer holds the publication lock.
     #[snafu(display("Another writer is publishing a checkpoint"))]
     InProgress,
+    /// Another writer published a newer checkpoint while this snapshot was being replayed.
+    #[snafu(display("Checkpoint {selected} was superseded by published checkpoint {published}"))]
+    Superseded {
+        /// Version selected at the start of replay.
+        selected: u64,
+        /// Newer version already named by LATEST.
+        published: u64,
+    },
     /// Replaying this commit skipped an action the codec cannot preserve.
     #[snafu(display("Cannot checkpoint unknown log actions in version {version}"))]
     UnknownAction {
@@ -71,11 +79,6 @@ pub enum CheckpointError {
 
 impl TransactionLogStore {
     pub(crate) async fn write_checkpoint(&self) -> Result<u64, CheckpointError> {
-        let location = self.location().as_ref();
-        let _lock =
-            storage::try_acquire_publication_lock(location, &layout::checkpoint_lock_rel_path())
-                .await?
-                .ok_or(CheckpointError::InProgress)?;
         let (state, first_unknown_action) = self.replay_full_history(|_, _| {}).await?;
         state
             .table_meta
@@ -84,27 +87,44 @@ impl TransactionLogStore {
         if let Some(version) = first_unknown_action {
             return Err(CheckpointError::UnknownAction { version });
         }
+        self.publish_checkpoint(&state).await
+    }
+
+    pub(super) async fn publish_checkpoint(
+        &self,
+        state: &TableState,
+    ) -> Result<u64, CheckpointError> {
+        let location = self.location().as_ref();
+        let _lock =
+            storage::try_acquire_publication_lock(location, &layout::checkpoint_lock_rel_path())
+                .await?
+                .ok_or(CheckpointError::InProgress)?;
         // CURRENT can become visible before the commit writer syncs its directory.
         // Make the selected version durable before a checkpoint can reference it.
         storage::sync_file_parent(location, &layout::current_rel_path())?;
         let version = state.version;
-        let latest = self
-            .read_checkpoint_pointer()
-            .await?
-            .map(|contents| {
-                parse_checkpoint_version(&contents, version).ok_or(CheckpointError::InvalidLatest {
-                    contents,
-                    current: version,
-                })
-            })
-            .transpose()?;
+        let latest = if let Some(contents) = self.read_checkpoint_pointer().await? {
+            // A second publisher may have finished a newer snapshot during our replay.
+            let current = self.load_current_version().await?;
+            let published = parse_checkpoint_version(&contents, current)
+                .ok_or(CheckpointError::InvalidLatest { contents, current })?;
+            if published > version {
+                return Err(CheckpointError::Superseded {
+                    selected: version,
+                    published,
+                });
+            }
+            Some(published)
+        } else {
+            None
+        };
         let path = layout::checkpoint_rel_path(version);
         match storage::regular_file_metadata(location, &path).await {
             Ok(_) => {
                 let bytes = storage::read_all_bytes(location, &path).await?;
                 if decode_checkpoint(Bytes::from(bytes), version)
                     .context(checkpoint_error::ParquetSnafu { version })?
-                    != state
+                    != *state
                 {
                     return Err(CheckpointError::StateMismatch { version });
                 }
@@ -114,7 +134,7 @@ impl TransactionLogStore {
             Err(StorageError::NotFound { .. }) if latest != Some(version) => {
                 // The checkpoint lock covers the absence check and the atomic rename.
                 let mut sink = storage::open_output_sink(location, &path).await?;
-                encode_checkpoint(&state, &mut sink)
+                encode_checkpoint(state, &mut sink)
                     .context(checkpoint_error::ParquetSnafu { version })?;
                 sink.finish().await?;
             }
