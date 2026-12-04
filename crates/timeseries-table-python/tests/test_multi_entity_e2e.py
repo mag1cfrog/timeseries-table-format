@@ -199,7 +199,7 @@ def test_subsecond_fills_preserve_entity_intervals_across_reopen(
         assert rows["ts"].cast(pa.int64()).to_pylist() == [start] * len(symbols)
 
 
-def test_distinct_fill_times_can_share_one_subsecond_interval(tmp_path):
+def test_distinct_fill_times_conflict_in_the_same_entity_interval(tmp_path):
     table = ttf.TimeSeriesTable.create(
         table_root=str(tmp_path / "fills"),
         index_column="ts",
