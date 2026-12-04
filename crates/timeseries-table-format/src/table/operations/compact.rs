@@ -61,7 +61,7 @@ impl TimeSeriesTable {
         let starting_version = self.state.version;
         self.log.check_current_version(starting_version).await?;
         let plan = plan_compaction(&self.state, target)?;
-        let mut staged = stage_plan(self, &plan).await?;
+        let mut staged = stage_plan(self, &plan, target).await?;
         let mut removed = Vec::new();
         let mut outputs = Vec::new();
         for group in staged.groups {

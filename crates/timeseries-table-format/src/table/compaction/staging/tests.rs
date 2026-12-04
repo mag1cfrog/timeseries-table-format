@@ -67,7 +67,7 @@ async fn planner_merge_preserves_payload_schema_coverage_and_live_snapshot() -> 
     let (table, expected) = fixture(temp.path()).await?;
     let plan = plan_compaction(table.state(), None)?;
     assert_eq!(plan.len(), 1);
-    let staged = stage_plan(&table, &plan).await?;
+    let staged = stage_plan(&table, &plan, None).await?;
     assert_eq!(staged.groups[0].inputs, plan[0].inputs);
     let meta = &staged.groups[0].outputs[0];
     assert_eq!(meta.row_count, 4);
@@ -100,7 +100,7 @@ async fn failed_sidecar_write_cleans_only_attempt_outputs_and_can_retry() -> Tes
     let before = storage::list_files(location, Path::new(SEGMENT_COVERAGE_DIR)).await?;
     storage::inject_write_new_failure(temp.path().join(SEGMENT_COVERAGE_DIR), false);
     assert!(matches!(
-        stage_plan(&table, &plan).await,
+        stage_plan(&table, &plan, None).await,
         Err(CompactError::Sidecar { .. })
     ));
     assert_eq!(
@@ -112,7 +112,7 @@ async fn failed_sidecar_write_cleans_only_attempt_outputs_and_can_retry() -> Tes
             .await?
             .is_empty()
     );
-    let retry = stage_plan(&table, &plan).await?;
+    let retry = stage_plan(&table, &plan, None).await?;
     assert_eq!(retry.groups[0].outputs[0].row_count, 4);
     Ok(())
 }
@@ -140,7 +140,7 @@ async fn rejects_duplicate_stale_and_invalid_counts_before_writing() -> TestResu
         },
     ] {
         assert!(matches!(
-            stage_plan(&table, &[group]).await,
+            stage_plan(&table, &[group], None).await,
             Err(CompactError::Invalid { .. })
         ));
     }
@@ -174,14 +174,15 @@ async fn planner_split_preserves_null_rows_and_one_key_per_output() -> TestResul
     let times = vec![None, Some(0), Some(60_000), None, None, None];
     append_series(&mut table, "A", times.clone()).await?;
     append_series(&mut table, "B", vec![None, Some(0), None]).await?;
-    let plan = plan_compaction(table.state(), std::num::NonZeroU64::new(1))?;
+    let target = std::num::NonZeroU64::new(1);
+    let plan = plan_compaction(table.state(), target)?;
     assert_eq!(
         plan.iter()
             .map(|g| g.planned_output_count)
             .collect::<Vec<_>>(),
         [6, 3]
     );
-    let staged = stage_plan(&table, &plan).await?;
+    let staged = stage_plan(&table, &plan, target).await?;
     // B has only one non-null index value and cannot form two valid segments.
     assert_eq!(staged.groups.len(), 1);
     let outputs = &staged.groups[0].outputs;
@@ -246,11 +247,12 @@ async fn stages_many_to_many_and_rolls_back_an_earlier_group_on_late_failure() -
         .filter_map(|s| s.file_size)
         .max()
         .unwrap();
-    let plan = plan_compaction(table.state(), NonZeroU64::new(max_size * 2))?;
+    let target = NonZeroU64::new(max_size * 2);
+    let plan = plan_compaction(table.state(), target)?;
     assert_eq!(plan.len(), 2);
     let before =
         storage::list_files(table.location().as_ref(), Path::new(SEGMENT_COVERAGE_DIR)).await?;
-    let staged = stage_plan(&table, &plan).await?;
+    let staged = stage_plan(&table, &plan, target).await?;
     for (group, planned) in staged.groups.iter().zip(&plan) {
         assert_eq!(group.inputs.len(), 5);
         assert_eq!(group.outputs.len() as u64, planned.planned_output_count);
@@ -268,7 +270,7 @@ async fn stages_many_to_many_and_rolls_back_an_earlier_group_on_late_failure() -
     let Err(CompactError::Cleanup {
         source: cause,
         failures,
-    }) = stage_plan(&table, &plan).await
+    }) = stage_plan(&table, &plan, target).await
     else {
         panic!("expected the staging failure and both cleanup failures");
     };
@@ -289,7 +291,7 @@ async fn stages_many_to_many_and_rolls_back_an_earlier_group_on_late_failure() -
         storage::list_files(table.location().as_ref(), Path::new(SEGMENT_COVERAGE_DIR)).await?
     );
     std::fs::write(source, contents)?;
-    assert_eq!(stage_plan(&table, &plan).await?.groups.len(), 2);
+    assert_eq!(stage_plan(&table, &plan, target).await?.groups.len(), 2);
     Ok(())
 }
 
@@ -330,7 +332,7 @@ async fn split_uses_compressed_row_group_sizes_and_outputs_need_no_second_pass()
     let target = std::num::NonZeroU64::new(source.file_size.unwrap().div_ceil(2));
     let plan = plan_compaction(table.state(), target)?;
     assert_eq!(plan[0].planned_output_count, 2);
-    let staged = stage_plan(&table, &plan).await?;
+    let staged = stage_plan(&table, &plan, target).await?;
     let outputs = &staged.groups[0].outputs;
     assert_eq!(outputs.len(), 2);
     assert!(outputs[0].row_count > HALF as u64);

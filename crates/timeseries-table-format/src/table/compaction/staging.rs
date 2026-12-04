@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroU64,
     path::Path,
 };
 
@@ -10,7 +11,7 @@ use futures::TryStreamExt;
 use parquet::arrow::{ArrowWriter, async_reader::ParquetRecordBatchStreamBuilder};
 use uuid::Uuid;
 
-use super::{CompactError, CompactionGroup};
+use super::{CompactError, CompactionGroup, split_threshold_bytes};
 use crate::TableLocation;
 use crate::{
     batch_schema::{BatchSchemaAlignment, MissingColumnPolicy},
@@ -77,18 +78,28 @@ pub(crate) struct StagedCompaction<'a> {
 pub(crate) async fn stage_plan<'a>(
     table: &TimeSeriesTable,
     plan: &'a [CompactionGroup<'a>],
+    target: Option<NonZeroU64>,
 ) -> Result<StagedCompaction<'a>, CompactError> {
-    stage_plan_with_split_outputs(table, plan, &HashMap::new()).await
+    stage_plan_with_split_outputs(table, plan, &HashMap::new(), target).await
 }
 
 pub(crate) async fn stage_plan_with_split_outputs<'a>(
     table: &TimeSeriesTable,
     plan: &'a [CompactionGroup<'a>],
     split_outputs: &HashMap<&str, &SegmentMeta>,
+    target: Option<NonZeroU64>,
 ) -> Result<StagedCompaction<'a>, CompactError> {
     table.ensure_write_compatible()?;
     let mut files = CompactionFiles::default();
-    match stage_groups(table, plan, split_outputs, &mut files).await {
+    match stage_groups(
+        table,
+        plan,
+        split_outputs,
+        split_threshold_bytes(target),
+        &mut files,
+    )
+    .await
+    {
         Ok(groups) => Ok(StagedCompaction { groups, files }),
         Err(source) => {
             let failures = files.cleanup(table.location()).await;
@@ -101,6 +112,7 @@ async fn stage_groups<'a>(
     table: &TimeSeriesTable,
     plan: &'a [CompactionGroup<'a>],
     split_outputs: &HashMap<&str, &SegmentMeta>,
+    split_above_bytes: u128,
     files: &mut CompactionFiles,
 ) -> Result<Vec<StagedCompactionGroup<'a>>, CompactError> {
     let mut paths = HashSet::new();
@@ -132,7 +144,25 @@ async fn stage_groups<'a>(
                 ));
             }
         }
+        let first_file = files.0.len();
         let outputs = stage_group(table, group, identity, files).await?;
+        // Re-encoding can make a merge large enough to be split back into its inputs.
+        // Splits subdivide a finite set of rows; merges must never create new split candidates.
+        if group.inputs.len() > 1
+            && outputs.iter().any(|output| {
+                output
+                    .file_size
+                    .is_some_and(|size| u128::from(size) > split_above_bytes)
+            })
+        {
+            let mut discarded = CompactionFiles(files.0.split_off(first_file));
+            let failures = discarded.cleanup(table.location()).await;
+            if !failures.is_empty() {
+                return Err(invalid("failed to discard oversized merge outputs")
+                    .with_cleanup_failures(failures));
+            }
+            continue;
+        }
         if !outputs.is_empty() {
             staged.push(StagedCompactionGroup {
                 inputs: &group.inputs,

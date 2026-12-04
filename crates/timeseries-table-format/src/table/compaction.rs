@@ -51,13 +51,13 @@ pub(crate) fn plan_compaction_with_split_outputs<'a>(
     split_outputs: impl IntoIterator<Item = &'a SegmentMeta>,
     target_file_size_bytes: Option<NonZeroU64>,
 ) -> Result<CompactionPlan<'a>, IndexValueError> {
-    let target = u128::from(target_file_size_bytes.map_or(1 << 30, NonZeroU64::get));
+    let target = target_bytes(target_file_size_bytes);
     // Use Apache Iceberg's 75% and 180% file rewrite thresholds. Splitting a file
     // just over 180% in half gives two files near 90% of target, both above the
     // 75% merge threshold, so the next pass leaves them alone.
     // https://iceberg.apache.org/docs/1.11.0/flink-maintenance/#rewritedatafiles-configuration
     let small_below = (target * 3).div_ceil(4);
-    let large_above = target * 9 / 5;
+    let large_above = split_threshold_bytes(target_file_size_bytes);
     let mut by_entity = BTreeMap::new();
     let mut segments: Vec<_> = state.segments.values().chain(split_outputs).collect();
     sort_segment_meta_by_index(&mut segments)?;
@@ -99,6 +99,14 @@ pub(crate) fn plan_compaction_with_split_outputs<'a>(
         }
     }
     Ok(plan)
+}
+
+fn target_bytes(target: Option<NonZeroU64>) -> u128 {
+    u128::from(target.map_or(1 << 30, NonZeroU64::get))
+}
+
+fn split_threshold_bytes(target: Option<NonZeroU64>) -> u128 {
+    target_bytes(target) * 9 / 5
 }
 
 fn balanced_file_count(bytes: u128, target: u128, small_below: u128) -> u128 {

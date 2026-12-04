@@ -1,3 +1,5 @@
+import random
+
 import pyarrow as pa
 import pytest
 
@@ -43,6 +45,48 @@ def test_compact_reports_merge_no_op_and_split(table, tmp_path):
         4,
     )
     assert ttf.TimeSeriesTable.open(root).version() == split.committed_version == 5
+
+
+def test_compact_skips_oversized_merge_without_blocking_other_entities(table, tmp_path):
+    rng = random.Random(42)
+    for start in (0, 1000):
+        dictionary = [rng.randbytes(1700) for _ in range(500)]
+        payload = dictionary * 2
+        rng.shuffle(payload)
+        table.append(
+            pa.table(
+                {
+                    "tick": range(start, start + 1000),
+                    "symbol": ["A"] * 1000,
+                    "payload": payload,
+                }
+            ).to_reader()
+        )
+        table.append(
+            pa.table(
+                {
+                    "tick": [start],
+                    "symbol": ["B"],
+                    "payload": [b"small"],
+                }
+            ).to_reader()
+        )
+
+    # Each A input fits a Parquet dictionary. Their combined dictionary overflows.
+    report = table.compact(target_file_size_bytes=1_160_000)
+    assert (report.source_segments_replaced, report.replacement_segments_written) == (
+        2,
+        1,
+    )
+    root = tmp_path / "table"
+    files = {p for p in root.rglob("*") if p.is_file()}
+    assert len(list((root / "data/_staged/entity-rewrite").rglob("*.parquet"))) == 1
+    reopened = ttf.TimeSeriesTable.open(str(root))
+    for _ in range(2):
+        retry = reopened.compact(target_file_size_bytes=1_160_000)
+        assert retry.no_op
+        assert retry.committed_version == report.committed_version
+        assert {p for p in root.rglob("*") if p.is_file()} == files
 
 
 @pytest.mark.parametrize(

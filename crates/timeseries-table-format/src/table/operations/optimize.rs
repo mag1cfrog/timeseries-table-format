@@ -392,7 +392,7 @@ impl TimeSeriesTable {
             .collect();
         let plan =
             plan_compaction_with_split_outputs(&self.state, split_by_path.values().copied(), None)?;
-        let staged = stage_plan_with_split_outputs(self, &plan, &split_by_path).await?;
+        let staged = stage_plan_with_split_outputs(self, &plan, &split_by_path, None).await?;
         *compaction_files = staged.files;
         let mut compacted = Vec::new();
         for group in staged.groups {
