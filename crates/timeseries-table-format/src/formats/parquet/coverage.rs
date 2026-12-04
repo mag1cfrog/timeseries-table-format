@@ -239,13 +239,21 @@ pub(crate) fn map_and_insert_index_interval_id(
     index: &IndexSpec,
     value: IndexValue,
 ) -> Result<(IndexIntervalId, bool), SegmentCoverageError> {
-    let index_interval_id = index_interval_id_for_value(&index.kind, &value).map_err(|source| {
+    let index_interval_id = map_index_interval_id(path, index, value)?;
+    Ok((index_interval_id, bitmap.insert(index_interval_id)))
+}
+
+pub(crate) fn map_index_interval_id(
+    path: &str,
+    index: &IndexSpec,
+    value: IndexValue,
+) -> Result<IndexIntervalId, SegmentCoverageError> {
+    index_interval_id_for_value(&index.kind, &value).map_err(|source| {
         SegmentCoverageError::IndexIntervalMapping {
             path: path.to_string(),
             source,
         }
-    })?;
-    Ok((index_interval_id, bitmap.insert(index_interval_id)))
+    })
 }
 
 pub(crate) fn duplicate_index_interval_error(

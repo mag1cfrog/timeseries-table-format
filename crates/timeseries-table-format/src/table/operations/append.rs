@@ -14,7 +14,8 @@ mod keep_new;
 mod retry;
 mod writer;
 
-pub use keep_existing::KeepExistingAppendReport;
+/// Report returned by [`TimeSeriesTable::append_keep_existing`].
+pub use AppendCommitReport as KeepExistingAppendReport;
 use keep_existing::KeepExistingFilter;
 pub use writer::AppendWriter;
 
@@ -69,10 +70,16 @@ use self::error::{
 };
 use crate::batch_schema::{BatchSchemaAlignment, MissingColumnPolicy};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ExistingRows {
+/// How an append handles a key already stored for an entity and index interval.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExistingRowPolicy {
+    /// Fail the commit if a stored key overlaps.
+    #[default]
     Reject,
+    /// Skip input rows whose keys already exist, even if their payloads differ.
     KeepExisting,
+    /// Replace stored rows whose keys appear in the input.
     KeepNew,
 }
 
@@ -532,6 +539,16 @@ impl PendingAppendSegment {
     }
 }
 
+/// Outcome of one append commit, including input rows skipped by its policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AppendCommitReport {
+    /// Published segment, or `None` when this commit had no rows to publish.
+    pub appended_segment: Option<AppendReport>,
+    /// Input rows skipped because their keys were already stored.
+    pub rows_skipped: u64,
+}
+
 /// Result of one successfully committed append operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -846,7 +863,7 @@ impl TimeSeriesTable {
         &mut self,
         segment: &mut FinishedAppendSegment,
         next_version: u64,
-        existing_rows: ExistingRows,
+        existing_rows: ExistingRowPolicy,
         telemetry: &mut AppendTelemetry,
     ) -> Result<AppendReport, AppendError> {
         let relative_path = segment.relative_path.as_str();
@@ -944,7 +961,7 @@ impl TimeSeriesTable {
             };
             let entity_layout = classify_entity_layout(relative_path, segment_cov)?;
 
-            if existing_rows == ExistingRows::KeepNew {
+            if existing_rows == ExistingRowPolicy::KeepNew {
                 replacements = self
                     .plan_segment_replacements(
                         &segment_meta,
@@ -990,7 +1007,7 @@ impl TimeSeriesTable {
 
             let overlap = segment_cov.intersect(&table_cov);
             let overlap_count = overlap.cardinality();
-            if existing_rows == ExistingRows::KeepNew {
+            if existing_rows == ExistingRowPolicy::KeepNew {
                 replacements = self
                     .plan_segment_replacements(
                         &segment_meta,
@@ -1250,7 +1267,7 @@ impl TimeSeriesTable {
             .context(crate::table::error::AppendSnafu)
     }
 
-    /// Start a caller-driven append writer with the default physical settings.
+    /// Start a caller-driven append writer with default physical settings and reject overlaps.
     ///
     /// Validates writer features, physical settings, version capacity, and the
     /// declared schema before creating any artifacts. The writer mutably borrows
@@ -1280,7 +1297,7 @@ impl TimeSeriesTable {
         self.writer_with(schema, AppendWriterOptions::default())
     }
 
-    /// Start an append writer with physical settings fixed for its lifetime.
+    /// Start an append writer that rejects overlaps, with physical settings fixed for its lifetime.
     ///
     /// Performs the same checks as [`Self::writer`] before creating artifacts.
     /// Rows are neither visible nor durable until [`AppendWriter::commit`]
@@ -1291,10 +1308,38 @@ impl TimeSeriesTable {
         schema: SchemaRef,
         options: AppendWriterOptions,
     ) -> Result<AppendWriter<'_>, TableError> {
+        self.writer_with_policy(schema, options, ExistingRowPolicy::Reject)
+    }
+
+    /// Start a writer with physical settings and an overlap policy for all its commits.
+    /// Both keep policies require a non-null ordered index. Keep-existing skips every
+    /// row with a stored key and requires new keys to be unique within the commit.
+    /// Keep-new requires all input keys to be unique within the commit. Use [`AppendWriter::commit_with_report`] for the skipped count.
+    ///
+    /// ```
+    /// # use arrow::record_batch::RecordBatch;
+    /// # use timeseries_table_format::prelude::*;
+    /// # async fn replay(table: &mut TimeSeriesTable, batch: &RecordBatch) -> Result<(), TableError> {
+    /// let mut writer = table.writer_with_policy(
+    ///     batch.schema(), Default::default(), ExistingRowPolicy::KeepExisting,
+    /// )?;
+    /// writer.write(batch).await?;
+    /// let report = writer.commit_with_report().await?;
+    /// println!("Skipped {} previously stored rows", report.rows_skipped);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn writer_with_policy(
+        &mut self,
+        schema: SchemaRef,
+        options: AppendWriterOptions,
+        policy: ExistingRowPolicy,
+    ) -> Result<AppendWriter<'_>, TableError> {
         AppendWriter::new(
             self,
             schema,
             options,
+            policy,
             AppendTelemetry::for_current_subscriber(),
         )
         .context(crate::table::error::AppendSnafu)
@@ -1330,7 +1375,7 @@ impl TimeSeriesTable {
     where
         S: IntoRecordBatchReader<SourceKind>,
     {
-        self.append_from_reader(source, ExistingRows::Reject)
+        self.append_from_reader(source, ExistingRowPolicy::Reject)
             .await?
             .appended_segment
             .ok_or(AppendError::EmptyInput)
@@ -1353,7 +1398,7 @@ impl TimeSeriesTable {
     where
         S: IntoRecordBatchReader<SourceKind>,
     {
-        self.append_from_reader(source, ExistingRows::KeepNew)
+        self.append_from_reader(source, ExistingRowPolicy::KeepNew)
             .await?
             .appended_segment
             .ok_or(AppendError::EmptyInput)
@@ -1363,8 +1408,9 @@ impl TimeSeriesTable {
     /// Append rows whose entity and ordered-index interval are absent from this snapshot.
     ///
     /// A covered key keeps its stored values, even if the input payload differs.
-    /// The input must have a non-null ordered index and unique keys across all
-    /// batches. A full replay returns the skipped count without publishing a commit.
+    /// Every occurrence of a covered key counts as a skipped row. New keys must be
+    /// unique across all input batches, and the ordered index must be non-null.
+    /// A full replay returns the skipped count without publishing a commit.
     /// An empty source is still an error. As with [`Self::append`], a conflicting
     /// concurrent write may require refreshing the handle and replaying the input.
     pub async fn append_keep_existing<S, SourceKind>(
@@ -1374,17 +1420,8 @@ impl TimeSeriesTable {
     where
         S: IntoRecordBatchReader<SourceKind>,
     {
-        let report = self
-            .append_from_reader(source, ExistingRows::KeepExisting)
-            .await?;
-        if report.appended_segment.is_none() {
-            self.log
-                .check_current_version(self.state.version)
-                .await
-                .map_err(AppendError::from)
-                .context(crate::table::error::AppendSnafu)?;
-        }
-        Ok(report)
+        self.append_from_reader(source, ExistingRowPolicy::KeepExisting)
+            .await
     }
 
     #[tracing::instrument(
@@ -1414,8 +1451,8 @@ impl TimeSeriesTable {
     async fn append_from_reader<S, SourceKind>(
         &mut self,
         mut source: S,
-        existing_rows: ExistingRows,
-    ) -> Result<KeepExistingAppendReport, TableError>
+        existing_rows: ExistingRowPolicy,
+    ) -> Result<AppendCommitReport, TableError>
     where
         S: IntoRecordBatchReader<SourceKind>,
     {
@@ -1455,35 +1492,21 @@ impl TimeSeriesTable {
                 return Err(error).context(crate::table::error::AppendSnafu);
             }
         };
-        let mut filter = match existing_rows {
-            ExistingRows::KeepExisting => Some(
-                KeepExistingFilter::load(self)
-                    .await
-                    .context(crate::table::error::AppendSnafu)?,
-            ),
-            ExistingRows::Reject | ExistingRows::KeepNew => None,
-        };
-        let mut writer = AppendWriter::new(self, reader.schema(), options, telemetry)
-            .context(crate::table::error::AppendSnafu)?;
-        let append_result: Result<KeepExistingAppendReport, AppendError> = async {
-            let mut rows_skipped = 0;
+        let mut writer =
+            AppendWriter::new(self, reader.schema(), options, existing_rows, telemetry)
+                .context(crate::table::error::AppendSnafu)?;
+        let append_result = async {
             for batch in reader {
                 let batch = batch.context(ArrowInputSnafu)?;
-                rows_skipped += writer.write_inner(&batch, filter.as_mut()).await?;
+                writer.write_inner(&batch).await?;
                 drop(batch);
                 tokio::task::yield_now().await;
             }
-            drop(filter);
-            let appended_segment = writer
-                .commit_inner(commit_retries, commit_metadata, existing_rows)
-                .await?;
-            if appended_segment.is_none() && rows_skipped == 0 {
+            let report = writer.commit_inner(commit_retries, commit_metadata).await?;
+            if report.appended_segment.is_none() && report.rows_skipped == 0 {
                 return Err(AppendError::EmptyInput);
             }
-            Ok(KeepExistingAppendReport {
-                appended_segment,
-                rows_skipped,
-            })
+            Ok(report)
         }
         .await;
         let append_result = match append_result {
@@ -1595,7 +1618,7 @@ mod tests {
                 2,
                 0,
                 BTreeMap::new(),
-                ExistingRows::Reject,
+                ExistingRowPolicy::Reject,
                 &mut telemetry,
             )
             .await?;
@@ -6050,7 +6073,7 @@ mod tests {
             .publish_generated_parquet_segment(
                 &mut segment,
                 2,
-                ExistingRows::Reject,
+                ExistingRowPolicy::Reject,
                 &mut telemetry,
             )
             .await

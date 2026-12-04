@@ -1,5 +1,6 @@
 use super::*;
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
+use futures::TryStreamExt;
 
 #[tokio::test]
 async fn one_writer_commits_multiple_segments_and_adopts_schema() -> TestResult {
@@ -87,6 +88,169 @@ async fn one_writer_commits_multiple_segments_and_adopts_schema() -> TestResult 
         3
     );
     assert_eq!(data_files(temp.path())?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn keep_existing_counts_skips_and_checks_keys_per_commit() -> TestResult {
+    let temp = TempDir::new()?;
+    let location = TableLocation::local(temp.path());
+    let mut table = TimeSeriesTable::create(location.clone(), timestamp_only_meta()).await?;
+    let stored = timestamp_only_batch_with_millis([0])?;
+    table.append(stored.clone()).await?;
+    let new = timestamp_only_batch_with_millis([60_000])?;
+    let mut writer = table.writer_with_policy(
+        stored.schema(),
+        Default::default(),
+        ExistingRowPolicy::KeepExisting,
+    )?;
+
+    writer.write(&stored).await?;
+    writer
+        .write(&timestamp_only_batch_with_millis([1])?)
+        .await?;
+    writer.write(&new).await?;
+    assert_eq!(writer.pending_rows(), 1);
+    let mixed = writer.commit_with_report().await?;
+    assert_eq!(mixed.rows_skipped, 2);
+    let segment = mixed.appended_segment.unwrap();
+    assert_eq!(segment.row_count, 1);
+    assert_eq!(segment.committed_version, 3);
+
+    let files_before_replay = data_files(temp.path())?;
+    writer.write(&stored).await?;
+    writer.write(&new).await?;
+    let replay = writer.commit_with_retry_and_report(0).await?;
+    assert_eq!(replay.rows_skipped, 2);
+    assert!(replay.appended_segment.is_none());
+    assert_eq!(data_files(temp.path())?, files_before_replay);
+    assert_eq!(TimeSeriesTable::open(location).await?.state().version, 3);
+    let idle = writer.commit_with_report().await?;
+    assert_eq!(idle.rows_skipped, 0);
+    assert!(idle.appended_segment.is_none());
+
+    let next = timestamp_only_batch_with_millis([120_000])?;
+    writer.write(&next).await?;
+    writer.write(&stored).await?;
+    let err = writer
+        .write(&timestamp_only_batch_with_millis([120_001])?)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, TableError::Append { source: AppendError::GeneratedSegmentCoverage { source, .. } }
+        if matches!(*source, SegmentCoverageError::DuplicateIndexInterval { .. }))
+    );
+    assert_eq!(writer.pending_rows(), 0);
+    assert_eq!(data_files(temp.path())?, files_before_replay);
+    writer.write(&next).await?;
+    let retried = writer.commit_with_report().await?;
+    assert_eq!(retried.rows_skipped, 0);
+    assert_eq!(retried.appended_segment.unwrap().committed_version, 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn keep_new_replaces_across_commits_but_rejects_duplicate_input_within_a_commit() -> TestResult
+{
+    let temp = TempDir::new()?;
+    let location = TableLocation::local(temp.path());
+    let mut table = TimeSeriesTable::create(location.clone(), timestamp_only_meta()).await?;
+    let first = timestamp_only_batch_with_millis([0, 60_000])?;
+    let mut writer = table.writer_with_policy(
+        first.schema(),
+        Default::default(),
+        ExistingRowPolicy::KeepNew,
+    )?;
+    writer.write(&first).await?;
+    let original = writer.commit().await?.unwrap();
+    let revised = timestamp_only_batch_with_millis([10])?;
+    writer.write(&revised).await?;
+    writer
+        .write(&timestamp_only_batch_with_millis([20])?)
+        .await?;
+    let err = writer.commit_with_report().await.unwrap_err();
+    assert!(
+        matches!(err, TableError::Append { source: AppendError::GeneratedSegmentCoverage { source, .. } }
+        if matches!(*source, SegmentCoverageError::DuplicateIndexInterval { .. }))
+    );
+    assert_eq!(
+        TimeSeriesTable::open(location.clone())
+            .await?
+            .state()
+            .version,
+        original.committed_version
+    );
+
+    writer.write(&revised).await?;
+    writer
+        .write(&timestamp_only_batch_with_millis([120_000])?)
+        .await?;
+    let report = writer.commit_with_report().await?;
+    assert_eq!(report.rows_skipped, 0);
+    assert_eq!(report.appended_segment.unwrap().row_count, 2);
+    let reopened = TimeSeriesTable::open(location).await?;
+    assert!(
+        reopened.state().segments[&original.segment_path]
+            .deletion_vector
+            .is_some()
+    );
+    let start = DateTime::from_timestamp_millis(0).unwrap();
+    let end = DateTime::from_timestamp_millis(180_000).unwrap();
+    let batches = reopened
+        .scan_range(start, end)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let mut timestamps = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect::<Vec<_>>();
+    timestamps.sort_unstable();
+    assert_eq!(timestamps, [10, 60_000, 120_000]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn keep_existing_full_replay_checks_version_but_idle_commit_does_not() -> TestResult {
+    let temp = TempDir::new()?;
+    let location = TableLocation::local(temp.path());
+    let mut table = TimeSeriesTable::create(location.clone(), timestamp_only_meta()).await?;
+    let batch = timestamp_only_batch(1)?;
+    table.append(batch.clone()).await?;
+    let mut concurrent = table.clone();
+    let mut writer = table.writer_with_policy(
+        batch.schema(),
+        Default::default(),
+        ExistingRowPolicy::KeepExisting,
+    )?;
+    writer.write(&batch).await?;
+    concurrent
+        .append_keep_new(timestamp_only_batch_with_millis([1])?)
+        .await?;
+    assert!(matches!(
+        writer.commit().await,
+        Err(TableError::Append {
+            source: AppendError::Commit {
+                source: CommitError::Conflict {
+                    expected: 2,
+                    found: 3,
+                    ..
+                }
+            }
+        })
+    ));
+    let idle = writer.commit_with_report().await?;
+    assert_eq!(idle.rows_skipped, 0);
+    assert!(idle.appended_segment.is_none());
     Ok(())
 }
 

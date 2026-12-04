@@ -59,13 +59,13 @@ pub enum AppendError {
     EmptyInput,
 
     /// An input row has no key to match against existing coverage.
-    #[snafu(display("append_keep_existing requires a non-null ordered index in column {column}"))]
+    #[snafu(display("keep_existing requires a non-null ordered index in column {column}"))]
     NullKeepExistingIndex {
         /// Registered ordered-index column.
         column: String,
     },
 
-    /// An ambiguous or cancelled commit closed this writer.
+    /// An ambiguous commit or a cancelled operation closed this writer.
     #[snafu(display("Append writer is closed; end it and refresh or reopen the table"))]
     WriterClosed,
 
@@ -203,7 +203,7 @@ pub enum AppendError {
     },
 
     /// A keep-new input row has no usable ordered index.
-    #[snafu(display("append_keep_new requires a non-null ordered index in column {column}"))]
+    #[snafu(display("keep_new requires a non-null ordered index in column {column}"))]
     NullKeepNewIndex {
         /// Registered ordered-index column.
         column: String,

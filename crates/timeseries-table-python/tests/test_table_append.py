@@ -128,7 +128,7 @@ def test_keep_existing_stream_skips_covered_keys_and_appends_the_rest(tmp_path):
     # 11 falls in the stored [10, 20) interval with a different payload.
     incoming = _batch(11)
     reader = pa.RecordBatchReader.from_batches(
-        incoming.schema, [incoming.slice(0, 1), incoming.slice(1, 1)]
+        incoming.schema, [incoming.slice(0, 1), incoming]
     )
     report = table.append(
         reader,
@@ -137,7 +137,7 @@ def test_keep_existing_stream_skips_covered_keys_and_appends_the_rest(tmp_path):
         commit_metadata={"source": "retry"},
     )
     assert isinstance(report, ttf.KeepExistingAppendReport)
-    assert report.rows_skipped == 1
+    assert report.rows_skipped == 2
     segment = report.appended_segment
     assert isinstance(segment, ttf.AppendReport)
     assert segment.row_count == 1
@@ -199,10 +199,10 @@ def test_keep_new_replaces_rows_in_matching_intervals(tmp_path, start, expected_
 
 
 @pytest.mark.parametrize("on_existing", ["keep_existing", "keep_new"])
-def test_duplicate_in_stream_preserves_typed_error(tmp_path, on_existing):
+def test_duplicate_new_key_in_stream_preserves_typed_error(tmp_path, on_existing):
     table, root = _create_table(tmp_path)
     batch = _batch()
-    table.append(batch)
+    table.append(_batch(20))
     reader = pa.RecordBatchReader.from_batches(batch.schema, [batch, batch])
     with pytest.raises(ttf.DuplicateIndexIntervalError) as excinfo:
         table.append(reader, on_existing=on_existing)

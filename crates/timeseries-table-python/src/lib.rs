@@ -2233,7 +2233,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// With `on_existing="reject"` (default), an overlapping key raises an error.
         /// With `on_existing="keep_existing"`, skip keys already covered by their
         /// entity and index interval, even if payloads differ. The index must be
-        /// non-null and input keys unique across batches. A full replay returns
+        /// non-null. Every occurrence of a stored key counts as skipped. New keys
+        /// must be unique across all input batches. A full replay returns
         /// a KeepExistingAppendReport with no appended segment or new version.
         /// With `on_existing="keep_new"`, incoming rows replace stored rows with the
         /// same entity and index interval. Input keys must be unique across batches

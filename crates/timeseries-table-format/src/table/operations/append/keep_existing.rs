@@ -4,25 +4,15 @@ use arrow::{array::BooleanBuilder, compute::filter_record_batch, record_batch::R
 use roaring::RoaringTreemap;
 use snafu::ResultExt;
 
-use super::{AppendError, AppendReport, ArrowInputSnafu, TimeSeriesTable};
+use super::{AppendError, ArrowInputSnafu, TimeSeriesTable};
 use crate::{
     coverage::{Coverage, EntityCoverage, EntityIdentity},
     formats::parquet::{
-        coverage::{duplicate_index_interval_error, map_and_insert_index_interval_id},
+        coverage::{duplicate_index_interval_error, map_index_interval_id},
         entity_coverage::{entity_arrays, entity_identity_at, ordered_index_array},
     },
     metadata::index::IndexSpec,
 };
-
-/// Outcome of an append that keeps already stored rows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct KeepExistingAppendReport {
-    /// Published segment and appended row count, or `None` for a full replay.
-    pub appended_segment: Option<AppendReport>,
-    /// Number of input rows whose keys were already present.
-    pub rows_skipped: u64,
-}
 
 pub(super) enum KeepExistingFilter {
     Global {
@@ -77,9 +67,12 @@ impl KeepExistingFilter {
                     (stored_entry, seen.entry(identity).or_default())
                 }
             };
-            let (interval, inserted) =
-                map_and_insert_index_interval_id(seen, source, index, value)?;
-            if !inserted {
+            let interval = map_index_interval_id(source, index, value)?;
+            if stored.is_some_and(|coverage| coverage.present().contains(interval)) {
+                keep.append_value(false);
+                continue;
+            }
+            if !seen.insert(interval) {
                 let identity = (!entities.is_empty())
                     .then(|| entity_identity_at(&entities, row, source))
                     .transpose()?;
@@ -91,9 +84,7 @@ impl KeepExistingFilter {
                 )
                 .into());
             }
-            keep.append_value(
-                !stored.is_some_and(|coverage| coverage.present().contains(interval)),
-            );
+            keep.append_value(true);
         }
         let keep = keep.finish();
         let mut kept_ranges = keep.values().set_slices();

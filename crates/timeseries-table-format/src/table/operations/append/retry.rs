@@ -1,5 +1,5 @@
 use super::{
-    AppendError, AppendReport, AppendTelemetry, ExistingRows, LogAction, PendingAppendSegment,
+    AppendError, AppendReport, AppendTelemetry, ExistingRowPolicy, LogAction, PendingAppendSegment,
     TimeSeriesTable, checked_next_version, ensure_existing_segments_have_coverage,
 };
 use crate::transaction_log::CommitError;
@@ -13,7 +13,7 @@ impl PendingAppendSegment {
         mut next_version: u64,
         max_retries: u32,
         commit_metadata: BTreeMap<String, String>,
-        existing_rows: ExistingRows,
+        existing_rows: ExistingRowPolicy,
         telemetry: &mut AppendTelemetry,
     ) -> Result<AppendReport, AppendError> {
         let original_base = table.state.version;

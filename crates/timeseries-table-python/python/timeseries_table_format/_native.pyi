@@ -536,7 +536,8 @@ class TimeSeriesTable:
         """Skip keys already covered by their entity and index interval, even if payloads differ.
 
         Writer settings and commit retries follow the same rules as strict append.
-        The index must be non-null and input keys unique across batches.
+        Every occurrence of a stored key counts as skipped. New keys must be unique
+        across all input batches, and the index must be non-null.
         A full replay skips all rows and leaves the table version and history unchanged.
         """
         ...

@@ -80,21 +80,19 @@ async fn keep_existing_writes_only_uncovered_composite_keys() -> TestResult {
 }
 
 #[tokio::test]
-async fn keep_existing_rejects_duplicate_input_even_when_both_rows_are_covered() -> TestResult {
+async fn keep_existing_counts_every_occurrence_of_a_stored_key() -> TestResult {
     let temp = TempDir::new()?;
     let mut table =
         TimeSeriesTable::create(TableLocation::local(temp.path()), timestamp_only_meta()).await?;
     table.append(timestamp_only_batch(1)?).await?;
     let data_before = data_files(temp.path())?;
     let input = vec![
-        timestamp_only_batch_with_millis([60_000, 0])?,
-        timestamp_only_batch_with_millis([1])?,
+        timestamp_only_batch_with_millis([0, 1])?,
+        timestamp_only_batch_with_millis([2])?,
     ];
-    assert!(matches!(
-        table.append_keep_existing(input).await,
-        Err(TableError::Append { source: AppendError::GeneratedSegmentCoverage { source, .. } })
-            if matches!(*source, SegmentCoverageError::DuplicateIndexInterval { .. })
-    ));
+    let report = table.append_keep_existing(input).await?;
+    assert_eq!(report.rows_skipped, 3);
+    assert!(report.appended_segment.is_none());
     assert_eq!(table.current_version().await?, 2);
     assert_eq!(data_files(temp.path())?, data_before);
     Ok(())

@@ -15,7 +15,8 @@ mod vacuum;
 
 pub use add_columns::AddColumnsError;
 pub use append::{
-    AppendReport, AppendWriter, AppendWriterOptions, KeepExistingAppendReport, error::AppendError,
+    AppendCommitReport, AppendReport, AppendWriter, AppendWriterOptions, ExistingRowPolicy,
+    KeepExistingAppendReport, error::AppendError,
 };
 pub use coverage::CoverageQueryError;
 pub use create::CreateTableError;
