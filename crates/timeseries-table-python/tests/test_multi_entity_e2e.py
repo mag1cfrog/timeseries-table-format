@@ -197,3 +197,28 @@ def test_subsecond_fills_preserve_entity_intervals_across_reopen(
         assert rows["symbol"].to_pylist() == symbols
         assert rows["ts"].type == pa.timestamp(unit)
         assert rows["ts"].cast(pa.int64()).to_pylist() == [start] * len(symbols)
+
+
+def test_distinct_fill_times_can_share_one_subsecond_interval(tmp_path):
+    table = ttf.TimeSeriesTable.create(
+        table_root=str(tmp_path / "fills"),
+        index_column="ts",
+        index_type="timestamp",
+        index_granularity="1500ns",
+        entity_columns=["symbol"],
+    )
+    fills = pa.table(
+        {"ts": pa.array([0, 1, 2], type=pa.timestamp("us")), "symbol": ["SPY"] * 3}
+    )
+    with pytest.raises(ttf.DuplicateIndexIntervalError):
+        table.append(fills.slice(0, 2))
+
+    first = table.append(fills.slice(0, 1))
+    with pytest.raises(ttf.IndexIntervalOverlapError) as overlap:
+        table.append(fills.slice(1, 1))
+    assert overlap.value.example_index_interval == (
+        "[1970-01-01T00:00:00Z, 1970-01-01T00:00:00.000001500Z)"
+    )
+    assert (
+        table.append(fills.slice(2, 1)).committed_version == first.committed_version + 1
+    )
