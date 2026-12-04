@@ -22,6 +22,22 @@ use std::path::{Path, PathBuf};
 
 const MAX_COMMIT_METADATA_BYTES: usize = 64 * 1024;
 
+pub(crate) fn validate_commit_metadata_size(
+    metadata: &BTreeMap<String, String>,
+) -> Result<(), CommitError> {
+    let size_bytes = metadata
+        .iter()
+        .map(|(key, value)| key.len() + value.len())
+        .sum();
+    if size_bytes > MAX_COMMIT_METADATA_BYTES {
+        return Err(CommitError::CommitMetadataTooLarge {
+            size_bytes,
+            limit_bytes: MAX_COMMIT_METADATA_BYTES,
+        });
+    }
+    Ok(())
+}
+
 fn is_unknown_action(action: &serde_json::Value) -> bool {
     let name = match action {
         serde_json::Value::Object(fields) if fields.len() == 1 => fields.keys().next(),
@@ -307,17 +323,10 @@ impl TransactionLogStore {
         };
         span.record("proposed_version", version);
 
-        let size_bytes = commit_metadata
-            .iter()
-            .map(|(key, value)| key.len() + value.len())
-            .sum();
-        if size_bytes > MAX_COMMIT_METADATA_BYTES {
+        if let Err(error) = validate_commit_metadata_size(&commit_metadata) {
             span.record("failure_stage", "commit_metadata");
             span.record("outcome", "failed");
-            return Err(CommitError::CommitMetadataTooLarge {
-                size_bytes,
-                limit_bytes: MAX_COMMIT_METADATA_BYTES,
-            });
+            return Err(error);
         }
 
         // 3) Build commit payload

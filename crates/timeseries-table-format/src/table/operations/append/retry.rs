@@ -3,7 +3,7 @@ use super::{
     checked_next_version, ensure_existing_segments_have_coverage,
 };
 use crate::transaction_log::CommitError;
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
 
 impl PendingAppendSegment {
@@ -12,18 +12,21 @@ impl PendingAppendSegment {
         table: &mut TimeSeriesTable,
         mut next_version: u64,
         max_retries: u32,
+        commit_metadata: BTreeMap<String, String>,
         telemetry: &mut AppendTelemetry,
     ) -> Result<AppendReport, AppendError> {
         let original_base = table.state.version;
         let canonical_schema = table.state.table_meta.logical_schema.is_some();
-        let mut finished = self.finish(table, telemetry).await?;
+        let mut finished = self.finish(table, commit_metadata, telemetry).await?;
         // Refreshed snapshots stay private until this writer publishes successfully.
         let mut candidate: Option<TimeSeriesTable> = None;
         let mut retry_count = 0;
         loop {
             let target = candidate.as_mut().unwrap_or(&mut *table);
             let attempt_base = target.state.version;
-            let result = finished.publish(target, next_version, telemetry).await;
+            let result = target
+                .publish_generated_parquet_segment(&mut finished, next_version, telemetry)
+                .await;
             let error = match result {
                 Ok(report) => {
                     if let Some(candidate) = candidate {

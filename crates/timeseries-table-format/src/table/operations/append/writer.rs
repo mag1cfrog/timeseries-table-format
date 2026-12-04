@@ -4,7 +4,7 @@ use super::{
     SchemaRef, TableError, TimeSeriesTable, checked_next_version,
 };
 use snafu::ResultExt;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// A caller-driven append transaction that can publish multiple segments.
 ///
@@ -189,7 +189,7 @@ impl<'a> AppendWriter<'a> {
         &mut self,
         max_retries: u32,
     ) -> Result<Option<AppendReport>, TableError> {
-        let result = self.commit_inner(max_retries).await;
+        let result = self.commit_inner(max_retries, BTreeMap::new()).await;
         self.telemetry.record_result(&result);
         self.reset_telemetry();
         result.context(crate::table::error::AppendSnafu)
@@ -198,6 +198,7 @@ impl<'a> AppendWriter<'a> {
     pub(super) async fn commit_inner(
         &mut self,
         max_retries: u32,
+        commit_metadata: BTreeMap<String, String>,
     ) -> Result<Option<AppendReport>, AppendError> {
         self.ensure_open()?;
         let Some(segment) = self.pending.take() else {
@@ -210,7 +211,13 @@ impl<'a> AppendWriter<'a> {
         let result = match checked_next_version(self.table.state.version) {
             Ok(next_version) => {
                 segment
-                    .commit_with_retry(self.table, next_version, max_retries, &mut self.telemetry)
+                    .commit_with_retry(
+                        self.table,
+                        next_version,
+                        max_retries,
+                        commit_metadata,
+                        &mut self.telemetry,
+                    )
                     .await
             }
             Err(error) => Err(segment
