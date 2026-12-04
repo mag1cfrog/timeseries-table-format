@@ -59,19 +59,27 @@ impl KeepExistingFilter {
                     column: index.column.clone(),
                 }
             })?;
-            let (stored, seen) = match self {
-                Self::Global { stored, seen } => (Some(&*stored), seen),
+            let interval = map_index_interval_id(source, index, value)?;
+            let seen = match self {
+                Self::Global { stored, seen } => {
+                    if stored.present().contains(interval) {
+                        keep.append_value(false);
+                        continue;
+                    }
+                    seen
+                }
                 Self::ByEntity { stored, seen } => {
                     let identity = entity_identity_at(&entities, row, source)?;
-                    let stored_entry = stored.get(&identity);
-                    (stored_entry, seen.entry(identity).or_default())
+                    if stored
+                        .get(&identity)
+                        .is_some_and(|cov| cov.present().contains(interval))
+                    {
+                        keep.append_value(false);
+                        continue;
+                    }
+                    seen.entry(identity).or_default()
                 }
             };
-            let interval = map_index_interval_id(source, index, value)?;
-            if stored.is_some_and(|coverage| coverage.present().contains(interval)) {
-                keep.append_value(false);
-                continue;
-            }
             if !seen.insert(interval) {
                 let identity = (!entities.is_empty())
                     .then(|| entity_identity_at(&entities, row, source))

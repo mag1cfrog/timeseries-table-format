@@ -80,6 +80,29 @@ async fn keep_existing_writes_only_uncovered_composite_keys() -> TestResult {
 }
 
 #[tokio::test]
+async fn full_entity_replay_tracks_no_new_keys() -> TestResult {
+    let temp = TempDir::new()?;
+    let mut index = timestamp_only_index();
+    index.entity_columns = vec!["symbol".into(), "venue".into()];
+    let mut table = TimeSeriesTable::create(
+        TableLocation::local(temp.path()),
+        TableMeta::new_time_series(index),
+    )
+    .await?;
+    let batch = composite_entity_batch(&[(0, "A", "X", 1.0), (0, "B", "Y", 2.0)])?;
+    table.append(batch.clone()).await?;
+    let mut filter = KeepExistingFilter::load(&table).await?;
+    assert_eq!(
+        filter
+            .retain_uncovered(batch, table.index_spec())?
+            .num_rows(),
+        0
+    );
+    assert!(matches!(filter, KeepExistingFilter::ByEntity { seen, .. } if seen.is_empty()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn keep_existing_counts_every_occurrence_of_a_stored_key() -> TestResult {
     let temp = TempDir::new()?;
     let mut table =
