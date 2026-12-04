@@ -72,8 +72,6 @@ pub struct StagedEntityRewrite {
     pub source_path: String,
     /// Verified single-entity replacements in canonical identity order.
     pub replacements: Vec<StagedEntityReplacement>,
-    /// Every staged data and sidecar path owned by the caller.
-    pub staged_object_paths: Vec<String>,
     /// Physical rows read across all bounded source scans.
     pub rows_read: u64,
     /// Logical source rows written across all replacements.
@@ -710,7 +708,6 @@ async fn rewrite_inner(
     Ok(StagedEntityRewrite {
         source_path: source.path.clone(),
         replacements,
-        staged_object_paths: created_paths.iter().map(|(path, _)| path.clone()).collect(),
         rows_read,
         rows_written,
         materialized_identities,
@@ -1090,7 +1087,7 @@ mod tests {
     async fn mixed_rewrite_stages_exactly_two_verified_outputs() -> TestResult {
         let fixture = rewrite_fixture().await?;
 
-        let (rewrite, _guards) = rewrite_mixed_parquet_segment(
+        let (rewrite, guards) = rewrite_mixed_parquet_segment(
             &fixture.location,
             &fixture.table_schema,
             &fixture.index,
@@ -1102,7 +1099,7 @@ mod tests {
         assert_eq!(rewrite.replacements.len(), 2);
         assert_eq!(rewrite.rows_read, fixture.source.row_count * 2);
         assert_eq!(rewrite.rows_written, fixture.source.row_count);
-        assert_eq!(rewrite.staged_object_paths.len(), 4);
+        assert_eq!(guards.len(), 4);
         let mut output_coverage = EntityCoverage::empty();
         for replacement in &rewrite.replacements {
             assert_eq!(
@@ -1173,7 +1170,7 @@ mod tests {
         let source_bytes = std::fs::read(temp.path().join(source_path))?;
         let source_coverage_bytes = std::fs::read(temp.path().join(source_coverage_path))?;
 
-        let (rewrite, _guards) = rewrite_mixed_parquet_segment(
+        let (rewrite, guards) = rewrite_mixed_parquet_segment(
             &location,
             table_schema,
             index,
@@ -1186,23 +1183,17 @@ mod tests {
         assert_eq!(rewrite.replacements.len(), 3);
         assert_eq!(rewrite.rows_read, source.row_count * 3);
         assert_eq!(rewrite.rows_written, source.row_count);
-        assert_eq!(rewrite.staged_object_paths.len(), 6);
+        assert_eq!(guards.len(), 6);
         assert_eq!(std::fs::read(temp.path().join(source_path))?, source_bytes);
         assert_eq!(
             std::fs::read(temp.path().join(source_coverage_path))?,
             source_coverage_bytes
         );
-        assert_eq!(
-            rewrite
-                .staged_object_paths
-                .iter()
-                .collect::<HashSet<_>>()
-                .len(),
-            rewrite.staged_object_paths.len()
-        );
-        for path in &rewrite.staged_object_paths {
+        let guarded_paths: HashSet<_> = guards.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(guarded_paths.len(), guards.len());
+        for &path in &guarded_paths {
             let (canonical, _) = normalize_relative_storage_path(Path::new(path))?;
-            assert_eq!(&canonical, path);
+            assert_eq!(canonical, path);
             for secret in ["tenant-secret-a", "tenant-secret-b", "tenant-secret-c"] {
                 assert!(!path.contains(secret));
             }
@@ -1215,21 +1206,17 @@ mod tests {
                 SegmentEntityLayout::Single(replacement.identity.clone())
             );
             assert_eq!(replacement.coverage.identity_count(), 1);
+            let sidecar = replacement
+                .meta
+                .coverage_path
+                .as_deref()
+                .expect("replacement coverage path");
+            assert!(guarded_paths.contains(sidecar));
+            assert!(guarded_paths.contains(replacement.meta.path.as_str()));
             assert_eq!(
-                read_entity_coverage_sidecar(
-                    &location,
-                    Path::new(
-                        replacement
-                            .meta
-                            .coverage_path
-                            .as_deref()
-                            .expect("replacement coverage path")
-                    )
-                )
-                .await?,
+                read_entity_coverage_sidecar(&location, Path::new(sidecar)).await?,
                 replacement.coverage
             );
-            assert!(rewrite.staged_object_paths.contains(&replacement.meta.path));
             actual.insert(
                 replacement.identity.components()[0].clone(),
                 read_rows(&temp.path().join(&replacement.meta.path))?,
