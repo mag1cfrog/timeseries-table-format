@@ -1,4 +1,4 @@
-//! Read and publish compressed Parquet snapshots under `_checkpoints/table_state/`.
+//! Read and publish compressed Parquet snapshots under `_timeseries_log/checkpoints/`.
 
 use bytes::Bytes;
 use parquet::errors::ParquetError;

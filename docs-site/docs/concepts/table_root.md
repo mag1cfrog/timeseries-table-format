@@ -10,7 +10,7 @@ You typically create it with `TimeSeriesTable.create(table_root=...)` and later 
 At a high level, you'll see directories like:
 
 - `_timeseries_log/` - transaction log / table metadata history
-- `_checkpoints/table_state/` - optional table state checkpoints published by the Rust API
+- `_timeseries_log/checkpoints/` - optional table state checkpoints published by the Rust API
 - `data/` - Parquet files, including generated segments under `data/_managed/append/`
 - `_coverage/` - coverage/overlap tracking data (created after appends)
 
@@ -41,7 +41,7 @@ my_table/
 
 ## Checkpoint files
 
-After the Rust API publishes a checkpoint at version 2, `_checkpoints/table_state/LATEST`
+After the Rust API publishes a checkpoint at version 2, `_timeseries_log/checkpoints/LATEST`
 contains `2` and the corresponding file is `0000000002.checkpoint.parquet` in the same
 directory. Python reads the checkpoint automatically when opening the table, then reads
 any later commits through `_timeseries_log/CURRENT`. Keep the checkpoint files and the

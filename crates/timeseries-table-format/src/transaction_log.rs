@@ -32,9 +32,9 @@
 //!     0000000001.json          # Commit version 1
 //!     0000000002.json          # Commit version 2
 //!     0000000003.json          # Commit version 3
-//!   _checkpoints/table_state/
-//!     LATEST                   # checkpoint version (e.g. "2\n")
-//!     0000000002.checkpoint.parquet
+//!     checkpoints/
+//!       LATEST                 # checkpoint version (e.g. "2\n")
+//!       0000000002.checkpoint.parquet
 //!   data/                      # Parquet segments live here (convention for now)
 //! ```
 //!

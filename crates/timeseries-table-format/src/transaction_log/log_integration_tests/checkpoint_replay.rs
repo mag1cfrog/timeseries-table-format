@@ -178,8 +178,31 @@ async fn checkpoint_lookup_preserves_a_legacy_file_in_the_table_root() -> TestRe
     let reopened = TimeSeriesTable::open(store.location().clone()).await?;
     assert_eq!(reopened.state().version, 2);
     assert!(reopened.state().segments.contains_key("data/kept.parquet"));
-    assert!(table.write_checkpoint().await.is_err());
+    assert_eq!(table.write_checkpoint().await?, 2);
     assert_eq!(fs::read(legacy_file)?, b"existing user file");
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_publication_preserves_legacy_directory_contents() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    let legacy = tmp.path().join("_checkpoints/table_state");
+    fs::create_dir_all(&legacy)?;
+    let user_files = ["LATEST", "LATEST.tmp", "0000000001.checkpoint.tmp"];
+    for name in user_files {
+        fs::write(legacy.join(name), name)?;
+    }
+
+    let reopened = TimeSeriesTable::open(store.location().clone()).await?;
+    assert_eq!(reopened.state(), table.state());
+    assert_eq!(reopened.write_checkpoint().await?, 1);
+    let published = tmp.path().join("_timeseries_log/checkpoints");
+    assert_eq!(fs::read_to_string(published.join("LATEST"))?, "1\n");
+    assert!(published.join("0000000001.checkpoint.parquet").is_file());
+    for name in user_files {
+        assert_eq!(fs::read_to_string(legacy.join(name))?, name);
+    }
     Ok(())
 }
 

@@ -33,9 +33,9 @@ See the [DataFusion integration guide](DATAFUSION.md) for setup and examples.
     CURRENT                  # latest committed version
     0000000001.json          # commit files (LogAction list)
     ...
-  _checkpoints/table_state/    # present after a checkpoint is published
-    LATEST                    # table version stored in the latest checkpoint
-    0000000002.checkpoint.parquet
+    checkpoints/             # optional table state checkpoints
+      LATEST                 # table version stored in the latest checkpoint
+      0000000002.checkpoint.parquet
   _coverage/
     segments/<id>.roar       # per-segment RoaringBitmap coverage
     table/<ver>-<id>.roar    # table snapshot coverage

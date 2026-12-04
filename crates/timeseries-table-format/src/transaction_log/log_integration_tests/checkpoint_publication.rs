@@ -184,7 +184,7 @@ async fn checkpoint_requires_writer_support_and_all_log_actions() -> TestResult 
             }
         })
     ));
-    assert!(!tmp.path().join("_checkpoints").exists());
+    assert!(!tmp.path().join(layout::checkpoint_rel_dir()).exists());
     Ok(())
 }
 
@@ -249,9 +249,10 @@ async fn create_rejects_a_restored_checkpoint_before_writing_commit_one() -> Tes
     let old = TimeSeriesTable::create(old_log.location().clone(), sample_table_meta()).await?;
     old.write_checkpoint().await?;
     let (restored, new_log) = create_test_log_store();
+    fs::create_dir_all(restored.path().join(layout::log_rel_dir()))?;
     fs::rename(
-        original.path().join("_checkpoints"),
-        restored.path().join("_checkpoints"),
+        original.path().join(layout::checkpoint_rel_dir()),
+        restored.path().join(layout::checkpoint_rel_dir()),
     )?;
 
     let mut new_index = sample_time_index_spec();
