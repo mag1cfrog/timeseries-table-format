@@ -72,16 +72,20 @@ Log actions:
 1. Validate the Arrow reader schema before consuming batches or creating output.
 2. On the first append, preserve and adopt that schema. Otherwise, match fields by name and
    normalize exact or explicitly allowlisted lossless scalar types into registered field order.
-3. Stream normalized non-empty batches into one uniquely named table-owned Parquet segment.
+3. With `KeepExisting`, filter each batch against the snapshot's coverage bitmap and check
+   the remaining keys for duplicates across batches. Stream retained rows into one Parquet
+   segment. If every row was skipped, verify the snapshot version and return the skipped count.
 4. Inspect the finished segment and verify its exact registered `LogicalSchema`.
 5. Compute coverage, apply the overlap policy (reject by default), and write attempt-owned sidecars.
-6. Commit `AddSegment` + optional `UpdateTableMeta` + `UpdateTableCoverage`.
+6. Publish the segment and table coverage in the transaction log. For `KeepNew`, that commit
+   also removes fully replaced segments and updates partially replaced segments with their
+   deletion-vector sidecars.
 
 `table.writer_with_policy(schema, options, policy)` sets the overlap policy for the
 writer's lifetime. `KeepExisting` skips every occurrence of a stored key. Each new
 key may appear only once across all batches in a commit. `KeepNew` replaces stored
-rows and requires all input keys to be unique within the commit. `writer.commit_with_report()` returns the skipped-row
-count for that commit. If every row was skipped, it publishes no segment or version.
+rows and requires all input keys to be unique within the commit.
+`writer.commit_with_report()` returns the skipped-row count for that commit. If every row was skipped, it publishes no segment or version.
 
 `append` and `AppendWriter::commit` retry confirmed version conflicts up to three times
 by default, with bounded backoff using Tokio's timer. Retries reuse the completed Parquet
@@ -102,8 +106,8 @@ Failed or cancelled commits do not expose a partially refreshed handle.
 ## Coverage and gaps
 - **Index interval IDs**: ordered-index values are mapped to discrete interval IDs using the
   configured index granularity.
-- **Overlap checks**: tables with entity columns reject an existing complete identity/index
-  interval pair; tables without entity columns reject an existing index interval.
+- **Overlap checks** use the complete entity identity and index interval. Tables without
+  entity columns use the index interval alone.
 - **Snapshots**: table coverage snapshots union segment coverage while preserving entity identity.
 - **Recovery**: if the snapshot sidecar is missing/corrupt, it is rebuilt from
   segment coverage sidecars when possible.

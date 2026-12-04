@@ -125,6 +125,7 @@ tstable append \
 |------|----------|-------------|
 | `--table` | Yes | Path to an existing table |
 | `--parquet` | Yes | Path to the Parquet file to append |
+| `--on-existing` | | `reject` (default), `keep_existing`, or `keep_new` |
 | `--commit-metadata` | | JSON object with string values, stored with this append. Keys and values together can use up to 64 KiB of UTF-8. |
 | `--timing` | | Print elapsed time |
 
@@ -133,12 +134,16 @@ tstable append \
   table root
 - The table writes the rows to a generated path under `data/_managed/append/`; this directory is
   reserved for table output. The table does not adopt the source path or filename
-- Success prints `Appended table version: <VERSION>`; `--timing` adds elapsed milliseconds on the
-  same line
+- `reject` and `keep_new` print `Appended table version: <VERSION>`. With `keep_existing`,
+  the CLI prints the version, `rows_appended`, and `rows_skipped`. A full replay appends zero
+  rows and reports the current version. `--timing` adds elapsed milliseconds on the same line
 - The index column must be Arrow Timestamp, Int64, or UInt64 exactly as configured
 - Parquet rows need not be sorted by the index column
-- Each complete entity identity may have at most one row in a logical index interval, both within
-  one append and across separate appends
+- Each snapshot has at most one visible row per complete entity identity and index interval.
+  To retry a file, use `--on-existing keep_existing` to skip every row with an already stored
+  key. Use `--on-existing keep_new` to accept incoming rows as replacements. Both policies
+  require a non-null ordered index. Duplicate new keys fail the append, as do duplicate input
+  keys under `keep_new`
 - Different complete identities may use the same interval; a table without entity columns has one
   table-wide implicit identity
 - Schema must be compatible with existing data (if any)
@@ -162,10 +167,11 @@ Versions with no user metadata show `{}`. Older commits that lack an operation n
 
 ---
 
-### `optimize` - Rewrite mixed-entity segments
+### `optimize` - Rewrite mixed-entity segments and remove masked rows
 
 Explicitly rewrites each mixed-entity source segment into one replacement segment per complete
-entity identity. This operation is optional; mixed-entity segments remain valid table data.
+entity identity. After a partial `keep_new` replacement, it also rewrites masked segments
+with only their visible rows. This operation is optional; mixed-entity segments remain valid table data.
 
 ```bash
 tstable optimize --table ./data/my_table
@@ -352,7 +358,7 @@ index column, index type, index granularity, optional timestamp timezone, and en
 | `query <sql>` | Run a SQL query |
 | `query --max-rows 100 <sql>` | Query with options |
 | `explain <sql>` | Show query execution plan |
-| `append [--commit-metadata JSON] <parquet_path>` | Append a segment, optionally recording provenance |
+| `append [--on-existing MODE] [--commit-metadata JSON] <parquet_path>` | Append a segment, optionally recording provenance |
 | `history [--limit N]` | Show the latest N table commits, or all commits if omitted |
 | `refresh` | Reload table state from disk |
 | `\timing` | Toggle elapsed time display |
@@ -366,7 +372,7 @@ index column, index type, index granularity, optional timestamp timezone, and en
 In the interactive shell, enter the JSON object directly. The rest of the line is the Parquet path, which can contain spaces.
 
 ```text
-append --commit-metadata {"source": "daily import"} ./incoming/stock bars.parquet
+append --on-existing keep_existing --commit-metadata {"source": "daily import"} ./incoming/stock bars.parquet
 history
 ```
 

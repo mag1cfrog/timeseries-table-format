@@ -11,7 +11,7 @@ At a high level, you'll see directories like:
 
 - `_timeseries_log/` - transaction log / table metadata history
 - `data/` - Parquet files, including generated segments under `data/_managed/append/`
-- `_coverage/` - coverage/overlap tracking data (created after appends)
+- `_coverage/` - coverage bitmaps and, after partial row replacements, deletion vectors under `_coverage/deletions/`
 
 Example (after a first append):
 

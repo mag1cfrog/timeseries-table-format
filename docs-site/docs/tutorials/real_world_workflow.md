@@ -61,7 +61,7 @@ def ingest_files(new_files: list[Path]) -> None:
         )
 ```
 
-If a file conflicts with committed coverage, `append(...)` raises
+With the default overlap policy used above, a file that conflicts with committed coverage raises
 `IndexIntervalOverlapError` and leaves that append uncommitted. Duplicate identity and interval
 pairs inside one file raise `DuplicateIndexIntervalError` before commit.
 

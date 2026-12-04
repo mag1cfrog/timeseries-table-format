@@ -1,7 +1,7 @@
 # timeseries-table-format (Python)
 
 Build local time-series tables with immutable Parquet segments. The Python API
-tracks coverage, rejects overlapping appends, updates selected row values, and queries tables with
+tracks coverage, handles overlapping downloads, updates selected row values, and queries tables with
 DataFusion SQL. Query results are returned as `pyarrow.Table` objects.
 
 - [Documentation](https://mag1cfrog.github.io/timeseries-table-format/)
@@ -14,7 +14,8 @@ DataFusion SQL. Query results are returned as `pyarrow.Table` objects.
 ## What it provides
 
 - Timestamp, Int64, or UInt64 ordered indexes
-- Per-entity index-interval uniqueness within and across appends
+- One visible row per entity and index interval. Appends reject stored keys by default. Use
+  `on_existing="keep_existing"` for retries or `on_existing="keep_new"` to accept incoming revisions.
 - Local table roots with managed metadata and table-relative Parquet segment paths
 - Dry-run and apply vacuum modes for expired unreferenced table-managed files
 - DataFusion SQL over managed tables and standalone Parquet data

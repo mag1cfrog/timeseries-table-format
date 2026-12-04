@@ -27,7 +27,7 @@ from `StorageError` and carries `path` for the failed table-relative path plus `
 the state of every candidate when deletion stopped. Entries marked `deleted` completed before the
 failure; entries still marked `removable` were not deleted.
 
-**`IndexIntervalOverlapError`** - raised by `append(...)` when an incoming row uses an identity
+**`IndexIntervalOverlapError`** - raised by default when an incoming row uses an identity
 and logical index interval already present in committed data. The exception carries:
 
 - `segment_path` - the generated table-relative path for the rejected segment
@@ -39,7 +39,8 @@ and logical index interval already present in committed data. The exception carr
   `[1970-01-01T00:00:00Z, 1970-01-01T01:00:00Z)`
 
 **`DuplicateIndexIntervalError`** - raised when two rows in one incoming append use the same
-complete identity and logical index interval. It carries `segment_path`, `example_identity`, and
+complete identity and logical index interval. With `keep_existing`, this applies only to new keys.
+Occurrences of a stored key are all skipped. The exception carries `segment_path`, `example_identity`, and
 `example_index_interval`. It does not expose `conflict_count`.
 
 These attributes are stable diagnostics. Inspect them directly instead of parsing exception

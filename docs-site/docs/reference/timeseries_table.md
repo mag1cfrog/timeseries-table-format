@@ -5,8 +5,7 @@ filesystem.
 
 `entity_columns` is an ordered identity definition. A table may contain many identities, and one
 Parquet segment may contain rows for several identities. Different identities may use the same
-index interval. One complete identity may have at most one row per interval, both within one
-append and across committed appends.
+index interval. Each snapshot contains at most one visible row per identity and interval.
 
 Registered entity column types are Arrow `string`, `large_string`, `int32`, `int64`, and `uint64`.
 Actual values must be non-null. Composite identity components follow the configured
@@ -19,7 +18,7 @@ columns remain ordinary SQL columns for filtering and grouping.
 
 ## Append Arrow data
 
-[`TimeSeriesTable.append`](#timeseries_table_format.TimeSeriesTable.append) accepts the following Arrow sources.
+`TimeSeriesTable.append(source, *, on_existing="reject", ...)` accepts the following Arrow sources.
 
 | Source | Behavior |
 |---|---|
@@ -28,10 +27,19 @@ columns remain ordinary SQL columns for filtering and grouping.
 | `pyarrow.RecordBatchReader` | Batches are consumed lazily |
 | Object implementing `__arrow_c_stream__` | One schema-bearing Arrow C Stream is requested and consumed |
 
-The method returns an immutable `AppendReport` describing the committed segment and its effective
-writer settings. Use `table.append(source).committed_version` when only the new table version is
-needed. The method does not accept file paths, pandas or NumPy objects, mappings, row iterables, or
-arbitrary iterables of batches. Convert those inputs to one of the supported Arrow forms explicitly.
+Convert file paths, pandas or NumPy objects, mappings, and row or batch iterables to a supported
+Arrow source before calling `append`.
+
+| `on_existing` | Behavior for a stored key | Return type |
+|---|---|---|
+| `"reject"` (default) | Fail the append | [`AppendReport`](#appendreport) |
+| `"keep_existing"` | Keep the stored row and skip each matching input row | [`KeepExistingAppendReport`](#keepexistingappendreport) |
+| `"keep_new"` | Replace the stored row with the incoming row | [`AppendReport`](#appendreport) |
+
+All three modes append new keys. Either keep policy requires a non-null ordered index.
+A repeated new key fails the append, including across batches. With `keep_new`, a
+repeated stored key in the input also fails. Matching uses the complete entity identity
+and index interval regardless of payload values. See [Reconcile overlapping downloads](../guides/reconcile_overlapping_downloads.md).
 
 Use `commit_metadata` to record string key-value pairs with this append and
 `commit_retries` to set the retry budget for version conflicts.
@@ -198,11 +206,23 @@ published table version, newest first.
 
 ## AppendReport
 
-`TimeSeriesTable.append(...)` returns this immutable report after a successful commit. Its segment
+`TimeSeriesTable.append(...)` returns this immutable report for `reject` and `keep_new`. Its segment
 path is table-relative. The row count and file size match the committed segment metadata, while the
 row-group count comes from the completed Parquet footer.
 
 ::: timeseries_table_format.AppendReport
+    options:
+      members: true
+      show_source: false
+
+## KeepExistingAppendReport
+
+`rows_skipped` counts input rows whose keys were already stored. If the append wrote new
+rows, `appended_segment` is an `AppendReport` and its `row_count` counts those rows.
+When all rows were skipped, `appended_segment` is `None` and no version or history entry
+is created. An empty input still raises an error.
+
+::: timeseries_table_format.KeepExistingAppendReport
     options:
       members: true
       show_source: false
@@ -212,6 +232,7 @@ row-group count comes from the completed Parquet footer.
 `TimeSeriesTable.optimize()` returns this immutable report for both rewrites and successful
 no-ops.
 
+After a partial replacement, optimization rewrites the segment with only its visible rows.
 Optimization may change physical row order. It preserves logical rows, schema, and per-entity
 coverage, but it does not combine small files or accept a target file size. Replaced source files
 may remain on disk until a future vacuum operation removes unreferenced files.
