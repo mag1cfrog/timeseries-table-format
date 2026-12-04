@@ -282,8 +282,7 @@ fn parse_integer_index_granularity(spec: &str, index_type: IndexTypeArg) -> CliR
 }
 
 async fn create_table(table_root: &Path, meta: TableMeta) -> CliResult<()> {
-    let location =
-        TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = TableLocation::parse(table_root).context(StorageSnafu)?;
 
     TimeSeriesTable::create(location, meta)
         .await
@@ -422,7 +421,7 @@ async fn cmd_append(
     timing: bool,
 ) -> CliResult<()> {
     let start = Instant::now();
-    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = TableLocation::parse(table).context(StorageSnafu)?;
     let mut t = open_table(location, table).await?;
     let version = append_parquet_file(&mut t, table, parquet, commit_metadata).await?;
 
@@ -486,7 +485,7 @@ fn print_optimize_report(report: &OptimizeReport) {
 }
 
 async fn cmd_compact(table: &Path, target_file_size_bytes: Option<NonZeroU64>) -> CliResult<()> {
-    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = TableLocation::parse(table).context(StorageSnafu)?;
     let mut handle = open_table(location, table).await?;
     let report = match target_file_size_bytes {
         Some(bytes) => handle.compact_with_target_size(bytes).await,
@@ -510,7 +509,7 @@ async fn cmd_compact(table: &Path, target_file_size_bytes: Option<NonZeroU64>) -
 }
 
 async fn cmd_optimize(table: &Path) -> CliResult<()> {
-    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = TableLocation::parse(table).context(StorageSnafu)?;
     let mut table_handle = open_table(location, table).await?;
     let report = table_handle.optimize().await.context(OptimizeTableSnafu {
         table: table.display().to_string(),
@@ -551,7 +550,7 @@ fn print_vacuum_report(report: &VacuumReport) {
 }
 
 async fn cmd_vacuum(table: &Path, older_than: DateTime<FixedOffset>, apply: bool) -> CliResult<()> {
-    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = TableLocation::parse(table).context(StorageSnafu)?;
     let table_handle = open_table(location, table).await?;
     let mode = if apply {
         VacuumMode::Apply

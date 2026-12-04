@@ -55,7 +55,7 @@ mod output;
 pub use output::*;
 
 use snafu::IntoError;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// General result type used by storage operations.
 ///
@@ -102,11 +102,13 @@ impl StorageLocation {
         StorageLocation::Local(root.into())
     }
 
-    /// Parse a user-facing table location string into a StorageLocation.
+    /// Parse a user-facing table location into a StorageLocation.
     /// v0.1: only local filesystem paths are supported.
-    pub fn parse(spec: &str) -> StorageResult<Self> {
-        let trimmed = spec.trim();
-        if trimmed.is_empty() {
+    pub fn parse(spec: impl AsRef<Path>) -> StorageResult<Self> {
+        let path = spec.as_ref();
+        // Inspect the text for unsupported schemes, but open the original OS path.
+        let text = path.as_os_str().to_string_lossy();
+        if text.trim().is_empty() {
             return Err(OtherIoSnafu {
                 path: "<empty table location>".to_string(),
             }
@@ -117,20 +119,20 @@ impl StorageLocation {
         }
 
         // Windows drive letter path (e.g. C:\ or C:/)
-        if trimmed.len() >= 2 {
-            let mut chars = trimmed.chars();
+        if text.len() >= 2 {
+            let mut chars = text.chars();
             let first = chars.next();
             let second = chars.next();
             if let (Some(first), Some(second)) = (first, second)
                 && first.is_ascii_alphabetic()
                 && second == ':'
             {
-                return Ok(StorageLocation::Local(PathBuf::from(trimmed)));
+                return Ok(StorageLocation::Local(path.to_owned()));
             }
         }
 
         // URI-like scheme (e.g. s3://, gs://, https://)
-        let scheme = trimmed.split_once("://").and_then(|(scheme, _)| {
+        let scheme = text.split_once("://").and_then(|(scheme, _)| {
             if scheme.is_empty() {
                 None
             } else {
@@ -145,7 +147,7 @@ impl StorageLocation {
 
             if scheme_ok {
                 return Err(OtherIoSnafu {
-                    path: trimmed.to_string(),
+                    path: text.to_string(),
                 }
                 .into_error(StorageBackendError::from(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
@@ -154,7 +156,7 @@ impl StorageLocation {
             }
         }
 
-        Ok(StorageLocation::Local(PathBuf::from(trimmed)))
+        Ok(StorageLocation::Local(path.to_owned()))
     }
 }
 

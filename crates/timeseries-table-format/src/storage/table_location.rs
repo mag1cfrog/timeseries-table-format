@@ -35,9 +35,9 @@ impl TableLocation {
         TableLocation(StorageLocation::Local(root.into()))
     }
 
-    /// Parse a user-facing table location string into a TableLocation.
+    /// Parse a user-facing table location into a TableLocation.
     /// v0.1: only local filesystem paths are supported.
-    pub fn parse(spec: &str) -> StorageResult<Self> {
+    pub fn parse(spec: impl AsRef<Path>) -> StorageResult<Self> {
         StorageLocation::parse(spec).map(TableLocation)
     }
 

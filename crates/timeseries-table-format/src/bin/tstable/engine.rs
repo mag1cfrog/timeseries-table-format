@@ -227,8 +227,7 @@ impl DataFusionEngine {
     }
 
     async fn prepare_session_internal(&self) -> CliResult<DataFusionSession> {
-        let location = TableLocation::parse(self.table_root.to_string_lossy().as_ref())
-            .context(StorageSnafu)?;
+        let location = TableLocation::parse(&self.table_root).context(StorageSnafu)?;
 
         let table = TimeSeriesTable::open(location)
             .await

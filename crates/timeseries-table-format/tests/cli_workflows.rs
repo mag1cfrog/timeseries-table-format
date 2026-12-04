@@ -852,6 +852,48 @@ fn cli_compact_merges_and_splits_with_the_requested_target()
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn cli_compact_only_updates_the_table_at_the_exact_path()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    for (requested, neighbor) in [
+        (OsStr::new("prices "), "prices"),
+        (OsStr::from_bytes(b"prices-\xff"), "prices-\u{fffd}"),
+    ] {
+        let tmp = TempDir::new()?;
+        let requested = tmp.path().join(requested);
+        let neighbor = tmp.path().join(neighbor);
+        let setup = tmp.path().join("setup");
+        let source = tmp.path().join("source.parquet");
+        for root in [&requested, &neighbor] {
+            create_table_via_cli(&setup, "1m", &["symbol"])?;
+            for tick in [0, 60_000] {
+                write_parquet_rows(&source, &[(tick, "A", 1.0)])?;
+                assert_cli_success(
+                    &Command::new(cli_bin())
+                        .args(["append", "--table"])
+                        .arg(&setup)
+                        .arg("--parquet")
+                        .arg(&source)
+                        .output()?,
+                );
+            }
+            std::fs::rename(&setup, root)?;
+        }
+        assert_cli_success(
+            &Command::new(cli_bin())
+                .args(["compact", "--table"])
+                .arg(&requested)
+                .output()?,
+        );
+        assert_eq!(open_table_blocking(&requested)?.state().version, 4);
+        assert_eq!(open_table_blocking(&neighbor)?.state().version, 3);
+    }
+    Ok(())
+}
+
 #[test]
 fn cli_optimize_help_exposes_only_the_table_argument() -> StdResult<(), Box<dyn std::error::Error>>
 {

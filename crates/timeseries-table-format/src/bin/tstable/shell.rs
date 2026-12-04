@@ -241,16 +241,20 @@ fn prompt_line(prompt: &str) -> CliResult<String> {
             message: format!("failed to read input: {e}"),
             path: None,
         })?;
-    Ok(input.trim().to_string())
+    Ok(input.trim_end_matches(['\r', '\n']).to_string())
 }
 
-fn prompt_non_empty(prompt: &str) -> CliResult<String> {
+fn prompt_non_empty_line(prompt: &str) -> CliResult<String> {
     loop {
         let input = prompt_line(prompt)?;
         if !input.trim().is_empty() {
             return Ok(input);
         }
     }
+}
+
+fn prompt_non_empty(prompt: &str) -> CliResult<String> {
+    Ok(prompt_non_empty_line(prompt)?.trim().to_string())
 }
 
 fn prompt_optional(prompt: &str) -> CliResult<Option<String>> {
@@ -325,8 +329,7 @@ async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
         kind,
     };
     let meta = TableMeta::new_time_series(index);
-    let location =
-        TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = TableLocation::parse(table_root).context(StorageSnafu)?;
     TimeSeriesTable::create(location, meta)
         .await
         .context(CreateTableSnafu {
@@ -342,7 +345,6 @@ async fn append_shell_input(
     table_root: &Path,
     input: &str,
 ) -> CliResult<u64> {
-    let input = input.trim();
     let (path, metadata) = match input.split_once(char::is_whitespace) {
         Some(("--commit-metadata", rest)) => {
             let (metadata, path) = parse_commit_metadata_prefix(rest)
@@ -364,7 +366,7 @@ async fn append_shell_input(
 
 async fn append_first_segment(table_root: &Path, table: &mut TimeSeriesTable) -> CliResult<()> {
     loop {
-        let input = prompt_non_empty(
+        let input = prompt_non_empty_line(
             "first segment parquet path (optional prefix: --commit-metadata JSON): ",
         )?;
         match append_shell_input(table, table_root, &input).await {
@@ -384,8 +386,7 @@ async fn build_context(
     backend: BackendArg,
 ) -> CliResult<(ShellContext, String)> {
     // Parse location once.
-    let location =
-        TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = TableLocation::parse(&table_root).context(StorageSnafu)?;
 
     // Cached mutable table handle for refresh/append.
     let table = open_table(location, table_root.as_path()).await?;
@@ -895,7 +896,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 
     if let Some(rest) = trimmed.strip_prefix("append ") {
         let start = Instant::now();
-        match append_shell_input(&mut ctx.table, &ctx.table_root, rest).await {
+        match append_shell_input(&mut ctx.table, &ctx.table_root, rest.trim()).await {
             Ok(version) => {
                 if ctx.timing {
                     println!(
@@ -1111,15 +1112,14 @@ fn shell_blocking(
 ) -> CliResult<()> {
     let table_root = match table_root {
         Some(path) => path,
-        None => PathBuf::from(prompt_non_empty("table root path: ")?),
+        None => PathBuf::from(prompt_non_empty_line("table root path: ")?),
     };
 
     if !table_log_exists(&table_root) {
         handle.block_on(create_table_interactive(&table_root))?;
     }
 
-    let location =
-        TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = TableLocation::parse(&table_root).context(StorageSnafu)?;
     let mut table = handle.block_on(open_table(location, table_root.as_path()))?;
 
     if table.state().table_meta.logical_schema().is_none() {
@@ -1253,8 +1253,7 @@ mod tests {
     fn make_status_ctx() -> TestResult<(ShellContext, TempDir)> {
         let tmp = TempDir::new()?;
         let table_root = tmp.path().to_path_buf();
-        let location =
-            TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+        let location = TableLocation::parse(&table_root).context(StorageSnafu)?;
         let meta = make_table_meta()?;
 
         let rt = tokio::runtime::Runtime::new()?;
