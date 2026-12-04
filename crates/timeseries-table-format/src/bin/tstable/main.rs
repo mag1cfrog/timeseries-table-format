@@ -192,7 +192,7 @@ enum Command {
         options: HistoryOptions,
     },
 
-    /// Rewrite mixed-entity segments into single-entity segments
+    /// Rewrite segments with hidden rows and split mixed-entity segments
     Optimize {
         #[arg(long)]
         table: PathBuf,

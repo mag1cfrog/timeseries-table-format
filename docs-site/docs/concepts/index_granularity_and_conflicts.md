@@ -83,8 +83,10 @@ Mixed-entity segments are valid and queryable. Rust `TimeSeriesTable::optimize`,
 `table.optimize()`, and CLI `tstable optimize --table <path>` can rewrite each mixed segment into
 one segment per complete identity while preserving rows, schema, and coverage.
 
-Entity-layout optimization is not small-file compaction and does not accept a target file size.
-Removed source objects may remain in storage, so optimization is not vacuum.
+After a partial `keep_new` replacement, optimize writes the remaining visible rows into
+fresh Parquet files. This also works for single-entity segments and tables without entity
+columns. Historical snapshots retain the old files and deletion bitmaps. Optimize takes
+no target file size.
 
 ## Current limitations
 

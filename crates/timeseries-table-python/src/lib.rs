@@ -1667,11 +1667,11 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         starting_version: u64,
         /// Committed replacement version, or `starting_version` for a no-op.
         committed_version: u64,
-        /// Mixed source segments selected from the starting snapshot.
+        /// Mixed or deletion-marked source segments selected from the starting snapshot.
         candidate_source_segments: u64,
         /// Selected source segments removed by the committed rewrite.
         source_segments_replaced: u64,
-        /// Verified single-entity replacement segments written.
+        /// Verified replacement segments written.
         replacement_segments_written: u64,
         /// Unique complete identities represented by the replacements.
         distinct_identities_materialized: u64,
@@ -1679,7 +1679,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         rows_read: u64,
         /// Logical rows written to committed replacement segments.
         rows_written: u64,
-        /// Whether no mixed live segments required rewriting.
+        /// Whether no live segments required rewriting.
         no_op: bool,
     }
 
@@ -2502,7 +2502,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             )
         }
 
-        /// Rewrite every mixed-entity segment into single-entity segments.
+        /// Rewrite segments with hidden rows and split mixed-entity segments by identity.
         ///
         /// Preserves logical rows, schema, and per-entity coverage, but may change physical row
         /// order. Query results are unordered unless the SQL query uses ORDER BY.

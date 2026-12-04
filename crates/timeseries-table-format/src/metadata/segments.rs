@@ -60,10 +60,10 @@ pub struct SegmentMeta {
     /// Exact entity distribution among rows visible in this snapshot.
     pub entity_layout: SegmentEntityLayout,
 
-    /// Minimum ordered-index value in the physical file, including hidden rows.
+    /// Lower ordered-index bound. All-null rewrites inherit their source bounds.
     pub index_min: IndexValue,
 
-    /// Maximum ordered-index value in the physical file, including hidden rows.
+    /// Upper ordered-index bound. Bounds may include hidden rows.
     pub index_max: IndexValue,
 
     /// Number of visible rows in this snapshot.

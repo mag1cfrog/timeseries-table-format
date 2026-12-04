@@ -182,7 +182,7 @@ class OptimizeReport:
 
     @property
     def candidate_source_segments(self) -> int:
-        """Mixed source segments selected from the starting snapshot."""
+        """Mixed or deletion-marked source segments selected from the starting snapshot."""
         ...
 
     @property
@@ -192,7 +192,7 @@ class OptimizeReport:
 
     @property
     def replacement_segments_written(self) -> int:
-        """Verified single-entity replacement segments written."""
+        """Verified replacement segments written."""
         ...
 
     @property
@@ -212,7 +212,7 @@ class OptimizeReport:
 
     @property
     def no_op(self) -> bool:
-        """Whether no mixed live segments required rewriting."""
+        """Whether no live segments required rewriting."""
         ...
 
 class VacuumArtifact:
@@ -603,7 +603,7 @@ class TimeSeriesTable:
         ...
 
     def optimize(self) -> OptimizeReport:
-        """Rewrite every mixed-entity segment into single-entity segments.
+        """Rewrite segments with hidden rows and split mixed-entity segments by identity.
 
         Returns
         -------

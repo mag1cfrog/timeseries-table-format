@@ -226,6 +226,117 @@ async fn keep_new_cannot_replace_a_different_entity_in_the_same_interval() -> Te
 }
 
 #[tokio::test]
+async fn optimize_materializes_visible_rows_with_and_without_entity_columns() -> TestResult {
+    for by_entity in [false, true] {
+        let temp = TempDir::new()?;
+        let location = TableLocation::local(temp.path());
+        let mut index = timestamp_only_index();
+        if by_entity {
+            index.entity_columns.push("symbol".into());
+        }
+        let mut table =
+            TimeSeriesTable::create(location.clone(), TableMeta::new_time_series(index)).await?;
+        let batch = time_series_batch(vec![120_000, 0, 60_000], vec!["A"; 3], vec![3.0, 1.0, 2.0])?;
+        let old = table
+            .append(AppendRequest::new(batch.clone()).max_rows_per_row_group(1))
+            .await?;
+        let original = table.clone();
+        let incoming = table
+            .append_keep_new(time_series_batch(vec![500], vec!["A"], vec![99.0])?)
+            .await?;
+        let masked = table.clone();
+        let files = coverage_files(temp.path())?;
+
+        let report = table.optimize().await?;
+        assert_eq!(report.source_segments_replaced, 1);
+        assert_eq!(report.replacement_segments_written, 1);
+        assert_eq!(
+            report.distinct_identities_materialized,
+            u64::from(by_entity)
+        );
+        assert_eq!((report.rows_read, report.rows_written), (2, 2));
+        assert_eq!(report.committed_version, incoming.committed_version + 1);
+        let reopened = TimeSeriesTable::open(location).await?;
+        assert_eq!(reopened.state(), table.state());
+        assert_eq!(
+            reopened.state().table_coverage,
+            masked.state().table_coverage
+        );
+        assert!(!reopened.state().segments.contains_key(&old.segment_path));
+        let replacement = reopened
+            .state()
+            .segments
+            .values()
+            .find(|s| s.path != incoming.segment_path)
+            .unwrap();
+        assert!(replacement.deletion_vector.is_none());
+        assert_eq!(
+            replacement.coverage_path,
+            masked.state().segments[&old.segment_path].coverage_path
+        );
+        let physical = ParquetRecordBatchReaderBuilder::try_new(File::open(
+            temp.path().join(&replacement.path),
+        )?)?
+        .build()?
+        .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            arrow::compute::concat_batches(&batch.schema(), &physical)?,
+            time_series_batch(vec![120_000, 60_000], vec!["A"; 2], vec![3.0, 2.0])?
+        );
+        assert_eq!(coverage_files(temp.path())?, files);
+
+        let start = chrono::DateTime::from_timestamp_millis(0).unwrap();
+        let end = chrono::DateTime::from_timestamp_millis(60_000).unwrap();
+        for (handle, price) in [(&original, 1.0), (&masked, 99.0), (&reopened, 99.0)] {
+            let rows = handle
+                .scan_range(start, end)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            let rows = arrow::compute::concat_batches(&batch.schema(), &rows)?;
+            assert_eq!(rows.num_rows(), 1);
+            assert_eq!(
+                rows.column(2)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .value(0),
+                price
+            );
+        }
+        let again = table.optimize().await?;
+        assert!(again.no_op);
+        assert_eq!(again.committed_version, report.committed_version);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_masked_optimization_preserves_shared_coverage_and_removes_new_files() -> TestResult
+{
+    let temp = TempDir::new()?;
+    let location = TableLocation::local(temp.path());
+    let mut table = TimeSeriesTable::create(location.clone(), timestamp_only_meta()).await?;
+    let old = table.append(timestamp_only_batch(2)?).await?;
+    table
+        .append_keep_new(timestamp_only_batch_with_millis([1])?)
+        .await?;
+    let before = table.state().clone();
+    let files = data_files(temp.path())?;
+    let sidecar = before.segments[&old.segment_path]
+        .coverage_path
+        .as_deref()
+        .unwrap();
+    std::fs::write(temp.path().join(sidecar), b"corrupt")?;
+    let sidecars = coverage_files(temp.path())?;
+    assert!(table.optimize().await.is_err());
+    assert_eq!(TimeSeriesTable::open(location).await?.state(), &before);
+    assert_eq!(data_files(temp.path())?, files);
+    assert_eq!(coverage_files(temp.path())?, sidecars);
+    Ok(())
+}
+
+#[tokio::test]
 async fn keep_new_rejects_missing_input_keys_and_preserves_old_rows_without_keys() -> TestResult {
     let temp = TempDir::new()?;
     let mut table = TimeSeriesTable::create(
@@ -275,6 +386,24 @@ async fn keep_new_rejects_missing_input_keys_and_preserves_old_rows_without_keys
             .iter()
             .collect::<Vec<_>>(),
         vec![0]
+    );
+    let live_coverage = masked.coverage_path.clone();
+    table.optimize().await?;
+    let null_segment = table
+        .state()
+        .segments
+        .values()
+        .find(|segment| segment.coverage_path == live_coverage)
+        .unwrap();
+    assert!(null_segment.deletion_vector.is_none());
+    let rows = ParquetRecordBatchReaderBuilder::try_new(File::open(
+        temp.path().join(&null_segment.path),
+    )?)?
+    .build()?
+    .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        arrow::compute::concat_batches(&batch.schema(), &rows)?,
+        batch.slice(1, 1)
     );
     Ok(())
 }
