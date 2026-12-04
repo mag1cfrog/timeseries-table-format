@@ -7,6 +7,7 @@
 
 use snafu::prelude::*;
 
+use super::compaction::CompactError;
 use super::operations::{
     AddColumnsError, AppendError, CoverageQueryError, CreateTableError, OpenTableError,
     OptimizeError, ScanError, TableStateAccessError, UpdateRowsError, VacuumError,
@@ -82,6 +83,14 @@ pub enum TableError {
         /// Complete coverage query operation error.
         #[snafu(source, backtrace)]
         source: CoverageQueryError,
+    },
+
+    /// A file compaction operation failed.
+    #[snafu(display("Compaction failed: {source}"))]
+    Compact {
+        /// Complete planning, staging, or publication failure.
+        #[snafu(source, backtrace)]
+        source: CompactError,
     },
 
     /// An entity-layout optimization operation failed.

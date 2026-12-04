@@ -101,7 +101,7 @@ async fn failed_sidecar_write_cleans_only_attempt_outputs_and_can_retry() -> Tes
     storage::inject_write_new_failure(temp.path().join(SEGMENT_COVERAGE_DIR), false);
     assert!(matches!(
         stage_plan(&table, &plan).await,
-        Err(StageError::Sidecar { .. })
+        Err(CompactError::Sidecar { .. })
     ));
     assert_eq!(
         before,
@@ -141,7 +141,7 @@ async fn rejects_duplicate_stale_and_invalid_counts_before_writing() -> TestResu
     ] {
         assert!(matches!(
             stage_plan(&table, &[group]).await,
-            Err(StageError::Invalid { .. })
+            Err(CompactError::Invalid { .. })
         ));
     }
     assert!(!temp.path().join(ENTITY_REWRITE_DATA_DIR).exists());

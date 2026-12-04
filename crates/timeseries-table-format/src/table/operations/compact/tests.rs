@@ -1,0 +1,267 @@
+use super::*;
+use crate::{
+    TableLocation,
+    coverage::layout::SEGMENT_COVERAGE_DIR,
+    metadata::logical_schema::LogicalTimestampUnit,
+    storage::{self, layout},
+    table::test_util::{collect_scan_rows, make_table_meta_with_unit, utc_datetime},
+    transaction_log::CommitError,
+};
+use arrow::array::{Float64Array, RecordBatch, StringArray, TimestampMillisecondArray};
+use std::{path::Path, sync::Arc};
+use tempfile::TempDir;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+async fn populated() -> TestResult<(TempDir, TimeSeriesTable)> {
+    let dir = TempDir::new()?;
+    let mut table = TimeSeriesTable::create(
+        TableLocation::local(dir.path()),
+        make_table_meta_with_unit(LogicalTimestampUnit::Millis),
+    )
+    .await?;
+    for symbol in ["A", "B"] {
+        for start in [0_i64, 120_000] {
+            table
+                .append(RecordBatch::try_new(
+                    table.state().table_meta.arrow_schema_ref()?,
+                    vec![
+                        Arc::new(TimestampMillisecondArray::from(vec![start, start + 60_000])),
+                        Arc::new(StringArray::from(vec![symbol; 2])),
+                        Arc::new(Float64Array::from(vec![start as f64, 12.5])),
+                    ],
+                )?)
+                .await?;
+        }
+    }
+    Ok((dir, table))
+}
+
+async fn rows(table: &TimeSeriesTable) -> TestResult<Vec<(i64, String, f64)>> {
+    let mut rows = collect_scan_rows(
+        table,
+        utc_datetime(1970, 1, 1, 0, 0, 0),
+        utc_datetime(1970, 1, 2, 0, 0, 0),
+    )
+    .await?;
+    rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    Ok(rows)
+}
+
+async fn artifacts(table: &TimeSeriesTable) -> TestResult<Vec<String>> {
+    let mut paths = Vec::new();
+    for dir in ["data", SEGMENT_COVERAGE_DIR] {
+        paths.extend(
+            storage::list_files(table.location().as_ref(), Path::new(dir))
+                .await?
+                .into_iter()
+                .map(|file| file.path),
+        );
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+#[tokio::test]
+async fn merge_and_split_publish_all_groups_and_keep_old_snapshots_readable() -> TestResult {
+    let (_dir, mut table) = populated().await?;
+    let old = table.clone();
+    let expected = rows(&old).await?;
+    let v = old.state().version;
+    let report = table.compact().await?;
+    assert_eq!(
+        report,
+        CompactReport {
+            starting_version: v,
+            committed_version: v + 1,
+            source_segments_replaced: 4,
+            replacement_segments_written: 2,
+            no_op: false
+        }
+    );
+    let reopened = TimeSeriesTable::open(table.location().clone()).await?;
+    assert_eq!(table.state(), reopened.state());
+    assert_eq!(reopened.state().segments.len(), 2);
+    assert_eq!(reopened.state().table_coverage, old.state().table_coverage);
+    assert_eq!(rows(&reopened).await?, expected);
+    assert_eq!(rows(&old).await?, expected);
+    assert_eq!(table.log.load_commit(v + 1).await?.actions.len(), 6);
+    let before = artifacts(&table).await?;
+    let noop = table.compact().await?;
+    assert_eq!(
+        noop,
+        CompactReport {
+            starting_version: v + 1,
+            committed_version: v + 1,
+            source_segments_replaced: 0,
+            replacement_segments_written: 0,
+            no_op: true
+        }
+    );
+    assert_eq!(before, artifacts(&table).await?);
+    assert_eq!(table.log.load_current_version().await?, v + 1);
+    let split = table.compact_with_target_size(NonZeroU64::MIN).await?;
+    assert_eq!(
+        (
+            split.committed_version,
+            split.source_segments_replaced,
+            split.replacement_segments_written
+        ),
+        (v + 2, 2, 8)
+    );
+    let reopened = TimeSeriesTable::open(table.location().clone()).await?;
+    assert_eq!(reopened.state(), table.state());
+    assert_eq!(rows(&reopened).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_writer_cleans_its_own_files_and_keeps_winners_readable() -> TestResult {
+    let (_dir, mut stale) = populated().await?;
+    let previous = stale.state().clone();
+    let mut winner = stale.clone();
+    winner.compact().await?;
+    let before = artifacts(&winner).await?;
+    assert!(matches!(
+        stale.compact().await,
+        Err(TableError::Compact {
+            source: CompactError::Commit {
+                source: CommitError::Conflict { .. }
+            }
+        })
+    ));
+    assert_eq!(stale.state(), &previous);
+    assert_eq!(before, artifacts(&winner).await?);
+    assert_eq!(rows(&winner).await?, rows(&stale).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncertain_publication_keeps_replacements_and_leaves_handle_on_old_snapshot() -> TestResult
+{
+    for published in [false, true] {
+        let (dir, mut table) = populated().await?;
+        let old = table.state().clone();
+        let expected = rows(&table).await?;
+        let before = artifacts(&table).await?;
+        if published {
+            storage::inject_parent_sync_failure(dir.path().join(layout::current_rel_path()));
+        } else {
+            storage::inject_write_new_failure(
+                dir.path().join(layout::commit_rel_path(old.version + 1)),
+                true,
+            );
+        }
+        let Err(TableError::Compact {
+            source: CompactError::Commit { source },
+        }) = table.compact().await
+        else {
+            panic!("expected uncertain commit");
+        };
+        assert!(source.may_have_committed());
+        assert_eq!(
+            matches!(source, CommitError::PublicationUncertain { .. }),
+            published
+        );
+        assert_eq!(table.state(), &old);
+        let after = artifacts(&table).await?;
+        assert_eq!(after.len(), before.len() + 4);
+        assert!(before.iter().all(|path| after.contains(path)));
+        let reopened = TimeSeriesTable::open(table.location().clone()).await?;
+        assert_eq!(reopened.state().version, old.version + u64::from(published));
+        assert_eq!(rows(&reopened).await?, expected);
+        for segment in reopened.state().segments.values() {
+            assert!(
+                dir.path()
+                    .join(segment.coverage_path.as_ref().unwrap())
+                    .is_file()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_before_current_rename_rolls_back_outputs_and_commit() -> TestResult {
+    let (dir, mut table) = populated().await?;
+    let old = table.state().clone();
+    let before = artifacts(&table).await?;
+    let mut pause =
+        storage::pause_atomic_write_before_rename(dir.path().join(layout::current_rel_path()));
+    let mut future = Box::pin(table.compact());
+    tokio::select! {
+        () = pause.wait_until_paused() => {},
+        result = &mut future => panic!("finished before publication pause: {result:?}"),
+    }
+    drop(future);
+    pause.release();
+    assert_eq!(before, artifacts(&table).await?);
+    assert!(
+        !dir.path()
+            .join(layout::commit_rel_path(old.version + 1))
+            .exists()
+    );
+    assert_eq!(
+        TimeSeriesTable::open(table.location().clone())
+            .await?
+            .state(),
+        &old
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_reports_both_commit_and_cleanup_failure() -> TestResult {
+    let (dir, mut table) = populated().await?;
+    let state = table.state().clone();
+    let before = artifacts(&table).await?;
+    storage::inject_write_new_failure(
+        dir.path().join(layout::commit_rel_path(state.version + 1)),
+        false,
+    );
+    storage::inject_cleanup_failure(dir.path().join(layout::ENTITY_REWRITE_DATA_DIR));
+    let Err(TableError::Compact {
+        source: CompactError::Cleanup { source, failures },
+    }) = table.compact().await
+    else {
+        panic!("expected commit and cleanup errors");
+    };
+    assert!(!source.may_have_committed());
+    assert_eq!(failures.len(), 1);
+    assert_eq!(table.state(), &state);
+    // Drop retries the failed unlink after the one-shot failure.
+    assert_eq!(before, artifacts(&table).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_op_checks_version_and_writer_protocol() -> TestResult {
+    let (_dir, mut table) = populated().await?;
+    table.compact().await?;
+    let mut stale = table.clone();
+    let mut meta = table.state().table_meta.clone();
+    meta.required_writer_features.insert("future_writer".into());
+    table
+        .log
+        .commit_with_expected_version(
+            table.state().version,
+            vec![LogAction::UpdateTableMeta(meta)],
+        )
+        .await?;
+    assert!(matches!(
+        stale.compact().await,
+        Err(TableError::Compact {
+            source: CompactError::Commit {
+                source: CommitError::Conflict { .. }
+            }
+        })
+    ));
+    table.refresh().await?;
+    assert!(matches!(
+        table.compact().await,
+        Err(TableError::Compact {
+            source: CompactError::Protocol { .. }
+        })
+    ));
+    Ok(())
+}

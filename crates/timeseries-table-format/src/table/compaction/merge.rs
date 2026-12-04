@@ -5,10 +5,9 @@ use std::{collections::HashSet, path::Path};
 use arrow::datatypes::SchemaRef;
 use futures::TryStreamExt;
 use parquet::arrow::{ArrowWriter, async_reader::ParquetRecordBatchStreamBuilder};
-use snafu::Snafu;
 use uuid::Uuid;
 
-use super::CompactionPlan;
+use super::{CompactError, CompactionPlan};
 use crate::TableLocation;
 use crate::{
     batch_schema::{BatchSchemaAlignment, MissingColumnPolicy},
@@ -23,7 +22,7 @@ use crate::{
         serde::entity_coverage_to_bytes,
     },
     formats::parquet::{
-        INSPECTION_BATCH_SIZE, SegmentCoverageError, compute_segment_entity_coverage,
+        INSPECTION_BATCH_SIZE, compute_segment_entity_coverage,
         segment_meta::segment_meta_from_parquet,
     },
     metadata::{
@@ -34,45 +33,43 @@ use crate::{
     table::{AppendWriterOptions, TimeSeriesTable},
 };
 
-#[derive(Debug, Snafu)]
-#[snafu(module)]
-pub(crate) enum StageError {
-    #[snafu(display("Invalid compaction plan or output: {reason}"))]
-    Invalid { reason: &'static str },
-    #[snafu(context(false))]
-    Protocol { source: crate::TableProtocolError },
-    #[snafu(context(false))]
-    Schema {
-        #[snafu(source(from(SchemaCompatibilityError, Box::new)))]
-        source: Box<SchemaCompatibilityError>,
-    },
-    #[snafu(context(false))]
-    Storage { source: storage::StorageError },
-    #[snafu(context(false))]
-    Parquet {
-        source: parquet::errors::ParquetError,
-    },
-    #[snafu(context(false))]
-    Arrow { source: arrow::error::ArrowError },
-    #[snafu(context(false))]
-    Inspection {
-        source: crate::transaction_log::SegmentError,
-    },
-    #[snafu(context(false))]
-    Coverage { source: SegmentCoverageError },
-    #[snafu(context(false))]
-    Sidecar { source: CoverageSidecarError },
-}
-
-/// Dropping the result removes both private objects. Source files stay live.
+/// Owns both private objects until publication transfers ownership to the log.
 pub(crate) struct StagedOutput {
     pub(crate) replacement: SegmentMeta,
-    _data: FileCleanupGuard,
-    _sidecar: FileCleanupGuard,
+    data_guard: FileCleanupGuard,
+    sidecar_guard: FileCleanupGuard,
 }
 
-fn invalid(reason: &'static str) -> StageError {
-    StageError::Invalid { reason }
+impl StagedOutput {
+    pub(crate) fn preserve(&mut self) {
+        self.data_guard.disarm();
+        self.sidecar_guard.disarm();
+    }
+
+    pub(crate) async fn cleanup(
+        &mut self,
+        location: &TableLocation,
+        failures: &mut Vec<storage::StorageError>,
+    ) {
+        let files = [
+            (
+                self.replacement.coverage_path.as_deref(),
+                &mut self.sidecar_guard,
+            ),
+            (Some(self.replacement.path.as_str()), &mut self.data_guard),
+        ];
+        for (path, guard) in files {
+            let Some(path) = path else { continue };
+            match storage::remove_file_if_exists(location.as_ref(), Path::new(path)).await {
+                Ok(()) => guard.disarm(),
+                Err(error) => failures.push(error),
+            }
+        }
+    }
+}
+
+fn invalid(reason: &'static str) -> CompactError {
+    CompactError::Invalid { reason }
 }
 
 /// One compaction's live inputs and verified replacement files awaiting publication.
@@ -84,7 +81,7 @@ pub(crate) struct StagedCompaction<'a> {
 pub(crate) async fn stage_plan<'a>(
     table: &TimeSeriesTable,
     plan: &'a [CompactionPlan<'a>],
-) -> Result<Vec<StagedCompaction<'a>>, StageError> {
+) -> Result<Vec<StagedCompaction<'a>>, CompactError> {
     table.ensure_write_compatible()?;
     let mut paths = HashSet::new();
     let mut staged = Vec::new();
@@ -123,7 +120,7 @@ async fn input_totals(
     table: &TimeSeriesTable,
     group: &CompactionPlan<'_>,
     identity: &EntityIdentity,
-) -> Result<(EntityCoverage, u64, u64), StageError> {
+) -> Result<(EntityCoverage, u64, u64), CompactError> {
     let location = table.location();
     let mut expected = EntityCoverage::empty();
     let mut rows = 0u64;
@@ -162,7 +159,7 @@ async fn input_totals(
 // Cumulative (compressed bytes, rows) at row-group boundaries in physical order.
 fn row_group_offsets(
     metadata: &parquet::file::metadata::ParquetMetaData,
-) -> Result<Vec<(u64, u64)>, StageError> {
+) -> Result<Vec<(u64, u64)>, CompactError> {
     let mut offsets = vec![(0, 0)];
     let (mut bytes, mut rows) = (0u64, 0u64);
     for group in metadata.row_groups() {
@@ -205,7 +202,7 @@ async fn stage_group(
     table: &TimeSeriesTable,
     group: &CompactionPlan<'_>,
     identity: &EntityIdentity,
-) -> Result<Vec<StagedOutput>, StageError> {
+) -> Result<Vec<StagedOutput>, CompactError> {
     let location = table.location();
     let index = table.index_spec();
     let (expected, rows, total_bytes) = input_totals(table, group, identity).await?;
@@ -345,7 +342,7 @@ impl PendingOutput {
         schema: &SchemaRef,
         attempt: Uuid,
         ordinal: u64,
-    ) -> Result<Self, StageError> {
+    ) -> Result<Self, CompactError> {
         let path = format!("{ENTITY_REWRITE_DATA_DIR}/{attempt}/{ordinal:010}.parquet");
         let data_guard = FileCleanupGuard::new_disarmed(location.as_ref(), Path::new(&path))?;
         let sink = storage::open_new_output_sink(location.as_ref(), Path::new(&path)).await?;
@@ -367,7 +364,7 @@ impl PendingOutput {
         identity: &EntityIdentity,
         observed: &mut EntityCoverage,
         attempt: Uuid,
-    ) -> Result<StagedOutput, StageError> {
+    ) -> Result<StagedOutput, CompactError> {
         let Self {
             writer,
             path,
@@ -403,7 +400,7 @@ impl PendingOutput {
         }
         sidecar_guard.arm();
         if read_entity_coverage_sidecar(location, Path::new(&sidecar)).await? != coverage {
-            return Err(StageError::Invalid {
+            return Err(CompactError::Invalid {
                 reason: "staged sidecar differs from replacement coverage",
             });
         }
@@ -411,8 +408,8 @@ impl PendingOutput {
         replacement.coverage_path = Some(sidecar);
         Ok(StagedOutput {
             replacement,
-            _data: data_guard,
-            _sidecar: sidecar_guard,
+            data_guard,
+            sidecar_guard,
         })
     }
 }

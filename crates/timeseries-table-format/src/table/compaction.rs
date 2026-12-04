@@ -1,9 +1,7 @@
 //! Plan and stage compaction for live single-entity Parquet segments.
 
-#[allow(
-    dead_code,
-    reason = "the compaction publisher will consume staged groups"
-)]
+mod error;
+pub use error::CompactError;
 pub(crate) mod merge;
 
 use std::{collections::BTreeMap, num::NonZeroU64};

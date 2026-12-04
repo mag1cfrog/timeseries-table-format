@@ -2,6 +2,7 @@
 
 mod add_columns;
 pub mod append;
+mod compact;
 mod coverage;
 mod create;
 mod open;
@@ -15,6 +16,7 @@ mod vacuum;
 
 pub use add_columns::AddColumnsError;
 pub use append::{AppendReport, AppendWriter, AppendWriterOptions, error::AppendError};
+pub use compact::CompactReport;
 pub use coverage::CoverageQueryError;
 pub use create::CreateTableError;
 pub use open::OpenTableError;
