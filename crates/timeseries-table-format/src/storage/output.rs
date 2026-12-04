@@ -227,9 +227,6 @@ enum OutputSinkInner {
 /// backend-specific commit semantics (e.g., atomic rename or multipart upload).
 pub struct OutputSink {
     inner: OutputSinkInner,
-    // Dropped after the sink removes or publishes its staging file.
-    #[cfg(feature = "cli")]
-    _export_directory: Option<export::ExportDirectory>,
 }
 
 impl OutputSink {
@@ -280,8 +277,6 @@ pub(crate) async fn open_new_output_sink(
     match location {
         StorageLocation::Local(_) => Ok(OutputSink {
             inner: OutputSinkInner::Local(LocalSink::open_new(location, rel_path).await?),
-            #[cfg(feature = "cli")]
-            _export_directory: None,
         }),
     }
 }
@@ -329,8 +324,6 @@ pub(crate) async fn open_output_sink_with_lock(
             let sink = LocalSink::open(location, rel_path, lock).await?;
             Ok(OutputSink {
                 inner: OutputSinkInner::Local(sink),
-                #[cfg(feature = "cli")]
-                _export_directory: None,
             })
         }
     }
