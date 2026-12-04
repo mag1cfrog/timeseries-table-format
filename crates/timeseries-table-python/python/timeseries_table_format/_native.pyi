@@ -214,7 +214,7 @@ class OptimizeReport:
 
     @property
     def no_op(self) -> bool:
-        """Whether no mixed live segments required rewriting."""
+        """Whether neither splitting nor compaction required a replacement."""
         ...
 
 class VacuumArtifact:
@@ -579,7 +579,7 @@ class TimeSeriesTable:
         ...
 
     def optimize(self) -> OptimizeReport:
-        """Rewrite every mixed-entity segment into single-entity segments.
+        """Split mixed-entity segments and compact files per entity in one commit (1 GiB target).
 
         Returns
         -------

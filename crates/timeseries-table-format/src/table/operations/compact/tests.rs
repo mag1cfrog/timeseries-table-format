@@ -63,6 +63,27 @@ async fn artifacts(table: &TimeSeriesTable) -> TestResult<Vec<String>> {
 }
 
 #[tokio::test]
+async fn optimize_compacts_an_already_single_entity_layout_in_one_commit() -> TestResult {
+    let (_dir, mut table) = populated().await?;
+    let before = table.clone();
+    let report = table.optimize().await?;
+    assert_eq!(report.candidate_source_segments, 0);
+    assert_eq!(
+        (
+            report.source_segments_replaced,
+            report.replacement_segments_written
+        ),
+        (4, 2)
+    );
+    assert_eq!((report.rows_read, report.rows_written), (8, 8));
+    assert_eq!(report.distinct_identities_materialized, 2);
+    assert_eq!(report.committed_version, before.state().version + 1);
+    assert_eq!(rows(&table).await?, rows(&before).await?);
+    assert!(table.optimize().await?.no_op);
+    Ok(())
+}
+
+#[tokio::test]
 async fn merge_and_split_publish_all_groups_and_keep_old_snapshots_readable() -> TestResult {
     let (_dir, mut table) = populated().await?;
     let old = table.clone();

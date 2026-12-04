@@ -4082,7 +4082,7 @@ mod tests {
             let report = table.optimize().await?;
             assert_eq!(report.committed_version, 4);
             assert_eq!(report.candidate_source_segments, 2);
-            assert_eq!(report.replacement_segments_written, 4);
+            assert_eq!(report.replacement_segments_written, 2);
             assert_eq!(report.rows_read, 4);
             assert_eq!(report.rows_written, 4);
             assert!(

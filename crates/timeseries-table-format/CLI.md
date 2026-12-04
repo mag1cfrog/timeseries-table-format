@@ -50,7 +50,7 @@ tstable append \
   --table ./my_stocks \
   --parquet ./data/aapl_bars.parquet
 
-# 3. Optionally rewrite mixed-entity segments
+# 3. Optionally split mixed-entity files and compact files per entity
 tstable optimize --table ./my_stocks
 
 # 4. Query with SQL
@@ -177,10 +177,11 @@ the number of replacements written, and `no_op`. A no-op keeps the current table
 
 ---
 
-### `optimize` - Rewrite mixed-entity segments
+### `optimize` - Split mixed segments and compact files per entity
 
-Explicitly rewrites each mixed-entity source segment into one replacement segment per complete
-entity identity. This operation is optional; mixed-entity segments remain valid table data.
+Splits mixed files by complete entity identity, then compacts the resulting files together
+with existing single-entity files. Both steps publish their final files in one commit.
+The compaction target is 1 GiB. Mixed files are valid and can be queried before optimization.
 
 ```bash
 tstable optimize --table ./data/my_table
@@ -208,11 +209,10 @@ A successful no-op prints the same fields with `no_op: true`, equal starting and
 versions, and zero counts. It exits successfully and does not create a table version. Failures
 exit nonzero with table and operation context.
 
-Optimization preserves logical rows, schema, and per-entity coverage. It does not combine small
-files or accept a target file size. Replaced source files may remain on disk until a future vacuum
-operation removes unreferenced files.
-
-Optimization may change physical row order.
+The candidate count covers mixed files. The replaced and written counts cover the live files
+removed and the final files added. Optimization preserves logical rows, schema, and per-entity
+coverage. Physical row order may change. Earlier snapshots can still read their original files.
+Use `tstable compact` to choose a different compaction target.
 
 ---
 

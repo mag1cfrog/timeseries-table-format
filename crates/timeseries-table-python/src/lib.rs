@@ -1680,7 +1680,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         rows_read: u64,
         /// Logical rows written to committed replacement segments.
         rows_written: u64,
-        /// Whether no mixed live segments required rewriting.
+        /// Whether neither splitting nor compaction required a replacement.
         no_op: bool,
     }
 
@@ -2506,7 +2506,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             Ok(report.into())
         }
 
-        /// Rewrite every mixed-entity segment into single-entity segments.
+        /// Split mixed-entity segments and compact files per entity in one commit (1 GiB target).
         ///
         /// Preserves logical rows, schema, and per-entity coverage, but may change physical row
         /// order. Query results are unordered unless the SQL query uses ORDER BY.

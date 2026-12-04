@@ -90,11 +90,17 @@ impl TimeSeriesTable {
             .collect();
         let result = self
             .log
-            .commit_with_path_preservation(starting_version, actions, || {
-                for output in &mut outputs {
-                    output.preserve();
-                }
-            })
+            .publish_commit(
+                starting_version,
+                "compact",
+                actions,
+                Default::default(),
+                || {
+                    for output in &mut outputs {
+                        output.preserve();
+                    }
+                },
+            )
             .await;
         report.committed_version = match result {
             Ok(version) => version,

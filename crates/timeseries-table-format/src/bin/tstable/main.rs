@@ -180,7 +180,7 @@ enum Command {
         target_file_size_bytes: Option<NonZeroU64>,
     },
 
-    /// Rewrite mixed-entity segments into single-entity segments
+    /// Split mixed-entity segments and compact files per entity in one commit
     Optimize {
         #[arg(long)]
         table: PathBuf,

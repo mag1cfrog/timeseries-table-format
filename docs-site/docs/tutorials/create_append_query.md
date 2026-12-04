@@ -55,8 +55,8 @@ Two NVDA rows in the same incoming interval raise `DuplicateIndexIntervalError`.
 
 ## 3. Optimize the entity layout
 
-`optimize()` explicitly rewrites each mixed source segment into one replacement
-segment per complete identity. In this example, the source segment becomes one
+`optimize()` splits mixed files by entity, then compacts files for each entity.
+In this example, the source segment becomes one
 NVDA segment and one AAPL segment inside the same logical table.
 
 Optimization is optional. It preserves the logical rows, schema, and per-entity
@@ -68,9 +68,6 @@ Calling `optimize()` again in the example returns a successful no-op. Its
 starting and committed versions are equal, so it does not create another table
 version. Replaced source files may remain on disk until a future vacuum
 operation removes unreferenced files.
-
-This operation is specific to entity layout. It does not combine small files or
-accept a target file size.
 
 ## 4. Query with SQL
 

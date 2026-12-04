@@ -103,11 +103,11 @@ def test_multi_entity_optimize_preserves_queries_across_reopen(tmp_path):
     assert report.starting_version == 4
     assert report.committed_version == 5
     assert report.candidate_source_segments == 1
-    assert report.source_segments_replaced == 1
+    assert report.source_segments_replaced == 3
     assert report.replacement_segments_written == 2
     assert report.distinct_identities_materialized == 2
-    assert report.rows_read == 4
-    assert report.rows_written == 4
+    assert report.rows_read == 8
+    assert report.rows_written == 8
     assert report.no_op is False
 
     del table

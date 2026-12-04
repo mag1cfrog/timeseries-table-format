@@ -226,9 +226,12 @@ were replaced and written. When `no_op` is true, both versions are equal.
 `TimeSeriesTable.optimize()` returns this immutable report for both rewrites and successful
 no-ops.
 
-Optimization may change physical row order. It preserves logical rows, schema, and per-entity
-coverage, but it does not combine small files or accept a target file size. Replaced source files
-may remain on disk until a future vacuum operation removes unreferenced files.
+Optimization splits mixed files by entity, then compacts single-entity files with a 1 GiB
+target. Both steps publish their final files in one commit. `candidate_source_segments` counts
+mixed files. `source_segments_replaced` includes existing single-entity files used by compaction.
+File and row counts exclude intermediate split outputs. Optimization preserves logical rows,
+schema, and per-entity coverage. Physical row order may change. Earlier snapshots can still
+read their original files.
 
 ::: timeseries_table_format.OptimizeReport
     options:

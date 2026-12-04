@@ -1,6 +1,9 @@
 //! Stage a compaction plan without changing the table snapshot.
 
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use arrow::datatypes::SchemaRef;
 use futures::TryStreamExt;
@@ -82,6 +85,14 @@ pub(crate) async fn stage_plan<'a>(
     table: &TimeSeriesTable,
     plan: &'a [CompactionPlan<'a>],
 ) -> Result<Vec<StagedCompaction<'a>>, CompactError> {
+    stage_plan_with_split_outputs(table, plan, &HashMap::new()).await
+}
+
+pub(crate) async fn stage_plan_with_split_outputs<'a>(
+    table: &TimeSeriesTable,
+    plan: &'a [CompactionPlan<'a>],
+    split_outputs: &HashMap<&str, &SegmentMeta>,
+) -> Result<Vec<StagedCompaction<'a>>, CompactError> {
     table.ensure_write_compatible()?;
     let mut paths = HashSet::new();
     let mut staged = Vec::new();
@@ -96,12 +107,17 @@ pub(crate) async fn stage_plan<'a>(
             return Err(invalid("expected a merge or split"));
         }
         for &source in &group.inputs {
-            if table.state().segments.get(&source.path) != Some(source)
+            let expected = table
+                .state()
+                .segments
+                .get(&source.path)
+                .or_else(|| split_outputs.get(source.path.as_str()).copied());
+            if expected != Some(source)
                 || source.entity_layout != first.entity_layout
                 || !paths.insert(&source.path)
             {
                 return Err(invalid(
-                    "inputs must be distinct live segments of the group's entity",
+                    "inputs must be distinct snapshot or staged split segments of the group's entity",
                 ));
             }
         }
