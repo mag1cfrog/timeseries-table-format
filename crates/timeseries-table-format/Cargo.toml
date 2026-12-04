@@ -33,6 +33,7 @@ cli = [
     "dep:tracing-subscriber",
     "tokio/macros",
     "tokio/process",
+    "tokio/signal",
     "tokio/rt-multi-thread",
 ]
 test-counters = []

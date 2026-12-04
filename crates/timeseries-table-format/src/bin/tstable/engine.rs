@@ -17,7 +17,7 @@ use snafu::ResultExt;
 use timeseries_table_format::datafusion::pretty::pretty_format_batches_compact_floats;
 use timeseries_table_format::datafusion::{TsTableProvider, default_session_config};
 use timeseries_table_format::{
-    storage::{OutputLocation, OutputSink, open_output_sink},
+    storage::{OutputLocation, OutputSink},
     table::TimeSeriesTable,
 };
 
@@ -92,9 +92,7 @@ impl OutputWriter {
     async fn create_output_writer(path: &Path, format: OutputFormat) -> CliResult<Self> {
         let spec = path.to_string_lossy();
         let out = OutputLocation::parse(&spec).context(StorageSnafu)?;
-        let sink = open_output_sink(&out.storage, &out.rel_path)
-            .await
-            .context(StorageSnafu)?;
+        let sink = out.open_export_sink().await.context(StorageSnafu)?;
 
         let writer = SinkWriter { sink };
 
@@ -318,6 +316,8 @@ impl QuerySession for DataFusionSession {
                     csv_checked = true;
                 }
                 w.write_batch(&batch)?;
+                // A ready stream can otherwise keep the interrupt handler from being polled.
+                tokio::task::yield_now().await;
             }
 
             if preview_rows_left > 0 {

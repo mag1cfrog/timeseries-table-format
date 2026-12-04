@@ -1,3 +1,6 @@
+#[cfg(feature = "cli")]
+mod export;
+
 #[cfg(test)]
 use std::{
     collections::{HashMap, HashSet},
@@ -112,15 +115,16 @@ impl LocalSink {
     ) -> StorageResult<Self> {
         let final_path = join_local(location, rel_path)?;
         let (tmp_path, file) = create_temporary_file(location, &final_path, lock).await?;
-        let writer = io::BufWriter::new(file);
-        let guard = FileCleanupGuard::new_armed(tmp_path.clone());
+        Ok(Self::staged(final_path, tmp_path, file))
+    }
 
-        Ok(Self {
-            path: tmp_path,
+    fn staged(final_path: PathBuf, path: PathBuf, file: std::fs::File) -> Self {
+        Self {
+            guard: FileCleanupGuard::new_armed(path.clone()),
+            writer: io::BufWriter::new(file),
             finish: LocalFinish::Rename(final_path),
-            writer,
-            guard,
-        })
+            path,
+        }
     }
 
     async fn open_new(location: &StorageLocation, rel_path: &Path) -> StorageResult<Self> {
@@ -205,7 +209,6 @@ impl LocalSink {
         } else {
             sync_parent_dir(&self.path)?;
         }
-
         self.guard.disarm();
         Ok(())
     }
@@ -224,6 +227,9 @@ enum OutputSinkInner {
 /// backend-specific commit semantics (e.g., atomic rename or multipart upload).
 pub struct OutputSink {
     inner: OutputSinkInner,
+    // Dropped after the sink removes or publishes its staging file.
+    #[cfg(feature = "cli")]
+    _export_directory: Option<export::ExportDirectory>,
 }
 
 impl OutputSink {
@@ -274,6 +280,8 @@ pub(crate) async fn open_new_output_sink(
     match location {
         StorageLocation::Local(_) => Ok(OutputSink {
             inner: OutputSinkInner::Local(LocalSink::open_new(location, rel_path).await?),
+            #[cfg(feature = "cli")]
+            _export_directory: None,
         }),
     }
 }
@@ -321,6 +329,8 @@ pub(crate) async fn open_output_sink_with_lock(
             let sink = LocalSink::open(location, rel_path, lock).await?;
             Ok(OutputSink {
                 inner: OutputSinkInner::Local(sink),
+                #[cfg(feature = "cli")]
+                _export_directory: None,
             })
         }
     }

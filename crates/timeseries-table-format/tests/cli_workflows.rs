@@ -1674,3 +1674,113 @@ fn cli_invalid_timestamp_granularity_reports_user_friendly_error()
     assert!(!table_root.exists());
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_cleans_up_partial_csv_export() -> StdResult<(), Box<dyn std::error::Error>> {
+    check_interrupted_export("csv", libc::SIGINT)
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_cleans_up_killed_jsonl_export() -> StdResult<(), Box<dyn std::error::Error>> {
+    check_interrupted_export("jsonl", libc::SIGKILL)
+}
+
+#[cfg(unix)]
+fn check_interrupted_export(
+    format: &str,
+    signal: i32,
+) -> StdResult<(), Box<dyn std::error::Error>> {
+    use std::{
+        fs,
+        os::unix::process::ExitStatusExt,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let temp = TempDir::new()?;
+    let table = create_table_with_segment(&temp, "trades")?;
+    let dir = temp.path().join(format);
+    fs::create_dir(&dir)?;
+    let output = dir.join(format!("report.{format}"));
+    let unrelated = dir.join("unrelated.tmp");
+    fs::write(&output, b"previous export")?;
+    fs::write(&unrelated, b"keep")?;
+    let mut query = Command::new(cli_bin());
+    query
+        .arg("query")
+        .arg("--table")
+        .arg(&table)
+        .args([
+            "--sql",
+            "SELECT value FROM range(1, 1000001) AS t(value)",
+            "--max-rows",
+            "0",
+            "--format",
+            format,
+            "--output",
+        ])
+        .arg(&output);
+    let mut writer = query.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let staging = loop {
+        let mut staged = None;
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                for file in fs::read_dir(path)? {
+                    let path = file?.path();
+                    if fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+                        staged = Some(path);
+                        break;
+                    }
+                }
+            } else if path != output
+                && path != unrelated
+                && fs::metadata(&path).is_ok_and(|m| m.len() > 0)
+            {
+                staged = Some(path);
+            }
+        }
+        if let Some(path) = staged {
+            break path;
+        }
+        if writer.try_wait()?.is_some() || Instant::now() >= deadline {
+            let _ = writer.kill();
+            return Err(
+                format!("export never staged rows: {:?}", writer.wait_with_output()?).into(),
+            );
+        }
+        thread::sleep(Duration::from_millis(2));
+    };
+    // The child is still ours and has written part of the export.
+    assert_eq!(unsafe { libc::kill(writer.id() as libc::pid_t, signal) }, 0);
+    let status = writer.wait()?;
+    assert_eq!(fs::read(&output)?, b"previous export");
+    if signal == libc::SIGINT {
+        assert_eq!(status.code(), Some(130));
+        assert!(!staging.exists(), "Ctrl-C left a partial export");
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+    } else {
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(
+            staging.is_file(),
+            "expected a partial export for retry to reclaim"
+        );
+    }
+    let retry = assert_cmd::Command::from_std(query)
+        .timeout(Duration::from_secs(30))
+        .output()?;
+    assert_cli_success(&retry);
+    assert!(!staging.exists(), "retry left a partial export");
+    assert_eq!(fs::read_dir(&dir)?.count(), 2);
+    assert_eq!(fs::read(&unrelated)?, b"keep");
+    let contents = fs::read_to_string(output)?;
+    assert_eq!(
+        contents.lines().count(),
+        1_000_000 + usize::from(format == "csv")
+    );
+    Ok(())
+}

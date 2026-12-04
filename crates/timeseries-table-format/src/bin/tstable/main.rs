@@ -221,6 +221,8 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         max_rows: usize,
 
+        /// Replace this file once the export completes. After a forced stop, retry
+        /// with the same output path to clean up the interrupted export.
         #[arg(long)]
         output: Option<PathBuf>,
 
@@ -589,6 +591,18 @@ async fn cmd_vacuum(table: &Path, older_than: DateTime<FixedOffset>, apply: bool
     Ok(())
 }
 
+// Dropping the command future unwinds its output guards before main exits.
+async fn until_interrupted<T>(command: impl Future<Output = CliResult<T>>) -> CliResult<T> {
+    tokio::select! {
+        biased;
+        signal = tokio::signal::ctrl_c() => {
+            signal.context(error::InterruptHandlerSnafu)?;
+            Err(CliError::Interrupted)
+        }
+        result = command => result,
+    }
+}
+
 async fn cmd_query_with_engine(
     engine: &dyn engine::Engine<Error = CliError>,
     sql: String,
@@ -601,7 +615,12 @@ async fn cmd_query_with_engine(
         eprintln!("Registered table as '{}' (quoted: {quoted})", name);
     }
 
-    let res = session.run_query(&sql, &opts).await?;
+    let query = session.run_query(&sql, &opts);
+    let res = if opts.output.is_some() {
+        until_interrupted(query).await?
+    } else {
+        query.await?
+    };
     if pager {
         if let Some(rendered) = render_preview(&res, &opts) {
             page_output(&rendered)?;
@@ -720,6 +739,10 @@ async fn run() -> CliResult<()> {
 async fn main() {
     if let Err(e) = run().await {
         eprintln!("{e}");
-        std::process::exit(1);
+        std::process::exit(if matches!(e, CliError::Interrupted) {
+            130
+        } else {
+            1
+        });
     }
 }

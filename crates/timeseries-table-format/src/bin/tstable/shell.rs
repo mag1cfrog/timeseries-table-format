@@ -1191,7 +1191,8 @@ fn shell_blocking(
         // Save to history best-effort
         let _ = rl.add_history_entry(trimmed);
 
-        let result = handle.block_on(process_command(&mut ctx, trimmed))?;
+        let result =
+            handle.block_on(crate::until_interrupted(process_command(&mut ctx, trimmed)))?;
         if matches!(result.action, CommandAction::Break) {
             break;
         }

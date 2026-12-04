@@ -11,6 +11,12 @@ pub type CliResult<T> = std::result::Result<T, CliError>;
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum CliError {
+    #[snafu(display("Command interrupted"))]
+    Interrupted,
+
+    #[snafu(display("Unable to listen for Ctrl-C: {source}"))]
+    InterruptHandler { source: std::io::Error },
+
     #[snafu(display("Failed to initialize CLI diagnostics: {reason}"))]
     DiagnosticsInitialization { reason: String },
 
