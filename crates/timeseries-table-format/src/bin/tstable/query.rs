@@ -129,20 +129,12 @@ fn preview_message(res: &QueryResult, opts: &QueryOpts) -> Option<String> {
 }
 
 pub async fn print_query_result(res: &QueryResult, opts: &QueryOpts, pager: bool) -> CliResult<()> {
-    let io_err = |e: std::io::Error| CliError::PathInvariantNoSource {
-        message: format!("failed to write output: {e}"),
-        path: None,
-    };
-    let mut stdout = tokio::io::stdout();
     if let Some(mut rendered) = render_preview(res, opts) {
         if pager {
             page_output_with_pager(&rendered, "less", &["-S"]).await?;
         } else {
             rendered.push('\n');
-            stdout
-                .write_all(rendered.as_bytes())
-                .await
-                .map_err(io_err)?;
+            crate::write_output(tokio::io::stdout(), &rendered).await?;
         }
     }
     let mut summary = String::new();
@@ -157,8 +149,7 @@ pub async fn print_query_result(res: &QueryResult, opts: &QueryOpts, pager: bool
     if let Some(path) = &opts.output {
         summary.push_str(&format!("wrote: {} ({:?})\n", path.display(), opts.format));
     }
-    stdout.write_all(summary.as_bytes()).await.map_err(io_err)?;
-    stdout.flush().await.map_err(io_err)
+    crate::write_output(tokio::io::stdout(), &summary).await
 }
 
 async fn page_output_with_pager(text: &str, pager: &str, args: &[&str]) -> CliResult<()> {
@@ -179,11 +170,12 @@ async fn page_output_with_pager(text: &str, pager: &str, args: &[&str]) -> CliRe
     {
         Ok(child) => child,
         Err(e) => {
-            eprintln!("warning: failed to launch pager '{pager}': {e}");
-            let mut stdout = tokio::io::stdout();
-            stdout.write_all(text.as_bytes()).await.map_err(io_err)?;
-            stdout.flush().await.map_err(io_err)?;
-            return Ok(());
+            crate::write_output(
+                tokio::io::stderr(),
+                &format!("warning: failed to launch pager '{pager}': {e}\n"),
+            )
+            .await?;
+            return crate::write_output(tokio::io::stdout(), text).await;
         }
     };
 

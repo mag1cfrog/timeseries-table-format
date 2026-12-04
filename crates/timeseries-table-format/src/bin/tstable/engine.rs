@@ -277,7 +277,7 @@ impl QuerySession for DataFusionSession {
             let df = self.ctx.sql(&explain_sql).await.context(DataFusionSnafu)?;
             let batches = df.collect().await.context(DataFusionSnafu)?;
             let rendered = pretty_format_batches_compact_floats(&batches).context(ArrowSnafu)?;
-            println!("{rendered}");
+            crate::write_output(tokio::io::stdout(), &format!("{rendered}\n")).await?;
         }
 
         let start = Instant::now();

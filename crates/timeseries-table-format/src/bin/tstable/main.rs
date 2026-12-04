@@ -8,7 +8,7 @@ mod shell;
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,6 +35,7 @@ use timeseries_table_format::{
     },
     transaction_log::log_store::validate_commit_metadata_size,
 };
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::{
     error::{
@@ -454,6 +455,14 @@ async fn cmd_history(table: &Path, limit: Option<usize>) -> CliResult<()> {
     print_commit_history(&handle, table, limit).await
 }
 
+async fn write_output(mut stream: impl AsyncWrite + Unpin, text: &str) -> CliResult<()> {
+    stream
+        .write_all(text.as_bytes())
+        .await
+        .context(error::WriteOutputSnafu)?;
+    stream.flush().await.context(error::WriteOutputSnafu)
+}
+
 async fn print_commit_history(
     table: &TimeSeriesTable,
     table_root: &Path,
@@ -462,14 +471,17 @@ async fn print_commit_history(
     let entries = table.history(limit).await.context(ReadHistorySnafu {
         table: table_root.display().to_string(),
     })?;
-    let mut output = io::stdout().lock();
+    let mut output = tokio::io::BufWriter::new(tokio::io::stdout());
+    let mut row = Vec::new();
     for entry in entries {
-        serde_json::to_writer(&mut output, &entry)
+        row.clear();
+        serde_json::to_writer(&mut row, &entry)
             .map_err(io::Error::from)
             .context(WriteHistorySnafu)?;
-        output.write_all(b"\n").context(WriteHistorySnafu)?;
+        row.push(b'\n');
+        output.write_all(&row).await.context(WriteHistorySnafu)?;
     }
-    output.flush().context(WriteHistorySnafu)
+    output.flush().await.context(WriteHistorySnafu)
 }
 
 fn print_optimize_report(report: &OptimizeReport) {

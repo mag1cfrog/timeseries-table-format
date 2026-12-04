@@ -1908,3 +1908,44 @@ async fn interrupt_preserves_terminal_settings_with_redirected_stdout()
     assert_eq!(tcgetattr(&pty.slave)?, original);
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigint_stops_shell_builtin_with_blocked_output()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let temp = TempDir::new()?;
+    let table = create_table_with_segment(&temp, "trades")?;
+    let mut shell = tokio::process::Command::new(cli_bin())
+        .arg("shell")
+        .arg("--table")
+        .arg(table)
+        .env("TERM", "dumb")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = shell.stdin.take().ok_or("missing shell stdin")?;
+    let mut stdout = BufReader::new(shell.stdout.take().ok_or("missing shell stdout")?);
+    // A single builtin response exceeds the pipe capacity. Its prefix proves
+    // the shell is already writing, independent of how quickly it reads stdin.
+    let command = format!("alias {}\n", "a".repeat(4 * 1024 * 1024));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        stdin.write_all(command.as_bytes()).await?;
+        let mut banner = Vec::new();
+        while !banner.ends_with(b"alias: ") {
+            banner.push(stdout.read_u8().await?);
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    let pid = shell.id().ok_or("shell exited during builtin output")?;
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
+    // Leave stdout undrained and stdin open until the child exits.
+    let status = tokio::time::timeout(Duration::from_secs(3), shell.wait()).await??;
+    assert_eq!(status.code(), Some(130));
+    Ok(())
+}
