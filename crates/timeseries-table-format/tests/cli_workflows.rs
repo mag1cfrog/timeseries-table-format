@@ -854,23 +854,26 @@ fn cli_compact_merges_files_and_skips_files_over_target()
 
 #[cfg(unix)]
 #[test]
-fn cli_compact_only_updates_the_table_at_the_exact_path()
--> StdResult<(), Box<dyn std::error::Error>> {
+fn cli_compact_and_query_use_the_exact_table_path() -> StdResult<(), Box<dyn std::error::Error>> {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
-    for (requested, neighbor) in [
-        (OsStr::new("prices "), "prices"),
-        (OsStr::from_bytes(b"prices-\xff"), "prices-\u{fffd}"),
+    for (requested, alias, neighbor) in [
+        (OsStr::new("prices "), "prices_", "prices"),
+        (
+            OsStr::from_bytes(b"prices-\xff"),
+            "prices__",
+            "prices-\u{fffd}",
+        ),
     ] {
         let tmp = TempDir::new()?;
         let requested = tmp.path().join(requested);
         let neighbor = tmp.path().join(neighbor);
         let setup = tmp.path().join("setup");
         let source = tmp.path().join("source.parquet");
-        for root in [&requested, &neighbor] {
+        for (root, symbol) in [(&requested, "A"), (&neighbor, "B")] {
             create_table_via_cli(&setup, "1m", &["symbol"])?;
             for tick in [0, 60_000] {
-                write_parquet_rows(&source, &[(tick, "A", 1.0)])?;
+                write_parquet_rows(&source, &[(tick, symbol, 1.0)])?;
                 assert_cli_success(
                     &Command::new(cli_bin())
                         .args(["append", "--table"])
@@ -890,6 +893,18 @@ fn cli_compact_only_updates_the_table_at_the_exact_path()
         );
         assert_eq!(open_table_blocking(&requested)?.state().version, 4);
         assert_eq!(open_table_blocking(&neighbor)?.state().version, 3);
+        let csv = tmp.path().join("result.csv");
+        assert_cli_success(
+            &Command::new(cli_bin())
+                .args(["query", "--table"])
+                .arg(&requested)
+                .arg("--sql")
+                .arg(format!("SELECT symbol FROM {alias} ORDER BY ts"))
+                .args(["--format", "csv", "--output"])
+                .arg(&csv)
+                .output()?,
+        );
+        assert_eq!(std::fs::read_to_string(csv)?, "symbol\nA\nA\n");
     }
     Ok(())
 }

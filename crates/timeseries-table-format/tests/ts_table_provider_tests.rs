@@ -958,6 +958,33 @@ async fn scans_preserve_special_characters_in_table_paths() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn scans_distinguish_non_utf8_roots_in_the_same_session() -> TestResult {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let tmp = TempDir::new()?;
+    let ctx = SessionContext::new();
+    let rows = [(0, "A", 1.0), (1, "B", 2.0)];
+    for (alias, name, row) in [("a", b"t-\xfe", rows[0]), ("b", b"t-\xff", rows[1])] {
+        let location = TableLocation::local(tmp.path().join(OsStr::from_bytes(name)));
+        let mut table = TimeSeriesTable::create(location, make_table_meta(false)?).await?;
+        table.append(make_append_batch(&[row])?).await?;
+        ctx.register_table(alias, Arc::new(TsTableProvider::try_new(Arc::new(table))?))?;
+    }
+    let batches = collect_batches(
+        &ctx,
+        "SELECT * FROM a UNION ALL SELECT * FROM b ORDER BY ts",
+    )
+    .await?;
+    let expected = make_append_batch(&rows)?;
+    assert_eq!(
+        arrow::compute::concat_batches(&expected.schema(), &batches)?,
+        expected
+    );
+    Ok(())
+}
+
 fn explain_plan_text(batches: &[RecordBatch]) -> Result<String, Box<dyn std::error::Error>> {
     let mut out = Vec::new();
     for batch in batches {

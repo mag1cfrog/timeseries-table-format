@@ -1,12 +1,10 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "datafusion")]
-use object_store::path::Path as ObjectStorePath;
+use datafusion::execution::{object_store::ObjectStoreUrl, runtime_env::RuntimeEnv};
 #[cfg(feature = "datafusion")]
-use snafu::{IntoError, ResultExt};
+use object_store::{local::LocalFileSystem, path::Path as ObjectStorePath};
 
-#[cfg(feature = "datafusion")]
-use crate::storage::{OtherIoSnafu, StorageBackendError};
 use crate::storage::{StorageError, StorageLocation, StorageResult};
 
 /// Table root location with table-scoped semantics.
@@ -47,31 +45,26 @@ impl TableLocation {
     }
 
     #[cfg(feature = "datafusion")]
-    pub(crate) fn object_store_url(&self) -> String {
-        match self.as_ref() {
-            StorageLocation::Local(_) => "file://".to_owned(),
+    pub(crate) fn scan_object_store(
+        &self,
+        runtime: &RuntimeEnv,
+    ) -> datafusion::error::Result<(ObjectStoreUrl, ObjectStorePath)> {
+        let StorageLocation::Local(root) = self.storage();
+        let root = std::path::absolute(root)?;
+        if root.to_str().is_some() {
+            return Ok((
+                ObjectStoreUrl::local_filesystem(),
+                ObjectStorePath::from_absolute_path(root)?,
+            ));
         }
-    }
 
-    #[cfg(feature = "datafusion")]
-    pub(crate) fn object_store_path(&self, relative_path: &Path) -> StorageResult<ObjectStorePath> {
-        let (normalized, native_path) = normalize_relative_storage_path(relative_path)?;
-
-        match self.as_ref() {
-            StorageLocation::Local(root) => {
-                let absolute = std::path::absolute(root.join(native_path))
-                    .map_err(StorageBackendError::from)
-                    .context(OtherIoSnafu {
-                        path: normalized.clone(),
-                    })?;
-
-                ObjectStorePath::from_absolute_path(absolute).map_err(|source| {
-                    OtherIoSnafu { path: normalized }.into_error(StorageBackendError::from(
-                        std::io::Error::new(std::io::ErrorKind::InvalidInput, source),
-                    ))
-                })
-            }
-        }
+        // Object keys require UTF-8. Keep the native root in the store and use relative keys.
+        let root = std::fs::canonicalize(root)?;
+        let id = blake3::hash(root.as_os_str().as_encoded_bytes());
+        let url = ObjectStoreUrl::parse(format!("tstable://{id}"))?;
+        let store = LocalFileSystem::new_with_prefix(root)?;
+        runtime.register_object_store(url.as_ref(), std::sync::Arc::new(store));
+        Ok((url, ObjectStorePath::default()))
     }
 }
 
