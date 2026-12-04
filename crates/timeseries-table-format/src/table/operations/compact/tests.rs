@@ -137,12 +137,16 @@ async fn merge_and_split_publish_all_groups_and_keep_old_snapshots_readable() ->
 }
 
 #[tokio::test]
-async fn stale_writer_cleans_its_own_files_and_keeps_winners_readable() -> TestResult {
-    let (_dir, mut stale) = populated().await?;
-    let previous = stale.state().clone();
-    let mut winner = stale.clone();
-    winner.compact().await?;
-    let before = artifacts(&winner).await?;
+async fn stale_maintenance_handles_fail_before_creating_rewrites() -> TestResult {
+    let (dir, mut stale) = populated().await?;
+    let version = stale.state().version;
+    stale
+        .log
+        .commit_with_expected_version(
+            version,
+            vec![LogAction::UpdateTableMeta(stale.state().table_meta.clone())],
+        )
+        .await?;
     assert!(matches!(
         stale.compact().await,
         Err(TableError::Compact {
@@ -151,8 +155,48 @@ async fn stale_writer_cleans_its_own_files_and_keeps_winners_readable() -> TestR
             }
         })
     ));
+    assert!(matches!(
+        stale.optimize().await,
+        Err(TableError::Optimize {
+            source: crate::table::OptimizeError::Commit {
+                source: CommitError::Conflict { .. }
+            }
+        })
+    ));
+    assert!(!dir.path().join(layout::ENTITY_REWRITE_DATA_DIR).exists());
+    assert_eq!(stale.state().version, version);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_writer_cleans_its_own_files_and_keeps_winners_readable() -> TestResult {
+    let (dir, mut stale) = populated().await?;
+    let previous = stale.state().clone();
+    let mut winner = stale.clone();
+    let mut expected = artifacts(&winner).await?;
+    let mut pause = storage::pause_write_new_after_create(dir.path().join(SEGMENT_COVERAGE_DIR));
+    let mut compaction = Box::pin(stale.compact());
+    tokio::select! {
+        () = pause.wait_until_paused() => {},
+        result = &mut compaction => panic!("finished before staging pause: {result:?}"),
+    }
+    winner.compact().await?;
+    for segment in winner.state().segments.values() {
+        expected.push(segment.path.clone());
+        expected.push(segment.coverage_path.clone().unwrap());
+    }
+    expected.sort();
+    pause.release();
+    assert!(matches!(
+        compaction.await,
+        Err(TableError::Compact {
+            source: CompactError::Commit {
+                source: CommitError::Conflict { .. }
+            }
+        })
+    ));
     assert_eq!(stale.state(), &previous);
-    assert_eq!(before, artifacts(&winner).await?);
+    assert_eq!(expected, artifacts(&winner).await?);
     assert_eq!(rows(&winner).await?, rows(&stale).await?);
     Ok(())
 }

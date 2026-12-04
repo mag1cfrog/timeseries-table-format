@@ -488,6 +488,7 @@ impl TimeSeriesTable {
             }
 
             let starting_version = self.state.version;
+            self.log.check_current_version(starting_version).await?;
             let mut removed = mixed_segment_candidates(&self.state)?;
             let mixed_count = count("candidate_source_segments", removed.len())?;
             tracing::Span::current().record("candidate_source_segments", mixed_count);
@@ -1347,17 +1348,25 @@ mod tests {
         append_mixed_source(&mut table, temp.path(), "data/candidate.parquet", 0).await?;
         append_mixed_source(&mut table, temp.path(), "data/other.parquet", 240_000).await?;
         let state_before = table.state().clone();
-        let mut concurrent = TimeSeriesTable::open(location).await?;
-        append_mixed_source(
-            &mut concurrent,
-            temp.path(),
-            "data/concurrent.parquet",
-            120_000,
-        )
-        .await?;
+        let concurrent = TimeSeriesTable::open(location).await?;
         let objects_before = optimization_objects(temp.path()).expect("optimization objects");
-
-        let error = table.optimize().await.expect_err("stale commit must fail");
+        let mut pause =
+            crate::storage::pause_write_new_after_create(temp.path().join(SEGMENT_COVERAGE_DIR));
+        let mut optimization = Box::pin(table.optimize());
+        tokio::select! {
+            () = pause.wait_until_paused() => {},
+            result = &mut optimization => panic!("finished before staging pause: {result:?}"),
+        }
+        concurrent
+            .log
+            .commit_with_expected_version(
+                state_before.version,
+                vec![LogAction::UpdateTableMeta(state_before.table_meta.clone())],
+            )
+            .await
+            .expect("concurrent commit");
+        pause.release();
+        let error = optimization.await.expect_err("stale commit must fail");
 
         assert!(matches!(
             error,
@@ -1825,6 +1834,11 @@ mod tests {
         .await?;
         append_mixed_source(&mut table, temp.path(), "data/candidate.parquet", 0).await?;
         table.state.version = u64::MAX;
+        std::fs::write(
+            temp.path().join(layout::current_rel_path()),
+            u64::MAX.to_string(),
+        )
+        .expect("set CURRENT to the last representable version");
         let objects_before = optimization_objects(temp.path()).expect("optimization objects");
 
         let error = table

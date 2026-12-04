@@ -59,6 +59,7 @@ impl TimeSeriesTable {
     ) -> Result<CompactReport, CompactError> {
         self.ensure_write_compatible()?;
         let starting_version = self.state.version;
+        self.log.check_current_version(starting_version).await?;
         let plan = plan_compaction(&self.state, target)?;
         let mut staged = stage_plan(self, &plan).await?;
         let mut removed = Vec::new();
