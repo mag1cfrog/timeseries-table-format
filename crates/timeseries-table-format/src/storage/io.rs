@@ -832,23 +832,48 @@ pub(crate) async fn write_atomic_with_publication(
     }
 }
 
+fn open_local_regular_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Opening a FIFO can block before we can inspect its file type.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.read(true).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Open a checked regular file for seekable reads on a blocking worker.
+pub(crate) async fn open_regular_file(
+    location: &StorageLocation,
+    rel_path: &Path,
+) -> StorageResult<std::fs::File> {
+    let path = join_local(location, rel_path)?;
+    let opened = tokio::task::spawn_blocking(move || open_local_regular_file(&path))
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result);
+    let path = rel_path.display().to_string();
+    match opened {
+        Ok(file) => Ok(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(StorageBackendError::from(e)).context(NotFoundSnafu { path })
+        }
+        Err(e) => Err(StorageBackendError::from(e)).context(OtherIoSnafu { path }),
+    }
+}
+
 async fn read_local_regular_file(path: PathBuf) -> io::Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
-        let mut options = std::fs::OpenOptions::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // Opening a FIFO can block before we can inspect its file type.
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        let mut file = options.read(true).open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a regular file",
-            ));
-        }
+        let mut file = open_local_regular_file(&path)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         Ok(bytes)

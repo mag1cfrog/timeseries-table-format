@@ -1,6 +1,5 @@
 //! Read and publish compressed Parquet snapshots under `_timeseries_log/checkpoints/`.
 
-use bytes::Bytes;
 use parquet::errors::ParquetError;
 use snafu::{Backtrace, ResultExt, Snafu};
 use tokio::task::{JoinError, spawn_blocking};
@@ -122,9 +121,9 @@ impl TransactionLogStore {
         let path = layout::checkpoint_rel_path(version);
         let lock =
             if latest == Some(version) || storage::regular_file_exists(location, &path).await? {
-                let bytes = storage::read_all_bytes(location, &path).await?;
+                let file = storage::open_regular_file(location, &path).await?;
                 let matches = spawn_blocking(move || {
-                    decode_checkpoint(Bytes::from(bytes), version).map(|stored| stored == state)
+                    decode_checkpoint(file, version).map(|stored| stored == state)
                 })
                 .await
                 .map_err(codec_worker_error)
@@ -184,13 +183,13 @@ impl TransactionLogStore {
         };
         let version = parse_checkpoint_version(&contents, current)
             .ok_or(CommitError::InvalidCheckpointPointer { contents, current })?;
-        let bytes = storage::read_all_bytes(
+        let file = storage::open_regular_file(
             self.location().as_ref(),
             &layout::checkpoint_rel_path(version),
         )
         .await
         .map_err(|source| CommitError::Storage { source })?;
-        let state = spawn_blocking(move || decode_checkpoint(Bytes::from(bytes), version))
+        let state = spawn_blocking(move || decode_checkpoint(file, version))
             .await
             .map_err(codec_worker_error)
             .flatten()
