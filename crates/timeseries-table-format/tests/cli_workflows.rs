@@ -2029,3 +2029,45 @@ async fn sigint_stops_shell_while_the_history_file_is_locked()
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn shell_reports_export_after_pager_quits_early() -> StdResult<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new()?;
+    let table = create_table_with_segment(&tmp, "trades")?;
+    let pager = tmp.path().join("less");
+    for code in [0, 1] {
+        std::fs::write(&pager, format!("#!/bin/sh\nexit {code}\n"))?;
+        std::fs::set_permissions(&pager, std::fs::Permissions::from_mode(0o700))?;
+        let export = tmp.path().join(format!("export-{code}.csv"));
+        let input = format!(
+            "\\pager\nquery --max-rows 4096 --output {} -- SELECT repeat('x', 256) AS value FROM range(4096)\nexit\n",
+            export.display()
+        );
+        let output = assert_cmd::Command::new(cli_bin())
+            .args(["shell", "--table"])
+            .arg(&table)
+            .env("TERM", "dumb")
+            .env("PATH", tmp.path())
+            .write_stdin(input)
+            .timeout(std::time::Duration::from_secs(30))
+            .output()?;
+        assert_cli_success(&output);
+        assert_eq!(std::fs::read_to_string(&export)?.lines().count(), 4097);
+        let stdout = String::from_utf8(output.stdout)?;
+        assert!(stdout.contains("total_rows: 4096"), "{stdout}");
+        assert!(
+            stdout.contains(&format!("wrote: {} (Csv)", export.display())),
+            "{stdout}"
+        );
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(
+            stderr.contains("warning: pager exited"),
+            code != 0,
+            "{stderr}"
+        );
+    }
+    Ok(())
+}

@@ -153,8 +153,8 @@ pub async fn print_query_result(res: &QueryResult, opts: &QueryOpts, pager: bool
 }
 
 async fn page_output_with_pager(text: &str, pager: &str, args: &[&str]) -> CliResult<()> {
-    let spawn_err = |e: std::io::Error| CliError::PathInvariantNoSource {
-        message: format!("failed to spawn pager: {e}"),
+    let wait_err = |e: std::io::Error| CliError::PathInvariantNoSource {
+        message: format!("failed to wait for pager: {e}"),
         path: None,
     };
     let io_err = |e: std::io::Error| CliError::PathInvariantNoSource {
@@ -179,12 +179,22 @@ async fn page_output_with_pager(text: &str, pager: &str, args: &[&str]) -> CliRe
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes()).await.map_err(io_err)?;
-        drop(stdin);
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(text.as_bytes()).await
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(io_err(e));
     }
 
-    child.wait().await.map_err(spawn_err)?;
+    // Quitting a pager early closes its input while the preview is still being written.
+    let status = child.wait().await.map_err(wait_err)?;
+    if !status.success() {
+        crate::write_output(
+            tokio::io::stderr(),
+            &format!("warning: pager exited with {status}\n"),
+        )
+        .await?;
+    }
     Ok(())
 }
 
