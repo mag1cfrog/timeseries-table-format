@@ -316,8 +316,6 @@ impl QuerySession for DataFusionSession {
                     csv_checked = true;
                 }
                 w.write_batch(&batch)?;
-                // A ready stream can otherwise keep the interrupt handler from being polled.
-                tokio::task::yield_now().await;
             }
 
             if preview_rows_left > 0 {

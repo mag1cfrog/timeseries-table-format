@@ -219,7 +219,7 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         max_rows: usize,
 
-        /// Replace this file once the export completes. After a forced stop, retry
+        /// Replace this file once the export completes. After an interruption, retry
         /// with the same output path to clean up the interrupted export.
         /// Unix exports are owner-only. Directories along the output path must
         /// belong to you or root and have the sticky bit if shared writable.
@@ -602,18 +602,6 @@ async fn cmd_vacuum(table: &Path, older_than: DateTime<FixedOffset>, apply: bool
     Ok(())
 }
 
-// Dropping the command future unwinds its output guards before main exits.
-async fn until_interrupted<T>(command: impl Future<Output = CliResult<T>>) -> CliResult<T> {
-    tokio::select! {
-        biased;
-        signal = tokio::signal::ctrl_c() => {
-            signal.context(error::InterruptHandlerSnafu)?;
-            Err(CliError::Interrupted)
-        }
-        result = command => result,
-    }
-}
-
 async fn cmd_query_with_engine(
     engine: &dyn engine::Engine<Error = CliError>,
     sql: String,
@@ -626,15 +614,8 @@ async fn cmd_query_with_engine(
         eprintln!("Registered table as '{}' (quoted: {quoted})", name);
     }
 
-    let query = async {
-        let result = session.run_query(&sql, &opts).await?;
-        print_query_result(&result, &opts, pager).await
-    };
-    if opts.output.is_some() {
-        until_interrupted(query).await
-    } else {
-        query.await
-    }
+    let result = session.run_query(&sql, &opts).await?;
+    print_query_result(&result, &opts, pager).await
 }
 
 async fn cmd_query(args: QueryArgs) -> CliResult<()> {
@@ -740,10 +721,6 @@ async fn run() -> CliResult<()> {
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
-        if matches!(e, CliError::Interrupted) {
-            // stderr may share the blocked preview pipe.
-            std::process::exit(130);
-        }
         eprintln!("{e}");
         std::process::exit(1);
     }

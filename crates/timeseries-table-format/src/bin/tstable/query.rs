@@ -162,12 +162,7 @@ async fn page_output_with_pager(text: &str, pager: &str, args: &[&str]) -> CliRe
         path: None,
     };
 
-    let mut child = match Command::new(pager)
-        .args(args)
-        .stdin(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+    let mut child = match Command::new(pager).args(args).stdin(Stdio::piped()).spawn() {
         Ok(child) => child,
         Err(e) => {
             crate::write_output(

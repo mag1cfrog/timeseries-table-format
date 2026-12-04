@@ -1110,7 +1110,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 }
 
 fn open_shell(
-    handle: Handle,
+    handle: &Handle,
     table_root: Option<PathBuf>,
     backend: BackendArg,
 ) -> CliResult<(ShellContext, String)> {
@@ -1183,15 +1183,7 @@ async fn run_shell(
         path: None,
     })?;
 
-    // Rustyline waits for history file locks synchronously.
-    let path = history_path.clone();
-    let (mut rl, loaded) = tokio::task::spawn_blocking(move || {
-        let loaded = rl.load_history(&path);
-        (rl, loaded)
-    })
-    .await
-    .map_err(shell_thread_error)?;
-    if let Err(e) = loaded {
+    if let Err(e) = rl.load_history(&history_path) {
         write_output(
             stderr(),
             &format!(
@@ -1218,21 +1210,12 @@ async fn run_shell(
         }
         let prompt = format_prompt();
 
-        // Readline may wait on a pipe indefinitely. Keep the shell future
-        // interruptible while the editor owns stdin on a blocking thread.
-        let (editor, line) = tokio::task::spawn_blocking(move || {
-            // With redirected output there is no editor display. Keep terminal stdin
-            // in canonical mode even if SIGINT detaches this blocked read.
-            let line = if io::stdin().is_terminal() && !io::stdout().is_terminal() {
-                read_plain_line(&prompt)
-            } else {
-                rl.readline(&prompt)
-            };
-            (rl, line)
-        })
-        .await
-        .map_err(shell_thread_error)?;
-        rl = editor;
+        // A redirected display does not need raw terminal input.
+        let line = if io::stdin().is_terminal() && !io::stdout().is_terminal() {
+            read_plain_line(&prompt)
+        } else {
+            rl.readline(&prompt)
+        };
         let line = match line {
             Ok(l) => l,
             Err(ReadlineError::Interrupted) => {
@@ -1267,11 +1250,7 @@ async fn run_shell(
         }
     }
 
-    let path = history_path.clone();
-    let saved = tokio::task::spawn_blocking(move || append_session_history(&mut rl, &path, added))
-        .await
-        .map_err(shell_thread_error)?;
-    if let Err(e) = saved {
+    if let Err(e) = append_session_history(&mut rl, &history_path, added) {
         write_output(
             stderr(),
             &format!(
@@ -1296,25 +1275,22 @@ fn read_plain_line(prompt: &str) -> rustyline::Result<String> {
     }
 }
 
-fn shell_thread_error(error: tokio::task::JoinError) -> CliError {
-    CliError::PathInvariantNoSource {
-        message: format!("shell thread failed: {error}"),
-        path: None,
-    }
-}
-
-/// Run the shell with one interrupt listener across input and command execution.
+/// Run blocking terminal input and history operations on a dedicated blocking task.
 pub async fn cmd_shell(
     table_root: Option<PathBuf>,
     history: Option<PathBuf>,
     backend: BackendArg,
 ) -> CliResult<()> {
     let handle = Handle::current();
-    let (ctx, table_name) =
-        tokio::task::spawn_blocking(move || open_shell(handle, table_root, backend))
-            .await
-            .map_err(shell_thread_error)??;
-    crate::until_interrupted(run_shell(ctx, table_name, history)).await
+    tokio::task::spawn_blocking(move || {
+        let (ctx, table_name) = open_shell(&handle, table_root, backend)?;
+        handle.block_on(run_shell(ctx, table_name, history))
+    })
+    .await
+    .map_err(|error| CliError::PathInvariantNoSource {
+        message: format!("shell thread failed: {error}"),
+        path: None,
+    })?
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
 #![allow(missing_docs)]
 
 use std::num::NonZeroU64;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -1677,7 +1679,7 @@ fn cli_invalid_timestamp_granularity_reports_user_friendly_error()
 
 #[cfg(unix)]
 #[test]
-fn ctrl_c_cleans_up_partial_csv_export() -> StdResult<(), Box<dyn std::error::Error>> {
+fn retry_cleans_up_interrupted_csv_export() -> StdResult<(), Box<dyn std::error::Error>> {
     check_interrupted_export("csv", libc::SIGINT)
 }
 
@@ -1694,7 +1696,6 @@ fn check_interrupted_export(
 ) -> StdResult<(), Box<dyn std::error::Error>> {
     use std::{
         fs,
-        os::unix::process::ExitStatusExt,
         process::Stdio,
         thread,
         time::{Duration, Instant},
@@ -1759,12 +1760,8 @@ fn check_interrupted_export(
     assert_eq!(unsafe { libc::kill(writer.id() as libc::pid_t, signal) }, 0);
     let status = writer.wait()?;
     assert_eq!(fs::read(&output)?, b"previous export");
-    if signal == libc::SIGINT {
-        assert_eq!(status.code(), Some(130));
-        assert!(!staging.exists(), "Ctrl-C left a partial export");
-        assert_eq!(fs::read_dir(&dir)?.count(), 2);
-    } else {
-        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    assert_eq!(status.signal(), Some(signal));
+    if signal == libc::SIGKILL {
         assert!(
             staging.is_file(),
             "expected a partial export for retry to reclaim"
@@ -1821,7 +1818,7 @@ async fn shell_honors_sigint_at_the_second_piped_prompt()
     assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
     // Keep stdin open: EOF would mask an ignored interrupt.
     let status = tokio::time::timeout(Duration::from_secs(3), shell.wait()).await??;
-    assert_eq!(status.code(), Some(130));
+    assert_eq!(status.signal(), Some(libc::SIGINT));
     drop(stdin);
     Ok(())
 }
@@ -1858,7 +1855,7 @@ async fn sigint_stops_a_blocked_preview_after_export() -> StdResult<(), Box<dyn 
     let pid = query.id().ok_or("query exited before preview")?;
     assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
     let status = tokio::time::timeout(Duration::from_secs(3), query.wait()).await??;
-    assert_eq!(status.code(), Some(130));
+    assert_eq!(status.signal(), Some(libc::SIGINT));
     Ok(())
 }
 
@@ -1904,7 +1901,7 @@ async fn interrupt_preserves_terminal_settings_with_redirected_stdout()
     let pid = shell.id().ok_or("shell exited before interrupt")?;
     assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
     let status = tokio::time::timeout(Duration::from_secs(3), shell.wait()).await??;
-    assert_eq!(status.code(), Some(130));
+    assert_eq!(status.signal(), Some(libc::SIGINT));
     assert_eq!(tcgetattr(&pty.slave)?, original);
     Ok(())
 }
@@ -1946,7 +1943,7 @@ async fn sigint_stops_shell_builtin_with_blocked_output()
     assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
     // Leave stdout undrained and stdin open until the child exits.
     let status = tokio::time::timeout(Duration::from_secs(3), shell.wait()).await??;
-    assert_eq!(status.code(), Some(130));
+    assert_eq!(status.signal(), Some(libc::SIGINT));
     Ok(())
 }
 
@@ -2024,7 +2021,7 @@ async fn sigint_stops_shell_while_the_history_file_is_locked()
         .await??;
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
         let status = tokio::time::timeout(Duration::from_secs(3), shell.wait()).await??;
-        assert_eq!(status.code(), Some(130));
+        assert_eq!(status.signal(), Some(libc::SIGINT));
         assert_eq!(fs::read(&path)?, original);
     }
     Ok(())
