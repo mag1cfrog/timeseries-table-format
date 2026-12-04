@@ -146,7 +146,7 @@ impl TimeSeriesTable {
         Ok(identity)
     }
 
-    async fn read_and_validate_entity_coverage_sidecar(
+    pub(super) async fn read_and_validate_entity_coverage_sidecar(
         &self,
         path: &Path,
     ) -> Result<EntityCoverage, CoverageSidecarError> {

@@ -1,6 +1,6 @@
 use super::{
-    AppendError, AppendReport, AppendTelemetry, LogAction, PendingAppendSegment, TimeSeriesTable,
-    checked_next_version, ensure_existing_segments_have_coverage,
+    AppendError, AppendReport, AppendTelemetry, ExistingRows, LogAction, PendingAppendSegment,
+    TimeSeriesTable, checked_next_version, ensure_existing_segments_have_coverage,
 };
 use crate::transaction_log::CommitError;
 use std::{collections::BTreeMap, time::Duration};
@@ -13,6 +13,7 @@ impl PendingAppendSegment {
         mut next_version: u64,
         max_retries: u32,
         commit_metadata: BTreeMap<String, String>,
+        existing_rows: ExistingRows,
         telemetry: &mut AppendTelemetry,
     ) -> Result<AppendReport, AppendError> {
         let original_base = table.state.version;
@@ -25,7 +26,12 @@ impl PendingAppendSegment {
             let target = candidate.as_mut().unwrap_or(&mut *table);
             let attempt_base = target.state.version;
             let result = target
-                .publish_generated_parquet_segment(&mut finished, next_version, telemetry)
+                .publish_generated_parquet_segment(
+                    &mut finished,
+                    next_version,
+                    existing_rows,
+                    telemetry,
+                )
                 .await;
             let error = match result {
                 Ok(report) => {

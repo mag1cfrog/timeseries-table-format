@@ -187,6 +187,37 @@ pub enum AppendError {
         example_index_interval: Box<IndexInterval>,
     },
 
+    /// A keep-new append would replace only part of a live segment.
+    #[snafu(display(
+        "Cannot replace {segment_path}: incoming keys cover {matched_rows} of {segment_rows} rows"
+    ))]
+    PartialSegmentReplacement {
+        /// Existing segment that also has rows to retain.
+        segment_path: String,
+        /// Number of old keys supplied by the input.
+        matched_rows: u128,
+        /// Physical rows in the existing segment, including rows without keys.
+        segment_rows: u64,
+    },
+
+    /// A keep-new input row has no usable ordered index.
+    #[snafu(display("append_keep_new requires a non-null ordered index in column {column}"))]
+    NullKeepNewIndex {
+        /// Registered ordered-index column.
+        column: String,
+    },
+
+    /// Segment sidecars disagree with the snapshot about how many old keys would be replaced.
+    #[snafu(display(
+        "Cannot replace segments: snapshot coverage matched {snapshot_matches} keys but segment coverage matched {segment_matches}"
+    ))]
+    ReplacementCoverageMismatch {
+        /// Conflicts derived from the table coverage snapshot.
+        snapshot_matches: u128,
+        /// Conflicts derived from live segment sidecars.
+        segment_matches: u128,
+    },
+
     /// An entity-aware generated segment produced no entity coverage.
     #[snafu(display("No entity coverage derived while appending segment {segment_path}"))]
     EmptySegmentEntityCoverage {

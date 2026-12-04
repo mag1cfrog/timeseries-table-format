@@ -1,7 +1,8 @@
 use super::{
     AppendError, AppendReport, AppendTelemetry, AppendWriterOptions, ArrowInputSnafu,
-    ArrowRecordBatch, BatchSchemaAlignment, DEFAULT_COMMIT_RETRIES, KeepExistingFilter,
-    PendingAppendSegment, SchemaRef, TableError, TimeSeriesTable, checked_next_version,
+    ArrowRecordBatch, BatchSchemaAlignment, DEFAULT_COMMIT_RETRIES, ExistingRows,
+    KeepExistingFilter, PendingAppendSegment, SchemaRef, TableError, TimeSeriesTable,
+    checked_next_version,
 };
 use snafu::ResultExt;
 use std::{collections::BTreeMap, sync::Arc};
@@ -196,7 +197,9 @@ impl<'a> AppendWriter<'a> {
         &mut self,
         max_retries: u32,
     ) -> Result<Option<AppendReport>, TableError> {
-        let result = self.commit_inner(max_retries, BTreeMap::new()).await;
+        let result = self
+            .commit_inner(max_retries, BTreeMap::new(), ExistingRows::Reject)
+            .await;
         self.telemetry.record_result(&result);
         self.reset_telemetry();
         result.context(crate::table::error::AppendSnafu)
@@ -206,6 +209,7 @@ impl<'a> AppendWriter<'a> {
         &mut self,
         max_retries: u32,
         commit_metadata: BTreeMap<String, String>,
+        existing_rows: ExistingRows,
     ) -> Result<Option<AppendReport>, AppendError> {
         self.ensure_open()?;
         let Some(segment) = self.pending.take() else {
@@ -223,6 +227,7 @@ impl<'a> AppendWriter<'a> {
                         next_version,
                         max_retries,
                         commit_metadata,
+                        existing_rows,
                         &mut self.telemetry,
                     )
                     .await

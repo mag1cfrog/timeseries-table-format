@@ -10,6 +10,7 @@
 
 pub(super) mod error;
 mod keep_existing;
+mod keep_new;
 mod retry;
 mod writer;
 
@@ -68,9 +69,11 @@ use self::error::{
 };
 use crate::batch_schema::{BatchSchemaAlignment, MissingColumnPolicy};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ExistingRows {
     Reject,
     KeepExisting,
+    KeepNew,
 }
 
 fn classify_entity_layout(
@@ -843,6 +846,7 @@ impl TimeSeriesTable {
         &mut self,
         segment: &mut FinishedAppendSegment,
         next_version: u64,
+        existing_rows: ExistingRows,
         telemetry: &mut AppendTelemetry,
     ) -> Result<AppendReport, AppendError> {
         let relative_path = segment.relative_path.as_str();
@@ -924,6 +928,7 @@ impl TimeSeriesTable {
 
         // 3-5) Load, compute, and compare coverage using the entity-column mode.
         telemetry.start_phase("coverage_and_overlap");
+        let mut replaced_segments = Vec::new();
         let (seg_cov_bytes, new_snap_cov_bytes, entity_layout) = if has_entity_columns {
             let table_cov = self
                 .load_entity_coverage_with_recovery::<AppendError>()
@@ -939,7 +944,15 @@ impl TimeSeriesTable {
             };
             let entity_layout = classify_entity_layout(relative_path, segment_cov)?;
 
-            if let Some((identity, index_interval_id)) =
+            if existing_rows == ExistingRows::KeepNew {
+                replaced_segments = self
+                    .fully_replaced_segments(
+                        &segment_meta,
+                        keep_new::IncomingCoverage::ByEntity(segment_cov),
+                        segment_cov.intersection_cardinality(&table_cov),
+                    )
+                    .await?;
+            } else if let Some((identity, index_interval_id)) =
                 segment_cov.first_overlapping_identity_and_interval_id(&table_cov)
             {
                 let example_index_interval =
@@ -977,7 +990,15 @@ impl TimeSeriesTable {
 
             let overlap = segment_cov.intersect(&table_cov);
             let overlap_count = overlap.cardinality();
-            if let Some(example_index_interval_id) = overlap.present().iter().next() {
+            if existing_rows == ExistingRows::KeepNew {
+                replaced_segments = self
+                    .fully_replaced_segments(
+                        &segment_meta,
+                        keep_new::IncomingCoverage::Global(segment_cov),
+                        u128::from(overlap_count),
+                    )
+                    .await?;
+            } else if let Some(example_index_interval_id) = overlap.present().iter().next() {
                 let example_index_interval =
                     index_interval_for_id(&self.index.kind, example_index_interval_id)
                         .map_err(AppendError::from)?;
@@ -1097,6 +1118,9 @@ impl TimeSeriesTable {
             actions.push(LogAction::UpdateTableMeta(updated_meta));
         }
 
+        for path in &replaced_segments {
+            actions.push(LogAction::RemoveSegment { path: path.clone() });
+        }
         actions.push(LogAction::AddSegment(segment_meta.clone()));
         actions.push(LogAction::UpdateTableCoverage {
             index_kind: self.index.kind.clone(),
@@ -1158,6 +1182,9 @@ impl TimeSeriesTable {
             self.state.table_meta = updated_meta
         }
 
+        for path in replaced_segments {
+            self.state.segments.remove(&path);
+        }
         self.state
             .segments
             .insert(segment_meta.path.clone(), segment_meta);
@@ -1308,6 +1335,30 @@ impl TimeSeriesTable {
             .context(crate::table::error::AppendSnafu)
     }
 
+    /// Write incoming rows, replacing whole segments whose keys are all supplied.
+    ///
+    /// Keys combine the complete entity identity with the ordered-index interval.
+    /// The input must have unique keys and a non-null index. If any affected old
+    /// segment also contains rows without a replacement, the entire append fails
+    /// with [`AppendError::PartialSegmentReplacement`]. An unaffected segment
+    /// stays live. All replacements and additions publish in one table version.
+    /// As with [`Self::append`], compatible concurrent appends can be retried. A
+    /// retry reevaluates replacements against the new snapshot. Use zero commit
+    /// retries to require the original version.
+    pub async fn append_keep_new<S, SourceKind>(
+        &mut self,
+        source: S,
+    ) -> Result<AppendReport, TableError>
+    where
+        S: IntoRecordBatchReader<SourceKind>,
+    {
+        self.append_from_reader(source, ExistingRows::KeepNew)
+            .await?
+            .appended_segment
+            .ok_or(AppendError::EmptyInput)
+            .context(crate::table::error::AppendSnafu)
+    }
+
     /// Append rows whose entity and ordered-index interval are absent from this snapshot.
     ///
     /// A covered key keeps its stored values, even if the input payload differs.
@@ -1409,7 +1460,7 @@ impl TimeSeriesTable {
                     .await
                     .context(crate::table::error::AppendSnafu)?,
             ),
-            ExistingRows::Reject => None,
+            ExistingRows::Reject | ExistingRows::KeepNew => None,
         };
         let mut writer = AppendWriter::new(self, reader.schema(), options, telemetry)
             .context(crate::table::error::AppendSnafu)?;
@@ -1422,7 +1473,9 @@ impl TimeSeriesTable {
                 tokio::task::yield_now().await;
             }
             drop(filter);
-            let appended_segment = writer.commit_inner(commit_retries, commit_metadata).await?;
+            let appended_segment = writer
+                .commit_inner(commit_retries, commit_metadata, existing_rows)
+                .await?;
             if appended_segment.is_none() && rows_skipped == 0 {
                 return Err(AppendError::EmptyInput);
             }
@@ -1445,6 +1498,7 @@ impl TimeSeriesTable {
 mod tests {
     mod finished_segment;
     mod keep_existing;
+    mod keep_new;
     mod retry;
     mod writer;
 
@@ -1535,7 +1589,14 @@ mod tests {
 
         segment.write(&second)?;
         let report = segment
-            .commit_with_retry(&mut table, 2, 0, BTreeMap::new(), &mut telemetry)
+            .commit_with_retry(
+                &mut table,
+                2,
+                0,
+                BTreeMap::new(),
+                ExistingRows::Reject,
+                &mut telemetry,
+            )
             .await?;
         assert_eq!(report.starting_version, 1);
         assert_eq!(report.committed_version, 2);
@@ -5981,7 +6042,12 @@ mod tests {
             commit_metadata: BTreeMap::new(),
         };
         let source = table
-            .publish_generated_parquet_segment(&mut segment, 2, &mut telemetry)
+            .publish_generated_parquet_segment(
+                &mut segment,
+                2,
+                ExistingRows::Reject,
+                &mut telemetry,
+            )
             .await
             .expect_err("corrupt generated Parquet must fail metadata loading");
         let source = segment.rollback(&table, source, &mut telemetry).await;
