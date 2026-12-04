@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -1150,7 +1150,13 @@ async fn run_shell(
         // Readline may wait on a pipe indefinitely. Keep the shell future
         // interruptible while the editor owns stdin on a blocking thread.
         let (editor, line) = tokio::task::spawn_blocking(move || {
-            let line = rl.readline(&prompt);
+            // With redirected output there is no editor display. Keep terminal stdin
+            // in canonical mode even if SIGINT detaches this blocked read.
+            let line = if io::stdin().is_terminal() && !io::stdout().is_terminal() {
+                read_plain_line(&prompt)
+            } else {
+                rl.readline(&prompt)
+            };
             (rl, line)
         })
         .await
@@ -1196,6 +1202,17 @@ async fn run_shell(
     }
 
     Ok(())
+}
+
+fn read_plain_line(prompt: &str) -> rustyline::Result<String> {
+    let mut stdout = io::stdout();
+    stdout.write_all(prompt.as_bytes())?;
+    stdout.flush()?;
+    let mut line = String::new();
+    match io::stdin().read_line(&mut line)? {
+        0 => Err(ReadlineError::Eof),
+        _ => Ok(line),
+    }
 }
 
 fn shell_thread_error(error: tokio::task::JoinError) -> CliError {

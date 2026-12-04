@@ -1861,3 +1861,50 @@ async fn sigint_stops_a_blocked_preview_after_export() -> StdResult<(), Box<dyn 
     assert_eq!(status.code(), Some(130));
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupt_preserves_terminal_settings_with_redirected_stdout()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    use nix::{
+        pty::openpty,
+        sys::termios::{LocalFlags, tcgetattr},
+    };
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncReadExt, BufReader};
+
+    let temp = TempDir::new()?;
+    let table = create_table_with_segment(&temp, "trades")?;
+    let pty = openpty(None, None)?;
+    let original = tcgetattr(&pty.slave)?;
+    assert!(
+        original
+            .local_flags
+            .contains(LocalFlags::ECHO | LocalFlags::ICANON)
+    );
+    let mut shell = tokio::process::Command::new(cli_bin())
+        .arg("shell")
+        .arg("--table")
+        .arg(table)
+        .env("TERM", "xterm")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::from(pty.slave.try_clone()?))
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdout = BufReader::new(shell.stdout.take().ok_or("missing shell stdout")?);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut text = Vec::new();
+        while !text.ends_with(b">> ") {
+            text.push(stdout.read_u8().await?);
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    let pid = shell.id().ok_or("shell exited before interrupt")?;
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
+    let status = tokio::time::timeout(Duration::from_secs(3), shell.wait()).await??;
+    assert_eq!(status.code(), Some(130));
+    assert_eq!(tcgetattr(&pty.slave)?, original);
+    Ok(())
+}

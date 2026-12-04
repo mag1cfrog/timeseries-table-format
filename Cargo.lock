@@ -3425,6 +3425,7 @@ dependencies = [
  "futures-util",
  "libc",
  "log",
+ "nix",
  "object_store",
  "parquet",
  "predicates",

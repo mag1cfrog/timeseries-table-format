@@ -73,6 +73,9 @@ uuid = { version = "1.24.0", features = ["v4"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.31", features = ["term"] }
+
 [dev-dependencies]
 arrow-csv = { workspace = true }
 assert_cmd = "2"
