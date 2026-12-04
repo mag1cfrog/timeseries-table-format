@@ -40,6 +40,8 @@ use crate::{
     metadata::protocol::{RawTableProtocolRequirements, SUBSECOND_TIME_GRANULARITY_FEATURE},
 };
 
+// Limit Parquet buffering across Arrow batches, as in the update rewrite writer.
+const CHECKPOINT_ROW_GROUP_BYTES: usize = 8 * 1024 * 1024;
 const HEADER_KEY: &str = "tsf.checkpoint.v1";
 
 #[derive(Serialize, Deserialize)]
@@ -286,6 +288,7 @@ pub(super) fn encode_checkpoint(state: &TableState, output: impl Write + Send) -
     let metadata = serde_json::to_string(&header).map_err(external)?;
     let properties = WriterProperties::builder()
         .set_compression(Compression::ZSTD(Default::default()))
+        .set_max_row_group_bytes(Some(CHECKPOINT_ROW_GROUP_BYTES))
         .set_key_value_metadata(Some(vec![KeyValue::new(HEADER_KEY.to_owned(), metadata)]))
         .build();
     let schema = Arc::new(schema::<i64>());
@@ -412,6 +415,44 @@ mod tests {
         let mut bytes = Vec::new();
         encode_checkpoint(&state, &mut bytes)?;
         assert_eq!(decode_checkpoint(bytes::Bytes::from(bytes), 3)?, state);
+        Ok(())
+    }
+
+    #[test]
+    fn wide_distinct_entities_flush_checkpoint_row_groups() -> Result<()> {
+        let fixture = bytes::Bytes::from_static(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/checkpoint_v1/0000000003.checkpoint.parquet"
+        )));
+        let mut state = decode_checkpoint(fixture, 3)?;
+        let template = state.segments["data/a.parquet"].clone();
+        state.segments.clear();
+        for i in 0u32..64 {
+            let mut key = vec![0; 256 * 1024];
+            blake3::Hasher::new()
+                .update(&i.to_le_bytes())
+                .finalize_xof()
+                .fill(&mut key);
+            for byte in &mut key {
+                *byte = b'A' + (*byte % 26);
+            }
+            let mut segment = template.clone();
+            segment.path = format!("data/{i}.parquet");
+            segment.entity_layout = SegmentEntityLayout::Single(
+                EntityIdentity::try_new(vec![String::from_utf8(key).map_err(external)?.into()])
+                    .map_err(external)?,
+            );
+            state.segments.insert(segment.path.clone(), segment);
+        }
+        let mut bytes = Vec::new();
+        encode_checkpoint(&state, &mut bytes)?;
+        let file = bytes::Bytes::from(bytes);
+        let footer = ParquetMetaDataReader::new().parse_and_finish(&file)?;
+        assert!(
+            footer.num_row_groups() > 1,
+            "wide keys accumulated in a single row group"
+        );
+        assert_eq!(decode_checkpoint(file, 3)?, state);
         Ok(())
     }
 
