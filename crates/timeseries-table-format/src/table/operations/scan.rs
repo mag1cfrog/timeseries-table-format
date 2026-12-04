@@ -247,9 +247,7 @@ fn timestamp_bounds_for_field(
         }
     };
     let to_ns = |dt: DateTime<Utc>| {
-        dt.timestamp()
-            .checked_mul(1_000_000_000)
-            .and_then(|secs| secs.checked_add(dt.timestamp_subsec_nanos() as i64))
+        dt.timestamp_nanos_opt()
             .context(TimeConversionOverflowSnafu {
                 path,
                 column,
@@ -2087,12 +2085,14 @@ mod tests {
             &path,
             ArrowTimeUnit::Nanosecond,
             &[
+                Some(i64::MIN),
+                Some(i64::MIN + 1),
                 Some(1_000_000_000),
                 Some(1_500_000_000),
                 Some(2_000_000_000),
             ],
-            &["A", "B", "C"],
-            &[1.0, 2.0, 3.0],
+            &["A", "B", "A", "B", "C"],
+            &[1.0, 2.0, 1.0, 2.0, 3.0],
         )?;
 
         append_parquet_fixture(&mut table, rel).await?;
@@ -2108,6 +2108,12 @@ mod tests {
         let rows = collect_scan_rows(&table, start, end).await?;
 
         assert_eq!(rows, vec![(1_500_000_000, "B".to_string(), 2.0)]);
+        let start = DateTime::from_timestamp_nanos(i64::MIN);
+        let end = DateTime::from_timestamp_nanos(i64::MIN + 1);
+        assert_eq!(
+            collect_scan_rows(&table, start, end).await?,
+            vec![(i64::MIN, "A".to_string(), 1.0)]
+        );
         Ok(())
     }
 
