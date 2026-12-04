@@ -877,3 +877,5 @@ async fn table_coverage_rebuilds_with_segment_coverage_paths() -> TestResult {
 
     Ok(())
 }
+
+mod checkpoint;

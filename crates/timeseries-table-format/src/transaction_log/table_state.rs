@@ -38,7 +38,10 @@ use crate::{
     transaction_log::*,
 };
 
-fn validate_persisted_storage_path(path: &str, description: &str) -> Result<(), CommitError> {
+pub(super) fn validate_persisted_storage_path(
+    path: &str,
+    description: &str,
+) -> Result<(), CommitError> {
     ensure_canonical_relative_storage_path(path).map_err(|source| {
         CommitError::InvalidPersistedPath {
             description: description.to_string(),
@@ -49,7 +52,7 @@ fn validate_persisted_storage_path(path: &str, description: &str) -> Result<(), 
 }
 
 /// Pointer to table coverage metadata including index descriptor, path, and version.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TableCoveragePointer {
     /// Canonical ordered-index coverage descriptor.
     pub index_kind: IndexKind,
@@ -203,14 +206,35 @@ impl TransactionLogStore {
             backtrace: snafu::Backtrace::capture(),
         })?;
 
-        if let TableKind::TimeSeries(index) = &table_meta.kind {
+        let state = TableState {
+            version: current_version,
+            table_meta,
+            segments,
+            table_coverage,
+        };
+        state.validate_segment_metadata(
+            persisted_segment_layouts
+                .iter()
+                .map(|(path, layout)| (path.as_str(), layout)),
+        )?;
+        Ok(state)
+    }
+}
+
+impl TableState {
+    // Replay also validates layouts of segments removed by later commits.
+    pub(super) fn validate_segment_metadata<'a>(
+        &self,
+        persisted_segment_layouts: impl Iterator<Item = (&'a str, &'a SegmentEntityLayout)>,
+    ) -> Result<(), CommitError> {
+        if let TableKind::TimeSeries(index) = &self.table_meta.kind {
             index
                 .validate()
                 .map_err(|source| CommitError::InvalidIndexSpec {
                     source,
                     backtrace: snafu::Backtrace::capture(),
                 })?;
-            if let Some(pointer) = &table_coverage
+            if let Some(pointer) = &self.table_coverage
                 && pointer.index_kind != index.kind
             {
                 return Err(CommitError::CoverageIndexKindMismatch {
@@ -220,7 +244,7 @@ impl TransactionLogStore {
                     backtrace: Box::new(snafu::Backtrace::capture()),
                 });
             }
-            let schema = table_meta.logical_schema.as_ref();
+            let schema = self.table_meta.logical_schema.as_ref();
             if let Some(schema) = schema {
                 ensure_index_spec_matches_schema(schema, index).map_err(|source| {
                     CommitError::TableSchemaCompatibility {
@@ -228,40 +252,35 @@ impl TransactionLogStore {
                     }
                 })?;
             }
-            if schema.is_none() && !persisted_segment_layouts.is_empty() {
-                return Err(CommitError::MissingLogicalSchemaForSegments {
-                    backtrace: snafu::Backtrace::capture(),
-                });
-            }
             let entity_column_count = index.entity_columns.len();
             for (path, layout) in persisted_segment_layouts {
-                match (&layout, entity_column_count) {
+                let Some(schema) = schema else {
+                    return Err(CommitError::MissingLogicalSchemaForSegments {
+                        backtrace: snafu::Backtrace::capture(),
+                    });
+                };
+                match (layout, entity_column_count) {
                     (SegmentEntityLayout::NotApplicable, 0) | (SegmentEntityLayout::Mixed, 1..) => {
                     }
                     (SegmentEntityLayout::Single(identity), 1..) => {
-                        let Some(schema) = schema else {
-                            return Err(CommitError::MissingLogicalSchemaForSegments {
-                                backtrace: snafu::Backtrace::capture(),
-                            });
-                        };
                         ensure_entity_identity_matches_schema(schema, index, identity).map_err(
                             |source| CommitError::SegmentEntityIdentitySchema {
-                                path: path.clone(),
+                                path: path.to_owned(),
                                 source: Box::new(source),
                             },
                         )?;
                     }
                     _ => {
                         return Err(CommitError::InvalidSegmentEntityLayout {
-                            path,
+                            path: path.to_owned(),
                             entity_column_count,
-                            layout,
+                            layout: layout.clone(),
                             backtrace: snafu::Backtrace::capture(),
                         });
                     }
                 }
             }
-            for segment in segments.values() {
+            for segment in self.segments.values() {
                 segment.validate_bounds(&index.kind).map_err(|source| {
                     CommitError::SegmentMetadata {
                         source: Box::new(source),
@@ -270,12 +289,7 @@ impl TransactionLogStore {
             }
         }
 
-        Ok(TableState {
-            version: current_version,
-            table_meta,
-            segments,
-            table_coverage,
-        })
+        Ok(())
     }
 }
 

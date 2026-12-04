@@ -1,0 +1,337 @@
+//! Parquet representation of a committed table state. One row represents one live
+//! Parquet segment. The versioned footer entry holds table metadata even for a
+//! table with zero rows. Publication and checkpoint discovery belong to the store.
+
+use std::{collections::HashMap, io::Write, sync::Arc};
+
+use arrow::{
+    array::{
+        Array, ArrayRef, AsArray, BinaryArray, BinaryBuilder, Int64Array, StringArray, StructArray,
+        UInt32Array, UInt64Array,
+    },
+    datatypes::{DataType, Field, Fields, Int64Type, Schema, UInt32Type, UInt64Type},
+    record_batch::RecordBatch,
+};
+use chrono::DateTime;
+use parquet::{
+    arrow::{
+        ArrowWriter,
+        arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
+        arrow_writer::ArrowWriterOptions,
+    },
+    basic::Compression,
+    errors::{ParquetError, Result},
+    file::{metadata::KeyValue, properties::WriterProperties, reader::ChunkReader},
+};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    FileFormat, IndexValue, SegmentEntityLayout, SegmentMeta, TableMeta, TableState,
+    table_state::{TableCoveragePointer, validate_persisted_storage_path},
+};
+use crate::{
+    coverage::serde::{read_entity_identity, write_entity_identity},
+    metadata::protocol::SUBSECOND_TIME_GRANULARITY_FEATURE,
+};
+
+const HEADER_KEY: &str = "tsf.checkpoint.v1";
+
+#[derive(Serialize, Deserialize)]
+struct Header {
+    version: u64,
+    table_meta: TableMeta,
+    table_coverage: Option<TableCoveragePointer>,
+}
+
+fn external(error: impl std::error::Error + Send + Sync + 'static) -> ParquetError {
+    ParquetError::External(Box::new(error))
+}
+
+fn bound_fields() -> Fields {
+    // Chrono supports both leap seconds and dates outside the i64 nanosecond range.
+    vec![
+        Field::new("int64", DataType::Int64, true),
+        Field::new("uint64", DataType::UInt64, true),
+        Field::new("utc_seconds", DataType::Int64, true),
+        Field::new("subsec_nanos", DataType::UInt32, true),
+    ]
+    .into()
+}
+
+fn schema() -> Schema {
+    let bound = DataType::Struct(bound_fields());
+    Schema::new(vec![
+        Field::new("path", DataType::Utf8, false),
+        Field::new("entity_layout", DataType::Binary, true),
+        Field::new("index_min", bound.clone(), false),
+        Field::new("index_max", bound, false),
+        Field::new("row_count", DataType::UInt64, false),
+        Field::new("file_size", DataType::UInt64, true),
+        Field::new("coverage_path", DataType::Utf8, true),
+    ])
+}
+
+fn encode_bounds<'a>(values: impl Iterator<Item = &'a IndexValue>) -> ArrayRef {
+    let mut signed = Int64Array::builder(values.size_hint().0);
+    let mut unsigned = UInt64Array::builder(values.size_hint().0);
+    let mut seconds = Int64Array::builder(values.size_hint().0);
+    let mut nanos = UInt32Array::builder(values.size_hint().0);
+    for value in values {
+        let (i, u, s, n) = match value {
+            IndexValue::Int64(v) => (Some(*v), None, None, None),
+            IndexValue::UInt64(v) => (None, Some(*v), None, None),
+            IndexValue::Timestamp(v) => (
+                None,
+                None,
+                Some(v.timestamp()),
+                Some(v.timestamp_subsec_nanos()),
+            ),
+        };
+        signed.append_option(i);
+        unsigned.append_option(u);
+        seconds.append_option(s);
+        nanos.append_option(n);
+    }
+    Arc::new(StructArray::new(
+        bound_fields(),
+        vec![
+            Arc::new(signed.finish()),
+            Arc::new(unsigned.finish()),
+            Arc::new(seconds.finish()),
+            Arc::new(nanos.finish()),
+        ],
+        None,
+    ))
+}
+
+fn decode_bound(array: &StructArray, row: usize) -> Result<IndexValue> {
+    let signed = array.column(0).as_primitive::<Int64Type>();
+    let unsigned = array.column(1).as_primitive::<UInt64Type>();
+    let seconds = array.column(2).as_primitive::<Int64Type>();
+    let nanos = array.column(3).as_primitive::<UInt32Type>();
+    match (
+        signed.is_valid(row),
+        unsigned.is_valid(row),
+        seconds.is_valid(row),
+        nanos.is_valid(row),
+    ) {
+        (true, false, false, false) => Ok(IndexValue::Int64(signed.value(row))),
+        (false, true, false, false) => Ok(IndexValue::UInt64(unsigned.value(row))),
+        (false, false, true, true) => {
+            DateTime::from_timestamp(seconds.value(row), nanos.value(row))
+                .map(IndexValue::Timestamp)
+                .ok_or_else(|| ParquetError::General("invalid checkpoint timestamp".into()))
+        }
+        _ => Err(ParquetError::General(
+            "invalid checkpoint index bound".into(),
+        )),
+    }
+}
+
+// Null denotes a table without entity columns, empty denotes Mixed. A Single identity
+// always starts with a nonzero component count in the shared coverage encoding.
+fn decode_layout(layouts: &BinaryArray, row: usize) -> Result<SegmentEntityLayout> {
+    if layouts.is_null(row) {
+        return Ok(SegmentEntityLayout::NotApplicable);
+    }
+    let mut bytes = layouts.value(row);
+    if bytes.is_empty() {
+        return Ok(SegmentEntityLayout::Mixed);
+    }
+    let identity = read_entity_identity(&mut bytes).map_err(external)?;
+    if !bytes.is_empty() {
+        return Err(ParquetError::General(
+            "trailing bytes in checkpoint entity identity".into(),
+        ));
+    }
+    Ok(SegmentEntityLayout::Single(identity))
+}
+
+fn encode_segments(schema: Arc<Schema>, segments: &[&SegmentMeta]) -> Result<RecordBatch> {
+    let mut layouts = BinaryBuilder::new();
+    let mut identity = Vec::new();
+    for segment in segments {
+        // Checkpoint v1 only represents Parquet segments.
+        let FileFormat::Parquet = segment.format;
+        match &segment.entity_layout {
+            SegmentEntityLayout::NotApplicable => layouts.append_null(),
+            SegmentEntityLayout::Mixed => layouts.append_value([]),
+            SegmentEntityLayout::Single(value) => {
+                identity.clear();
+                write_entity_identity(&mut identity, value).map_err(external)?;
+                layouts.append_value(&identity);
+            }
+        }
+    }
+    Ok(RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from_iter_values(
+                segments.iter().map(|s| s.path.as_str()),
+            )),
+            Arc::new(layouts.finish()),
+            encode_bounds(segments.iter().map(|s| &s.index_min)),
+            encode_bounds(segments.iter().map(|s| &s.index_max)),
+            Arc::new(UInt64Array::from_iter_values(
+                segments.iter().map(|s| s.row_count),
+            )),
+            Arc::new(
+                segments
+                    .iter()
+                    .map(|s| s.file_size)
+                    .collect::<UInt64Array>(),
+            ),
+            Arc::new(
+                segments
+                    .iter()
+                    .map(|s| s.coverage_path.as_deref())
+                    .collect::<StringArray>(),
+            ),
+        ],
+    )?)
+}
+
+pub(super) fn validate_checkpoint_state(state: &TableState) -> Result<()> {
+    if state.version == 0 {
+        return Err(ParquetError::General(
+            "checkpoint requires a committed table version".into(),
+        ));
+    }
+    state
+        .table_meta
+        .ensure_read_compatible()
+        .map_err(external)?;
+    if let Some(pointer) = &state.table_coverage {
+        validate_persisted_storage_path(&pointer.coverage_path, "table coverage path")
+            .map_err(external)?;
+        if !(1..=state.version).contains(&pointer.version) {
+            return Err(ParquetError::General(
+                "invalid checkpoint coverage version".into(),
+            ));
+        }
+        if pointer.index_kind.uses_subsecond_unit()
+            && !state
+                .table_meta
+                .required_reader_features()
+                .contains(SUBSECOND_TIME_GRANULARITY_FEATURE)
+        {
+            return Err(external(
+                super::TableProtocolError::MissingSubsecondTimeGranularityFeature,
+            ));
+        }
+    }
+    for (path, segment) in &state.segments {
+        if *path != segment.path {
+            return Err(ParquetError::General(format!(
+                "checkpoint segment key differs from path: {path}"
+            )));
+        }
+        validate_persisted_storage_path(path, "segment path").map_err(external)?;
+        if let Some(path) = &segment.coverage_path {
+            validate_persisted_storage_path(path, "segment coverage path").map_err(external)?;
+        }
+    }
+    state
+        .validate_segment_metadata(
+            state
+                .segments
+                .values()
+                .map(|s| (s.path.as_str(), &s.entity_layout)),
+        )
+        .map_err(external)?;
+    Ok(())
+}
+
+/// Encode a materialized committed state to one Parquet file.
+pub fn encode_checkpoint(state: &TableState, output: impl Write + Send) -> Result<()> {
+    validate_checkpoint_state(state)?;
+    let header = Header {
+        version: state.version,
+        table_meta: state.table_meta.clone(),
+        table_coverage: state.table_coverage.clone(),
+    };
+    let metadata = serde_json::to_string(&header).map_err(external)?;
+    let properties = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(Default::default()))
+        .set_key_value_metadata(Some(vec![KeyValue::new(HEADER_KEY.to_owned(), metadata)]))
+        .build();
+    let schema = Arc::new(schema());
+    let options = ArrowWriterOptions::new()
+        .with_properties(properties)
+        .with_skip_arrow_metadata(true);
+    let mut writer = ArrowWriter::try_new_with_options(output, schema.clone(), options)?;
+    let mut segments: Vec<_> = state.segments.values().collect();
+    segments.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    for chunk in segments.chunks(4096) {
+        writer.write(&encode_segments(schema.clone(), chunk)?)?;
+    }
+    writer.close()?;
+    Ok(())
+}
+
+/// Decode the checkpoint for the requested committed version.
+pub fn decode_checkpoint(
+    input: impl ChunkReader + 'static,
+    expected_version: u64,
+) -> Result<TableState> {
+    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(input, options)?;
+    if reader.schema().fields() != schema().fields() {
+        return Err(ParquetError::General(
+            "invalid checkpoint segment schema".into(),
+        ));
+    }
+    let mut headers = reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .into_iter()
+        .flatten()
+        .filter(|kv| kv.key == HEADER_KEY);
+    let Some(metadata) = headers.next().and_then(|kv| kv.value.as_deref()) else {
+        return Err(ParquetError::General("missing v1 checkpoint header".into()));
+    };
+    if headers.next().is_some() {
+        return Err(ParquetError::General("duplicate checkpoint header".into()));
+    }
+    let header: Header = serde_json::from_str(metadata).map_err(external)?;
+    if header.version != expected_version {
+        return Err(ParquetError::General(format!(
+            "unexpected checkpoint version {} (expected {expected_version})",
+            header.version
+        )));
+    }
+    let mut segments = HashMap::new();
+    for batch in reader.build()? {
+        let batch = batch?;
+        for row in 0..batch.num_rows() {
+            let path = batch.column(0).as_string::<i32>().value(row);
+            let sizes = batch.column(5).as_primitive::<UInt64Type>();
+            let paths = batch.column(6).as_string::<i32>();
+            let coverage_path = paths.is_valid(row).then(|| paths.value(row));
+            let segment = SegmentMeta {
+                path: path.to_owned(),
+                format: FileFormat::Parquet,
+                entity_layout: decode_layout(batch.column(1).as_binary::<i32>(), row)?,
+                index_min: decode_bound(batch.column(2).as_struct(), row)?,
+                index_max: decode_bound(batch.column(3).as_struct(), row)?,
+                row_count: batch.column(4).as_primitive::<UInt64Type>().value(row),
+                file_size: sizes.is_valid(row).then(|| sizes.value(row)),
+                coverage_path: coverage_path.map(str::to_owned),
+            };
+            if segments.insert(path.to_owned(), segment).is_some() {
+                return Err(ParquetError::General(format!(
+                    "duplicate checkpoint segment: {path}"
+                )));
+            }
+        }
+    }
+    let state = TableState {
+        version: header.version,
+        table_meta: header.table_meta,
+        table_coverage: header.table_coverage,
+        segments,
+    };
+    validate_checkpoint_state(&state)?;
+    Ok(state)
+}
