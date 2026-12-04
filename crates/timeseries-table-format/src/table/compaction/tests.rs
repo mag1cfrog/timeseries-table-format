@@ -37,7 +37,7 @@ fn snapshot(segments: impl IntoIterator<Item = SegmentMeta>) -> TableState {
     }
 }
 
-fn paths<'a>(group: &CompactionGroup<'a>) -> Vec<&'a str> {
+fn paths<'a>(group: &CompactionPlan<'a>) -> Vec<&'a str> {
     group.inputs.iter().map(|s| s.path.as_str()).collect()
 }
 

@@ -1,8 +1,8 @@
-//! Read-only compaction planning for live single-entity Parquet segments.
+//! Plan and stage compaction for live single-entity Parquet segments.
 
 #[allow(
     dead_code,
-    reason = "the compaction publisher will consume staged merges"
+    reason = "the compaction publisher will consume staged groups"
 )]
 pub(crate) mod merge;
 
@@ -13,9 +13,9 @@ use crate::{
     transaction_log::{SegmentMeta, TableState},
 };
 
-/// One rewrite of consecutive inputs for the same complete entity identity.
+/// Consecutive inputs for one entity and the number of output files the planner expects.
 #[derive(Debug, PartialEq, Eq)]
-pub struct CompactionGroup<'a> {
+pub struct CompactionPlan<'a> {
     /// Source segments in ordered-index order, with path as the final tie-breaker.
     pub inputs: Vec<&'a SegmentMeta>,
     /// Estimated number of evenly sized outputs, based on compressed input bytes.
@@ -36,7 +36,7 @@ pub struct CompactionGroup<'a> {
 pub fn plan_compaction(
     state: &TableState,
     target_file_size_bytes: Option<NonZeroU64>,
-) -> Result<Vec<CompactionGroup<'_>>, IndexValueError> {
+) -> Result<Vec<CompactionPlan<'_>>, IndexValueError> {
     let target = u128::from(target_file_size_bytes.map_or(1 << 30, NonZeroU64::get));
     // Use Apache Iceberg's 75% and 180% file rewrite thresholds. Splitting a file
     // just over 180% in half gives two files near 90% of target, both above the
@@ -76,7 +76,7 @@ pub fn plan_compaction(
                 let bytes = run.iter().filter_map(|s| s.file_size).map(u128::from).sum();
                 balanced_file_count(bytes, target, small_below)
             };
-            plan.push(CompactionGroup {
+            plan.push(CompactionPlan {
                 inputs: run.to_vec(),
                 output_files: output_files as u64,
             });
