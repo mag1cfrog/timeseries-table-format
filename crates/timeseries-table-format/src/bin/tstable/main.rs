@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arrow::{
     error::ArrowError,
@@ -116,6 +116,27 @@ struct HistoryOptions {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+#[value(rename_all = "snake_case")]
+enum OnExisting {
+    /// Fail the append if any input key already exists.
+    #[default]
+    Reject,
+    /// Keep stored rows even if values differ. A full replay creates no version.
+    KeepExisting,
+}
+
+#[derive(Debug, Default, clap::Args)]
+struct AppendOptions {
+    /// How to handle an entity/index interval already in the table
+    #[arg(long, value_enum, default_value_t = OnExisting::Reject)]
+    on_existing: OnExisting,
+
+    /// Provenance for this commit, as a JSON object with string values
+    #[arg(long, value_name = "JSON", value_parser = parse_commit_metadata)]
+    commit_metadata: Option<BTreeMap<String, String>>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Create an empty time-series table (schema adopted from first append)
@@ -152,9 +173,8 @@ enum Command {
         #[arg(long)]
         parquet: PathBuf,
 
-        /// Provenance for this commit, as a JSON object with string values
-        #[arg(long, value_name = "JSON", value_parser = parse_commit_metadata)]
-        commit_metadata: Option<BTreeMap<String, String>>,
+        #[command(flatten)]
+        options: AppendOptions,
 
         /// Print elapsed time for the append
         #[arg(long, default_value_t = false)]
@@ -382,12 +402,43 @@ fn parse_commit_metadata_prefix(input: &str) -> Result<(BTreeMap<String, String>
     Ok((metadata, &input[values.byte_offset()..]))
 }
 
+enum AppendStatus {
+    Appended {
+        version: u64,
+    },
+    KeepExisting {
+        version: u64,
+        rows_appended: u64,
+        rows_skipped: u64,
+    },
+}
+
+impl AppendStatus {
+    fn print(&self, appended_label: &str, elapsed: Option<Duration>) {
+        let message = match self {
+            Self::Appended { version } => format!("{appended_label} table version: {version}"),
+            Self::KeepExisting {
+                version,
+                rows_appended,
+                rows_skipped,
+            } => format!(
+                "Table version: {version} (rows_appended: {rows_appended}, rows_skipped: {rows_skipped})"
+            ),
+        };
+        if let Some(elapsed) = elapsed {
+            println!("{message} (elapsed_ms: {})", elapsed.as_millis());
+        } else {
+            println!("{message}");
+        }
+    }
+}
+
 async fn append_parquet_file(
     table: &mut TimeSeriesTable,
     table_root: &Path,
     parquet: &Path,
-    commit_metadata: BTreeMap<String, String>,
-) -> CliResult<u64> {
+    options: AppendOptions,
+) -> CliResult<AppendStatus> {
     table
         .ensure_append_supported()
         .context(AppendSegmentSnafu {
@@ -395,35 +446,45 @@ async fn append_parquet_file(
             parquet: parquet.display().to_string(),
         })?;
     let reader = open_parquet_reader(parquet)?;
-    table
-        .append(AppendRequest::new(reader).commit_metadata(commit_metadata))
-        .await
-        .map(|report| report.committed_version)
-        .context(AppendSegmentSnafu {
-            table: table_root.display().to_string(),
-            parquet: parquet.display().to_string(),
-        })
+    let request =
+        AppendRequest::new(reader).commit_metadata(options.commit_metadata.unwrap_or_default());
+    match options.on_existing {
+        OnExisting::Reject => table
+            .append(request)
+            .await
+            .map(|report| AppendStatus::Appended {
+                version: report.committed_version,
+            }),
+        OnExisting::KeepExisting => {
+            table
+                .append_keep_existing(request)
+                .await
+                .map(|report| AppendStatus::KeepExisting {
+                    version: table.state().version,
+                    rows_appended: report
+                        .appended_segment
+                        .map_or(0, |segment| segment.row_count),
+                    rows_skipped: report.rows_skipped,
+                })
+        }
+    }
+    .context(AppendSegmentSnafu {
+        table: table_root.display().to_string(),
+        parquet: parquet.display().to_string(),
+    })
 }
 
 async fn cmd_append(
     table: &Path,
     parquet: &Path,
-    commit_metadata: BTreeMap<String, String>,
+    options: AppendOptions,
     timing: bool,
 ) -> CliResult<()> {
     let start = Instant::now();
     let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
     let mut t = open_table(location, table).await?;
-    let version = append_parquet_file(&mut t, table, parquet, commit_metadata).await?;
-
-    if timing {
-        println!(
-            "Appended table version: {version} (elapsed_ms: {})",
-            start.elapsed().as_millis()
-        );
-    } else {
-        println!("Appended table version: {version}");
-    }
+    let status = append_parquet_file(&mut t, table, parquet, options).await?;
+    status.print("Appended", timing.then(|| start.elapsed()));
     Ok(())
 }
 
@@ -612,17 +673,9 @@ async fn run() -> CliResult<()> {
         Command::Append {
             table,
             parquet,
-            commit_metadata,
+            options,
             timing,
-        } => {
-            cmd_append(
-                &table,
-                &parquet,
-                commit_metadata.unwrap_or_default(),
-                timing,
-            )
-            .await
-        }
+        } => cmd_append(&table, &parquet, options, timing).await,
 
         Command::History { table, options } => cmd_history(&table, options.limit).await,
 
