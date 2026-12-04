@@ -13,7 +13,7 @@ use crate::metadata::logical_schema::{
 use crate::metadata::segments::{FileFormat, SegmentEntityLayout, SegmentMeta};
 use crate::metadata::{
     index::{IndexKind, IndexSpec, TimeIndexGranularity},
-    protocol::TABLE_PROTOCOL_VERSION,
+    protocol::{TABLE_PROTOCOL_VERSION, TableProtocolError},
     table::{TableKind, TableMeta},
 };
 use crate::storage::{StorageError, TableLocation, layout};
@@ -743,6 +743,63 @@ async fn table_coverage_last_one_wins() -> TestResult {
     assert_eq!(pointer.coverage_path, coverage_path_v2);
     assert_eq!(pointer.version, v3);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_rejects_undeclared_subsecond_coverage_even_after_replacement() -> TestResult {
+    let undeclared = LogAction::UpdateTableCoverage {
+        index_kind: IndexKind::Timestamp {
+            index_granularity: TimeIndexGranularity::Nanoseconds(1),
+            timezone: None,
+        },
+        coverage_path: "coverage/nanoseconds.bitmap".into(),
+    };
+    let replacement = LogAction::UpdateTableCoverage {
+        index_kind: sample_time_index_spec().kind,
+        coverage_path: "coverage/minutes.bitmap".into(),
+    };
+    for commits in [
+        vec![vec![undeclared.clone()], vec![replacement.clone()]],
+        vec![vec![undeclared, replacement]],
+    ] {
+        let (_tmp, store) = create_test_log_store();
+        let mut version = store
+            .commit_with_expected_version(0, vec![LogAction::UpdateTableMeta(sample_table_meta())])
+            .await?;
+        for actions in commits {
+            version = store.commit_with_expected_version(version, actions).await?;
+        }
+        assert!(matches!(
+            store.rebuild_table_state().await,
+            Err(CommitError::Protocol {
+                source: TableProtocolError::MissingSubsecondTimeGranularityFeature,
+                ..
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_accepts_subsecond_coverage_declared_later_in_the_same_commit() -> TestResult {
+    let (_tmp, store) = create_test_log_store();
+    let index = IndexSpec {
+        kind: IndexKind::Timestamp {
+            index_granularity: TimeIndexGranularity::Nanoseconds(1),
+            timezone: None,
+        },
+        ..sample_time_index_spec()
+    };
+    let coverage = LogAction::UpdateTableCoverage {
+        index_kind: index.kind.clone(),
+        coverage_path: "coverage/nanoseconds.bitmap".into(),
+    };
+    let meta = TableMeta::new_time_series(index);
+    store
+        .commit_with_expected_version(0, vec![coverage, LogAction::UpdateTableMeta(meta)])
+        .await?;
+    store.rebuild_table_state().await?;
     Ok(())
 }
 

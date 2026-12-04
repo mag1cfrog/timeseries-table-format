@@ -30,6 +30,7 @@ pub fn reset_rebuild_table_state_count() {
 
 use crate::{
     metadata::{
+        protocol::SUBSECOND_TIME_GRANULARITY_FEATURE,
         schema_compat::{ensure_entity_identity_matches_schema, ensure_index_spec_matches_schema},
         segments::sort_segment_meta_by_index,
     },
@@ -141,6 +142,7 @@ impl TransactionLogStore {
                 });
             }
 
+            let mut commit_has_subsecond_coverage = false;
             for action in commit.actions {
                 observe(v, &action);
                 match action {
@@ -185,6 +187,7 @@ impl TransactionLogStore {
                         coverage_path,
                     } => {
                         validate_persisted_storage_path(&coverage_path, "table coverage path")?;
+                        commit_has_subsecond_coverage |= index_kind.uses_subsecond_unit();
                         table_coverage = Some(TableCoveragePointer {
                             index_kind,
                             coverage_path,
@@ -192,6 +195,15 @@ impl TransactionLogStore {
                         })
                     }
                 }
+            }
+            // The feature declaration can follow the coverage pointer in the same commit.
+            if commit_has_subsecond_coverage
+                && !table_meta.as_ref().is_some_and(|meta| {
+                    meta.required_reader_features()
+                        .contains(SUBSECOND_TIME_GRANULARITY_FEATURE)
+                })
+            {
+                return Err(TableProtocolError::MissingSubsecondTimeGranularityFeature.into());
             }
         }
 
