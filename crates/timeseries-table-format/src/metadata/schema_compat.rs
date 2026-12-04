@@ -8,8 +8,11 @@ use snafu::prelude::*;
 use crate::{
     coverage::{EntityIdentity, EntityValue},
     metadata::{
-        index::{IndexKind, IndexSpec},
-        logical_schema::{LogicalDataType, LogicalField, LogicalSchema, LogicalToArrowSchemaError},
+        index::{IndexKind, IndexSpec, TimeIndexGranularity},
+        logical_schema::{
+            LogicalDataType, LogicalField, LogicalSchema, LogicalTimestampUnit,
+            LogicalToArrowSchemaError,
+        },
         table::TableMeta,
     },
 };
@@ -65,6 +68,19 @@ pub enum SchemaCompatibilityError {
     MissingIndexColumn {
         /// Registered index column name.
         column: String,
+    },
+
+    /// The configured bucket is narrower than one tick of the timestamp column.
+    #[snafu(display(
+        "Index granularity {granularity} is finer than timestamp[{unit}] column {column}"
+    ))]
+    IndexGranularityTooFine {
+        /// Registered index column name.
+        column: String,
+        /// Configured bucket width.
+        granularity: TimeIndexGranularity,
+        /// Precision of the registered timestamp column.
+        unit: LogicalTimestampUnit,
     },
 
     /// The logical schema does not contain a configured entity column.
@@ -318,7 +334,8 @@ fn columns_by_name(schema: &LogicalSchema) -> HashMap<&str, &LogicalField> {
 /// # Errors
 /// Returns [`SchemaCompatibilityError::MissingIndexColumn`] when the column is
 /// absent and [`SchemaCompatibilityError::IndexKindMismatch`] when its logical
-/// type does not match the registered domain. Missing or unsupported entity
+/// type does not match the registered domain. A bucket narrower than the timestamp
+/// column precision returns [`SchemaCompatibilityError::IndexGranularityTooFine`]. Missing or unsupported entity
 /// columns return their corresponding typed errors.
 pub fn ensure_index_spec_matches_schema(
     schema: &LogicalSchema,
@@ -332,21 +349,35 @@ pub fn ensure_index_spec_matches_schema(
             column: index.column.clone(),
         })?;
 
-    let matches = matches!(
-        (&index.kind, &field.data_type),
+    match (&index.kind, &field.data_type) {
         (
-            IndexKind::Timestamp { .. },
-            LogicalDataType::Timestamp { .. }
-        ) | (IndexKind::Int64 { .. }, LogicalDataType::Int64)
-            | (IndexKind::UInt64 { .. }, LogicalDataType::UInt64)
-    );
-
-    if !matches {
-        return Err(SchemaCompatibilityError::IndexKindMismatch {
-            column: index.column.clone(),
-            expected: index.kind.name(),
-            actual: field.data_type.clone(),
-        });
+            IndexKind::Timestamp {
+                index_granularity, ..
+            },
+            LogicalDataType::Timestamp { unit, .. },
+        ) => {
+            let tick_nanos = match unit {
+                LogicalTimestampUnit::Millis => 1_000_000,
+                LogicalTimestampUnit::Micros => 1_000,
+                LogicalTimestampUnit::Nanos => 1,
+            };
+            if index_granularity.width_nanos() < tick_nanos {
+                return Err(SchemaCompatibilityError::IndexGranularityTooFine {
+                    column: index.column.clone(),
+                    granularity: index_granularity.clone(),
+                    unit: *unit,
+                });
+            }
+        }
+        (IndexKind::Int64 { .. }, LogicalDataType::Int64)
+        | (IndexKind::UInt64 { .. }, LogicalDataType::UInt64) => {}
+        _ => {
+            return Err(SchemaCompatibilityError::IndexKindMismatch {
+                column: index.column.clone(),
+                expected: index.kind.name(),
+                actual: field.data_type.clone(),
+            });
+        }
     }
 
     for column in &index.entity_columns {
@@ -500,10 +531,6 @@ mod tests {
     use std::num::NonZeroU64;
 
     use super::*;
-    use crate::metadata::{
-        index::TimeIndexGranularity,
-        logical_schema::{LogicalSchema, LogicalTimestampUnit},
-    };
 
     #[test]
     fn file_metadata_must_match_registered_keys_and_values() {

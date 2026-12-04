@@ -109,16 +109,11 @@ impl fmt::Display for IndexInterval {
 fn time_index_granularity_nanos(
     index_granularity: &TimeIndexGranularity,
 ) -> Result<i128, IndexIntervalMappingError> {
-    let (value, multiplier) = match *index_granularity {
-        TimeIndexGranularity::Seconds(value) => (value, NANOS_PER_SECOND),
-        TimeIndexGranularity::Minutes(value) => (value, 60 * NANOS_PER_SECOND),
-        TimeIndexGranularity::Hours(value) => (value, 3_600 * NANOS_PER_SECOND),
-        TimeIndexGranularity::Days(value) => (value, 86_400 * NANOS_PER_SECOND),
-    };
-    if value == 0 {
+    let width = index_granularity.width_nanos();
+    if width == 0 {
         return Err(IndexIntervalMappingError::ZeroTimeIndexGranularity);
     }
-    Ok(i128::from(value) * multiplier)
+    Ok(width)
 }
 
 fn signed_index_interval_id(ordinal: i64) -> IndexIntervalId {
@@ -413,13 +408,18 @@ mod tests {
 
     #[test]
     fn subsecond_buckets_round_trip_across_epoch() {
-        for width in [1_i64, 1_000, 1_000_000] {
+        for (granularity, width) in [
+            (TimeIndexGranularity::Nanoseconds(1), 1_i64),
+            (TimeIndexGranularity::Microseconds(1), 1_000),
+            (TimeIndexGranularity::Milliseconds(1), 1_000_000),
+        ] {
+            let kind = timestamp_kind(granularity);
             for nanos in [-width - 1, -width, -1, 0, width - 1, width] {
                 let value = DateTime::from_timestamp_nanos(nanos);
-                let id = timestamp_index_interval_id(epoch_nanos(value), width.into()).unwrap();
+                let id = index_interval_id_for_value(&kind, &value.into()).unwrap();
                 let ordinal = nanos.div_euclid(width);
                 assert_eq!(id, signed_index_interval_id(ordinal));
-                let interval = timestamp_interval_for_id(width.into(), id).unwrap();
+                let interval = index_interval_for_id(&kind, id).unwrap();
                 assert_eq!(
                     interval.start(),
                     &DateTime::from_timestamp_nanos(ordinal * width).into()

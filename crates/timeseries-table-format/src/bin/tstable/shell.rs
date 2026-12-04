@@ -266,8 +266,9 @@ async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
     let kind = match index_type {
         IndexTypeArg::Timestamp => {
             let index_granularity = loop {
-                let spec =
-                    prompt_non_empty("index granularity (time interval, e.g. 1s, 1m, 1h, 1d): ")?;
+                let spec = prompt_non_empty(
+                    "index granularity (time interval, e.g. 1ns, 1us, 1ms, 1s, 1m, 1h, 1d): ",
+                )?;
                 match parse_time_index_granularity(&spec) {
                     Ok(index_granularity) => break index_granularity,
                     Err(error) => println!("{error}"),

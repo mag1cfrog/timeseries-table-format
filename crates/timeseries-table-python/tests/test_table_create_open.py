@@ -1,6 +1,7 @@
 import inspect
 from typing import Any, cast
 
+import pyarrow as pa
 import pytest
 import timeseries_table_format as ttf
 
@@ -20,6 +21,40 @@ def test_create_then_open(tmp_path):
 
     t2 = ttf.TimeSeriesTable.open(str(root))
     assert isinstance(t2, ttf.TimeSeriesTable)
+
+
+@pytest.mark.parametrize(
+    ("unit", "canonical"), [("millis", "ms"), ("micros", "us"), ("nanos", "ns")]
+)
+def test_subsecond_granularity_survives_reopen(tmp_path, unit, canonical):
+    root = str(tmp_path / "table")
+    ttf.TimeSeriesTable.create(
+        table_root=root,
+        index_column="ts",
+        index_type="timestamp",
+        index_granularity=f"1{unit}",
+    )
+    assert (
+        ttf.TimeSeriesTable.open(root).index_spec()["index_granularity"]
+        == f"1{canonical}"
+    )
+
+
+def test_first_append_checks_timestamp_precision_before_adopting_schema(tmp_path):
+    table = ttf.TimeSeriesTable.create(
+        table_root=str(tmp_path / "table"),
+        index_column="ts",
+        index_type="timestamp",
+        index_granularity="1000ns",
+    )
+    version = table.version()
+    with pytest.raises(
+        ttf.SchemaMismatchError, match=r"1000ns is finer than timestamp\[ms\]"
+    ):
+        table.append(pa.table({"ts": pa.array([1], type=pa.timestamp("ms"))}))
+    assert table.version() == version
+    table.append(pa.table({"ts": pa.array([1], type=pa.timestamp("us"))}))
+    assert table.version() == version + 1
 
 
 def test_open_error_includes_root_in_message(tmp_path):
@@ -183,7 +218,7 @@ def test_create_rejects_invalid_index_granularity_before_io(
         )
 
     required_form = (
-        "string using s, m, h, or d units"
+        "string using ns, us, ms, s, m, h, or d units"
         if index_type == "timestamp"
         else "Python int in 1..="
     )

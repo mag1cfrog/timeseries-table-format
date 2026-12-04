@@ -23,6 +23,12 @@ written `[start, end)`, except that the final interval includes the index domain
 - Int64 uses Euclidean division. With granularity 10, `-11` belongs to `[-20, -10)` and `-1`
   belongs to `[-10, 0)`.
 
+Timestamp intervals accept `ns`, `us`, `ms`, `s`, `m`, `h`, and `d`.
+Choose a bucket at least as wide as one tick of the index column. For example,
+a `timestamp[us]` column accepts `1us` and `1000ns` and rejects `1ns`.
+The table checks the width at creation if you supply a schema, or when the first
+append establishes the schema.
+
 Granularity does not resample, aggregate, sort, or repair input data. Parquet rows do not need to
 be sorted before append.
 

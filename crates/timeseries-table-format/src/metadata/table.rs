@@ -10,7 +10,9 @@ use snafu::{Backtrace, prelude::*};
 use crate::metadata::{
     index::IndexSpec,
     logical_schema::{LogicalSchema, LogicalToArrowSchemaError},
-    protocol::{TABLE_PROTOCOL_VERSION, deserialize_required_features},
+    protocol::{
+        SUBSECOND_TIME_GRANULARITY_FEATURE, TABLE_PROTOCOL_VERSION, deserialize_required_features,
+    },
 };
 
 /// The high-level "kind" of table.
@@ -132,16 +134,20 @@ impl TableMeta {
     ///
     /// - Fills `created_at` with `Utc::now()`.
     /// - Fills `protocol_version` with `TABLE_PROTOCOL_VERSION`.
-    /// - Starts with no required reader or writer features.
+    /// - Declares the reader feature for indexes written with a sub-second unit.
     /// - Leaves `logical_schema` as `None`; it will be adopted from the
     ///   first appended segment in v0.1.
     pub fn new_time_series(index: IndexSpec) -> Self {
+        let mut required_reader_features = BTreeSet::new();
+        if index.kind.uses_subsecond_unit() {
+            required_reader_features.insert(SUBSECOND_TIME_GRANULARITY_FEATURE.into());
+        }
         TableMeta {
             kind: TableKind::TimeSeries(index),
             logical_schema: None,
             created_at: Utc::now(),
             protocol_version: TABLE_PROTOCOL_VERSION,
-            required_reader_features: BTreeSet::new(),
+            required_reader_features,
             required_writer_features: BTreeSet::new(),
         }
     }

@@ -229,15 +229,6 @@ fn write_csv_row(path: &str, header: &str, row: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn index_granularity_string(index_granularity: &TimeIndexGranularity) -> String {
-    match index_granularity {
-        TimeIndexGranularity::Seconds(n) => format!("{n}s"),
-        TimeIndexGranularity::Minutes(n) => format!("{n}m"),
-        TimeIndexGranularity::Hours(n) => format!("{n}h"),
-        TimeIndexGranularity::Days(n) => format!("{n}d"),
-    }
-}
-
 fn secs_from_raw(unit: TimeUnit, raw: i64) -> i64 {
     match unit {
         TimeUnit::Second => raw,
@@ -844,7 +835,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     0.0
                 };
-                let index_granularity = index_granularity_string(&args.index_granularity);
+                let index_granularity = args.index_granularity.to_string();
                 let batch_size = args
                     .batch_size
                     .map(|v| v.to_string())

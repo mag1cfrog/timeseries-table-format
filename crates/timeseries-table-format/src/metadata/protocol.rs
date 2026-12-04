@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Deserializer};
 use snafu::prelude::*;
 
-use crate::metadata::table::TableMeta;
+use crate::metadata::table::{TableKind, TableMeta};
 
 /// Current table protocol version written by new tables.
 ///
@@ -16,7 +16,12 @@ pub const TABLE_PROTOCOL_VERSION: u32 = 7;
 
 pub(crate) const SCHEMA_ADD_COLUMNS_FEATURE: &str = "schema_add_columns";
 pub(crate) const SCHEMA_METADATA_FEATURE: &str = "schema_metadata";
-const SUPPORTED_READER_FEATURES: &[&str] = &[SCHEMA_ADD_COLUMNS_FEATURE, SCHEMA_METADATA_FEATURE];
+pub(crate) const SUBSECOND_TIME_GRANULARITY_FEATURE: &str = "subsecond_time_granularity";
+const SUPPORTED_READER_FEATURES: &[&str] = &[
+    SCHEMA_ADD_COLUMNS_FEATURE,
+    SCHEMA_METADATA_FEATURE,
+    SUBSECOND_TIME_GRANULARITY_FEATURE,
+];
 const SUPPORTED_WRITER_FEATURES: &[&str] = &[SCHEMA_METADATA_FEATURE];
 
 #[cfg(test)]
@@ -80,6 +85,9 @@ fn is_valid_feature_name(feature: &str) -> bool {
 #[derive(Debug, Snafu, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TableProtocolError {
+    /// A sub-second unit in the index metadata requires a reader that understands it.
+    #[snafu(display("sub-second index unit requires reader feature subsecond_time_granularity"))]
+    MissingSubsecondTimeGranularityFeature,
     /// Persisted schema annotations require readers and writers that preserve them.
     #[snafu(display("schema metadata requires reader and writer feature schema_metadata"))]
     MissingSchemaMetadataFeatures,
@@ -172,6 +180,13 @@ impl TableMeta {
         &self,
         supported_reader_features: &[&str],
     ) -> Result<(), TableProtocolError> {
+        if matches!(&self.kind, TableKind::TimeSeries(index) if index.kind.uses_subsecond_unit())
+            && !self
+                .required_reader_features
+                .contains(SUBSECOND_TIME_GRANULARITY_FEATURE)
+        {
+            return Err(TableProtocolError::MissingSubsecondTimeGranularityFeature);
+        }
         if self
             .logical_schema
             .as_ref()
@@ -360,6 +375,35 @@ mod tests {
             Err(TableProtocolError::UnsupportedReaderFeatures {
                 features: vec!["reader_a".to_string(), "reader_b".to_string()],
             })
+        );
+    }
+
+    #[test]
+    fn subsecond_unit_requires_reader_support_even_for_whole_second_widths() {
+        let meta = TableMeta::new_time_series(IndexSpec {
+            column: "ts".into(),
+            entity_columns: vec![],
+            kind: IndexKind::Timestamp {
+                index_granularity: TimeIndexGranularity::Milliseconds(1_000),
+                timezone: None,
+            },
+        });
+        assert_eq!(meta.protocol_version(), 7);
+        assert!(
+            meta.ensure_write_compatible_with(&[SUBSECOND_TIME_GRANULARITY_FEATURE], &[])
+                .is_ok()
+        );
+        assert_eq!(
+            meta.ensure_read_compatible_with(&[]),
+            Err(TableProtocolError::UnsupportedReaderFeatures {
+                features: vec![SUBSECOND_TIME_GRANULARITY_FEATURE.into()],
+            })
+        );
+        let mut undeclared = meta;
+        undeclared.required_reader_features.clear();
+        assert_eq!(
+            undeclared.ensure_read_compatible(),
+            Err(TableProtocolError::MissingSubsecondTimeGranularityFeature)
         );
     }
 
