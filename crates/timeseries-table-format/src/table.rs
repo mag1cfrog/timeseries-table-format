@@ -3,6 +3,7 @@
 //! This module is the canonical home for the user-facing [`TimeSeriesTable`]
 //! API.
 
+pub mod compaction;
 mod error;
 mod operations;
 
