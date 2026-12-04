@@ -436,7 +436,8 @@ impl PendingOutput {
     ) -> Result<Self, CompactError> {
         let path = format!("{ENTITY_REWRITE_DATA_DIR}/{attempt}/{ordinal:010}.parquet");
         let (sink, guard) =
-            storage::open_new_rewrite_output(location.as_ref(), Path::new(&path)).await?;
+            storage::open_new_rewrite_output(location.as_ref(), Path::new(&path), ordinal == 0)
+                .await?;
         files.0.push(guard);
         let writer = ArrowWriter::try_new(
             sink,

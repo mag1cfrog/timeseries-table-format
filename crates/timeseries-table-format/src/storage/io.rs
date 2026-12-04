@@ -436,27 +436,60 @@ pub(super) async fn create_new_file(
 ) -> StorageResult<std::fs::File> {
     create_parent_dir(location, path).await?;
 
-    // Keep exclusive creation synchronous. Tokio filesystem opens run in a
-    // non-cancellable blocking task that may create the path after its future
-    // has been dropped.
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(file) => Ok(file),
-        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-            Err(StorageError::AlreadyExists {
-                path: path.display().to_string(),
-                source: source.into(),
-                backtrace: Backtrace::capture(),
-            })
-        }
-        Err(source) => Err(StorageError::OtherIo {
+    open_new_local_file(path)
+}
+
+fn create_error(path: &Path, source: io::Error) -> StorageError {
+    if source.kind() == io::ErrorKind::AlreadyExists {
+        StorageError::AlreadyExists {
             path: path.display().to_string(),
             source: source.into(),
             backtrace: Backtrace::capture(),
-        }),
+        }
+    } else {
+        StorageError::OtherIo {
+            path: path.display().to_string(),
+            source: source.into(),
+            backtrace: Backtrace::capture(),
+        }
+    }
+}
+
+// Exclusive creation and acquisition of its cleanup guard must share a poll.
+fn open_new_local_file(path: &Path) -> StorageResult<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|source| create_error(path, source))
+}
+
+pub(super) async fn create_rewrite_file(
+    location: &StorageLocation,
+    path: &Path,
+    first_output: bool,
+) -> StorageResult<std::fs::File> {
+    if !first_output {
+        return open_new_local_file(path);
+    }
+    let directory = path.parent().ok_or_else(|| {
+        create_error(
+            path,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rewrite output needs an attempt directory",
+            ),
+        )
+    })?;
+    create_parent_dir(location, directory).await?;
+    // No await after mkdir: cancellation cannot leave a directory without an owner.
+    std::fs::create_dir(directory).map_err(|source| create_error(directory, source))?;
+    match sync_parent_dir(directory).and_then(|()| open_new_local_file(path)) {
+        Ok(file) => Ok(file),
+        Err(operation) => match std::fs::remove_dir(directory) {
+            Ok(()) => Err(operation),
+            Err(cleanup) => Err(cleanup_failure(directory, operation, cleanup)),
+        },
     }
 }
 

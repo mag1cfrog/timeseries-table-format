@@ -326,9 +326,13 @@ async fn stage_identity_data(
             backtrace: Backtrace::capture(),
         })?;
 
-    let (sink, guard) = open_new_rewrite_output(location.as_ref(), Path::new(output_path))
-        .await
-        .map_err(|source| EntityRewriteError::Storage { source })?;
+    let (sink, guard) = open_new_rewrite_output(
+        location.as_ref(),
+        Path::new(output_path),
+        created_paths.is_empty(),
+    )
+    .await
+    .map_err(|source| EntityRewriteError::Storage { source })?;
     created_paths.push((output_path.to_string(), guard));
     let mut writer = ArrowWriter::try_new(
         SinkWriter(sink),
