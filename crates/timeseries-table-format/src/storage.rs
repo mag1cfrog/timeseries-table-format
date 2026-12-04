@@ -16,7 +16,7 @@
 //! - Keep schema and coverage validation, version planning and commit actions
 //!   in higher layers.
 //!
-//! For example, transaction code holds an opaque `CommitLock` through
+//! For example, transaction code holds an opaque `PublicationLock` through
 //! publication and cleanup. Only the local storage implementation opens and
 //! locks the underlying file.
 //!

@@ -14,6 +14,7 @@ pub(crate) mod update_rewrite;
 mod update_rows;
 mod vacuum;
 
+pub use crate::transaction_log::CheckpointError;
 pub use add_columns::AddColumnsError;
 pub use append::{AppendReport, AppendWriter, AppendWriterOptions, error::AppendError};
 pub use compact::CompactReport;

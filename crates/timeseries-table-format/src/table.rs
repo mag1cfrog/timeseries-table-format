@@ -10,11 +10,12 @@ mod operations;
 pub use compaction::CompactError;
 pub use operations::append;
 pub use operations::{
-    AddColumnsError, AppendError, AppendReport, AppendWriter, AppendWriterOptions, CompactReport,
-    CoverageQueryError, CreateTableError, OpenTableError, OptimizeError, OptimizeReport, ScanError,
-    TableStateAccessError, UpdateKey, UpdateKeyValue, UpdateKeyViolation, UpdatePreparationError,
-    UpdateRewriteError, UpdateRowsError, UpdateRowsReport, VacuumArtifact,
-    VacuumArtifactDisposition, VacuumArtifactReason, VacuumError, VacuumMode, VacuumReport,
+    AddColumnsError, AppendError, AppendReport, AppendWriter, AppendWriterOptions, CheckpointError,
+    CompactReport, CoverageQueryError, CreateTableError, OpenTableError, OptimizeError,
+    OptimizeReport, ScanError, TableStateAccessError, UpdateKey, UpdateKeyValue,
+    UpdateKeyViolation, UpdatePreparationError, UpdateRewriteError, UpdateRowsError,
+    UpdateRowsReport, VacuumArtifact, VacuumArtifactDisposition, VacuumArtifactReason, VacuumError,
+    VacuumMode, VacuumReport,
 };
 
 #[cfg(test)]

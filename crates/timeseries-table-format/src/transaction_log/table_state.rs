@@ -104,14 +104,17 @@ impl TransactionLogStore {
     /// - The first commit must include at least one UpdateTableMeta action
     ///   to bootstrap TableMeta; the last UpdateTableMeta wins.
     pub async fn rebuild_table_state(&self) -> Result<TableState, CommitError> {
-        self.replay_table_state(|_, _| {}).await
+        self.replay_table_state(|_, _| {})
+            .await
+            .map(|(state, _)| state)
     }
 
-    /// Rebuild table state while observing each decoded action once.
+    /// Observe each decoded action once and report the first commit containing
+    /// an unknown action. A writer of a materialized snapshot needs every action.
     pub(crate) async fn replay_table_state<F>(
         &self,
         mut observe: F,
-    ) -> Result<TableState, CommitError>
+    ) -> Result<(TableState, Option<u64>), CommitError>
     where
         F: FnMut(u64, &LogAction),
     {
@@ -132,9 +135,13 @@ impl TransactionLogStore {
 
         let mut table_coverage: Option<TableCoveragePointer> = None;
 
+        let mut first_unknown_action_version = None;
         // Replay all commits from 1..=current_version in order
         for v in 1..=current_version {
-            let commit = self.load_commit(v).await?;
+            let (commit, has_unknown_action) = self.load_commit_with_unknown_action_flag(v).await?;
+            if has_unknown_action {
+                first_unknown_action_version.get_or_insert(v);
+            }
 
             let mut commit_has_subsecond_coverage = false;
             for action in commit.actions {
@@ -217,7 +224,7 @@ impl TransactionLogStore {
                 .iter()
                 .map(|(path, layout)| (path.as_str(), layout)),
         )?;
-        Ok(state)
+        Ok((state, first_unknown_action_version))
     }
 }
 
@@ -531,7 +538,7 @@ mod tests {
             .await?;
         let mut observed_versions = Vec::new();
 
-        let state = store
+        let (state, _) = store
             .replay_table_state(|version, _| observed_versions.push(version))
             .await?;
 

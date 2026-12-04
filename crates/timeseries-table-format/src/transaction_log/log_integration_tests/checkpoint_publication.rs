@@ -1,0 +1,195 @@
+use std::fs::{self, File};
+
+use super::*;
+use crate::{
+    CheckpointError, TableError, TimeSeriesTable, storage,
+    transaction_log::checkpoint::{decode_checkpoint, encode_checkpoint},
+};
+
+#[tokio::test]
+async fn publication_pins_one_version_and_allows_concurrent_commits() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    let latest = tmp.path().join(layout::latest_checkpoint_rel_path());
+    let checkpoint = tmp.path().join(layout::checkpoint_rel_path(1));
+    let mut pause = storage::pause_atomic_write_before_rename(latest.clone());
+    let writer = table.clone();
+    let publishing = tokio::spawn(async move { writer.write_checkpoint().await });
+    pause.wait_until_paused().await;
+
+    assert!(!latest.exists());
+    assert_eq!(
+        decode_checkpoint(File::open(&checkpoint)?, 1)?,
+        *table.state()
+    );
+    assert!(matches!(
+        table.write_checkpoint().await,
+        Err(TableError::Checkpoint {
+            source: CheckpointError::InProgress
+        })
+    ));
+    store
+        .commit_with_expected_version(1, vec![LogAction::AddSegment(sample_segment("new", 2))])
+        .await?;
+    pause.release();
+    assert_eq!(publishing.await??, 1);
+    assert_eq!(fs::read_to_string(&latest)?, "1\n");
+
+    assert_eq!(table.write_checkpoint().await?, 2);
+    assert_eq!(table.state().version, 1);
+    assert_eq!(store.load_current_version().await?, 2);
+    assert_eq!(fs::read_to_string(latest)?, "2\n");
+    assert_eq!(
+        decode_checkpoint(File::open(checkpoint)?, 1)?,
+        *table.state()
+    );
+    assert_eq!(
+        decode_checkpoint(
+            File::open(tmp.path().join(layout::checkpoint_rel_path(2)))?,
+            2
+        )?,
+        store.rebuild_table_state().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_reuses_the_finished_file_before_and_after_pointer_rename() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    let latest = tmp.path().join(layout::latest_checkpoint_rel_path());
+    let checkpoint = tmp.path().join(layout::checkpoint_rel_path(1));
+
+    storage::inject_parent_sync_failure(checkpoint.clone());
+    assert!(table.write_checkpoint().await.is_err());
+    assert!(!latest.exists());
+    File::options()
+        .write(true)
+        .open(&checkpoint)?
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345))?;
+    let metadata = fs::metadata(&checkpoint)?;
+    let mut pause = storage::pause_atomic_write_before_rename(latest.clone());
+    let writer = table.clone();
+    let task = tokio::spawn(async move { writer.write_checkpoint().await });
+    pause.wait_until_paused().await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    pause.release();
+    assert!(!latest.exists());
+    assert!(!latest.with_extension("tmp").exists());
+
+    storage::inject_parent_sync_failure(latest.clone());
+    assert!(table.write_checkpoint().await.is_err());
+    assert_eq!(fs::read_to_string(&latest)?, "1\n");
+    assert_eq!(table.write_checkpoint().await?, 1);
+    assert_eq!(metadata.modified()?, fs::metadata(checkpoint)?.modified()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_mismatched_or_missing_published_files_and_invalid_pointers() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    assert_eq!(table.write_checkpoint().await?, 1);
+    let latest = tmp.path().join(layout::latest_checkpoint_rel_path());
+    let path = tmp.path().join(layout::checkpoint_rel_path(1));
+    fs::remove_file(&path)?;
+    assert!(matches!(
+        table.write_checkpoint().await,
+        Err(TableError::Checkpoint {
+            source: CheckpointError::Storage {
+                source: StorageError::NotFound { .. }
+            }
+        })
+    ));
+    assert!(!path.exists());
+
+    fs::remove_file(&latest)?;
+    let mut other = table.state().clone();
+    let segment = sample_segment("other", 1);
+    other.segments.insert(segment.path.clone(), segment);
+    encode_checkpoint(&other, File::create_new(&path)?)?;
+    assert!(matches!(
+        table.write_checkpoint().await,
+        Err(TableError::Checkpoint {
+            source: CheckpointError::StateMismatch { version: 1 }
+        })
+    ));
+    assert_eq!(decode_checkpoint(File::open(&path)?, 1)?, other);
+    assert!(!latest.exists());
+
+    for contents in ["", "0", "2", "broken"] {
+        fs::write(&latest, contents)?;
+        assert!(matches!(
+            table.write_checkpoint().await,
+            Err(TableError::Checkpoint {
+                source: CheckpointError::InvalidLatest { .. }
+            })
+        ));
+        assert_eq!(fs::read_to_string(&latest)?, contents);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_requires_writer_support_and_all_log_actions() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    let path = tmp.path().join(layout::commit_rel_path(1));
+    let mut commit = serde_json::from_slice::<serde_json::Value>(&fs::read(&path)?)?;
+    commit["actions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"FutureAction":{}}));
+    fs::write(&path, serde_json::to_vec(&commit)?)?;
+    assert!(matches!(
+        table.write_checkpoint().await,
+        Err(TableError::Checkpoint {
+            source: CheckpointError::UnknownAction { version: 1 }
+        })
+    ));
+    commit["actions"].as_array_mut().unwrap().pop();
+    commit["actions"][0]["UpdateTableMeta"]["required_writer_features"] =
+        serde_json::json!(["future_writer"]);
+    fs::write(&path, serde_json::to_vec(&commit)?)?;
+    assert!(matches!(
+        table.write_checkpoint().await,
+        Err(TableError::Checkpoint {
+            source: CheckpointError::Log {
+                source: CommitError::Protocol { .. }
+            }
+        })
+    ));
+    assert!(
+        !tmp.path()
+            .join(layout::latest_checkpoint_rel_path())
+            .exists()
+    );
+    assert!(!tmp.path().join(layout::checkpoint_rel_path(1)).exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_parquet_write_preserves_the_previous_latest() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    table.write_checkpoint().await?;
+    store
+        .commit_with_expected_version(1, vec![LogAction::AddSegment(sample_segment("new", 1))])
+        .await?;
+    let next = tmp.path().join(layout::checkpoint_rel_path(2));
+    storage::inject_output_finish_failure(next.with_extension("tmp"));
+    assert!(matches!(
+        table.write_checkpoint().await,
+        Err(TableError::Checkpoint {
+            source: CheckpointError::Storage { .. }
+        })
+    ));
+    assert!(!next.exists());
+    assert!(!next.with_extension("tmp").exists());
+    let latest = tmp.path().join(layout::latest_checkpoint_rel_path());
+    assert_eq!(fs::read_to_string(&latest)?, "1\n");
+    assert_eq!(table.write_checkpoint().await?, 2);
+    assert_eq!(fs::read_to_string(latest)?, "2\n");
+    Ok(())
+}

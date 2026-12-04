@@ -344,7 +344,7 @@ async fn retained_paths(
     table: &TimeSeriesTable,
 ) -> Result<(u64, HashMap<String, u64>), VacuumError> {
     let mut paths = HashMap::new();
-    let state = table
+    let (state, _) = table
         .log
         .replay_table_state(|version, action| match action {
             LogAction::AddSegment(segment) => {

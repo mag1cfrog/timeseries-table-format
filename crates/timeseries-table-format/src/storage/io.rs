@@ -27,11 +27,11 @@ pub(crate) struct StorageFileMetadata {
     pub(crate) modified_at: SystemTime,
 }
 
-/// Backend-owned exclusion for commit publication and crash recovery.
+/// Backend-owned exclusion for writers publishing through the same pointer.
 ///
 /// Dropping the guard releases exclusion. Native handles stay inside storage.
-#[must_use = "hold the commit lock until publication and cleanup finish"]
-pub(crate) struct CommitLock {
+#[must_use = "hold the lock until publication and cleanup finish"]
+pub(crate) struct PublicationLock {
     _local_file: std::fs::File,
 }
 
@@ -493,14 +493,14 @@ pub(super) async fn create_rewrite_file(
     }
 }
 
-/// Acquire commit exclusion without waiting for another publisher.
+/// Acquire exclusion on a persistent lock file without waiting for another publisher.
 ///
 /// `None` means another publisher owns it. Each backend must provide exclusion
 /// valid for unpublished-log recovery, or return an error rather than a no-op guard.
-pub(crate) async fn try_acquire_commit_lock(
+pub(crate) async fn try_acquire_publication_lock(
     location: &StorageLocation,
     rel_path: &Path,
-) -> StorageResult<Option<CommitLock>> {
+) -> StorageResult<Option<PublicationLock>> {
     match location {
         StorageLocation::Local(_) => {
             let path = join_local(location, rel_path)?;
@@ -518,7 +518,7 @@ pub(crate) async fn try_acquire_commit_lock(
                     path: path.display().to_string(),
                 })?;
             match file.try_lock() {
-                Ok(()) => Ok(Some(CommitLock { _local_file: file })),
+                Ok(()) => Ok(Some(PublicationLock { _local_file: file })),
                 Err(std::fs::TryLockError::WouldBlock) => Ok(None),
                 Err(std::fs::TryLockError::Error(error)) => Err(StorageBackendError::from(error))
                     .context(OtherIoSnafu {
@@ -673,6 +673,11 @@ pub(super) fn sync_parent_dir(path: &Path) -> StorageResult<()> {
     Ok(())
 }
 
+/// Ensure an existing file's directory entry is durable before referencing it.
+pub(crate) fn sync_file_parent(location: &StorageLocation, rel_path: &Path) -> StorageResult<()> {
+    sync_parent_dir(&join_local(location, rel_path)?)
+}
+
 /// Write `contents` to `rel_path` inside `location` using an atomic write.
 ///
 /// This performs a write-then-rename sequence on the local filesystem:
@@ -690,7 +695,6 @@ pub(super) fn sync_parent_dir(path: &Path) -> StorageResult<()> {
 ///
 /// Returns `StorageError::OtherIo` when filesystem I/O fails; other internal
 /// helpers may add context to the returned error.
-#[cfg(test)]
 pub(crate) async fn write_atomic(
     location: &StorageLocation,
     rel_path: &Path,
@@ -1116,12 +1120,16 @@ mod tests {
         let path = temp.path().join(&key);
         create_parent_dir(&location, &path).await?;
         std::fs::write(&path, b"persistent lock inode")?;
-        let first = try_acquire_commit_lock(&location, &key)
+        let first = try_acquire_publication_lock(&location, &key)
             .await?
             .expect("first owner");
-        assert!(try_acquire_commit_lock(&location, &key).await?.is_none());
+        assert!(
+            try_acquire_publication_lock(&location, &key)
+                .await?
+                .is_none()
+        );
         drop(first);
-        let second = try_acquire_commit_lock(&location, &key)
+        let second = try_acquire_publication_lock(&location, &key)
             .await?
             .expect("lock released on drop");
         assert_eq!(std::fs::read(path)?, b"persistent lock inode");
@@ -1134,7 +1142,7 @@ mod tests {
         let temp = TempDir::new()?;
         let location = StorageLocation::local(temp.path().join("table"));
         assert!(matches!(
-            try_acquire_commit_lock(&location, Path::new("../outside-lock")).await,
+            try_acquire_publication_lock(&location, Path::new("../outside-lock")).await,
             Err(StorageError::InvalidRelativePath { .. })
         ));
         assert_eq!(std::fs::read_dir(temp.path())?.count(), 0);

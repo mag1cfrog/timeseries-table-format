@@ -64,6 +64,8 @@
 //! and an API for committing changes safely.
 pub mod actions;
 pub mod checkpoint;
+mod checkpoint_store;
+pub use checkpoint_store::CheckpointError;
 pub mod log_store;
 pub(crate) mod segments;
 pub mod table_state;
