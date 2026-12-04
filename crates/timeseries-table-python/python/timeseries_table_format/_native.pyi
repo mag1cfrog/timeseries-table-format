@@ -473,8 +473,9 @@ class TimeSeriesTable:
         A single oversized value may exceed the Parquet row-group byte limit. Writer settings
         apply only to this append.
         Successful retries include intervening appends in this handle and report the successful
-        base in `starting_version`. Metadata/schema changes, rewrites, overlaps, active publishers
-        and uncertain outcomes stop retrying. Input is consumed once and is not recomputed;
+        base in `starting_version`. Each append keeps its own `commit_metadata` across retries.
+        Changes to table metadata or schema, rewrites, overlaps, active publishers and uncertain
+        outcomes stop retrying. Input is consumed once and is not recomputed;
         use `commit_retries=0` when it depends on values read from this snapshot.
 
         Raises

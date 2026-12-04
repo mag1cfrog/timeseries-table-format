@@ -174,7 +174,7 @@ impl<'a> AppendWriter<'a> {
     ///
     /// Retries require a canonical schema in this handle's initial snapshot.
     /// Every intervening commit must only add segments and update coverage.
-    /// Metadata or protocol changes, rewrites, overlapping index intervals,
+    /// Changes to table metadata or protocol, rewrites, overlapping index intervals,
     /// lock contention and uncertain publication stop retrying. The finished
     /// Parquet file and its derived metadata and coverage are reused.
     ///
