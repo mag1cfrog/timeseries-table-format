@@ -12,7 +12,10 @@ use crate::{
         EntityCoverage,
         io::{CoverageSidecarError, read_entity_coverage_sidecar},
     },
-    formats::parquet::{EntityRewriteError, StagedEntityRewrite, rewrite_mixed_parquet_segment},
+    formats::parquet::{
+        EntityRewriteError, SplitFileGuards, StagedEntityRewrite, cleanup_split_files,
+        rewrite_mixed_parquet_segment,
+    },
     metadata::{
         index::IndexValueError, protocol::TableProtocolError,
         schema_compat::SchemaCompatibilityError, segments::SegmentEntityLayout,
@@ -380,6 +383,7 @@ impl TimeSeriesTable {
         &self,
         removed: &mut Vec<SegmentMeta>,
         splits: &[StagedEntityRewrite],
+        split_files: &mut SplitFileGuards,
         compacted: &mut Vec<StagedOutput>,
     ) -> Result<Vec<SegmentMeta>, OptimizeError> {
         let mut split_by_path: HashMap<_, _> = splits
@@ -400,19 +404,24 @@ impl TimeSeriesTable {
         }
 
         let mut added = Vec::new();
+        let mut consumed = HashSet::new();
         for rewrite in splits {
             for replacement in &rewrite.replacements {
                 let split = &replacement.meta;
-                if !split_by_path.contains_key(split.path.as_str()) {
-                    // Compaction verified these private inputs. No snapshot references them.
-                    for path in std::iter::once(&split.path).chain(&split.coverage_path) {
-                        remove_file_if_exists(self.location().as_ref(), Path::new(path))
-                            .await
-                            .map_err(CompactError::from)?;
-                    }
-                } else {
+                if split_by_path.contains_key(split.path.as_str()) {
                     added.push(split.clone());
+                } else {
+                    consumed.insert(split.path.as_str());
+                    consumed.extend(split.coverage_path.as_deref());
                 }
+            }
+        }
+        for (path, guard) in split_files {
+            if consumed.contains(path.as_str()) {
+                remove_file_if_exists(self.location().as_ref(), Path::new(path))
+                    .await
+                    .map_err(CompactError::from)?;
+                guard.disarm();
             }
         }
         added.extend(compacted.iter().map(|output| output.replacement.clone()));
@@ -421,7 +430,7 @@ impl TimeSeriesTable {
 
     async fn rollback_optimization(
         &self,
-        staged_paths: &[String],
+        split_files: &mut SplitFileGuards,
         compacted: &mut [StagedOutput],
         source: OptimizeError,
     ) -> OptimizeError {
@@ -429,13 +438,7 @@ impl TimeSeriesTable {
         for output in compacted.iter_mut().rev() {
             output.cleanup(self.location(), &mut cleanup_errors).await;
         }
-        for path in staged_paths.iter().rev() {
-            if let Err(error) =
-                remove_file_if_exists(self.location().as_ref(), Path::new(path)).await
-            {
-                cleanup_errors.push(error);
-            }
-        }
+        cleanup_errors.extend(cleanup_split_files(self.location(), split_files).await);
         if cleanup_errors.is_empty() {
             source
         } else {
@@ -474,7 +477,7 @@ impl TimeSeriesTable {
         )
     )]
     pub async fn optimize(&mut self) -> Result<OptimizeReport, TableError> {
-        let mut split_paths = Vec::new();
+        let mut split_files = Vec::new();
         let mut compacted = Vec::new();
         let result: Result<OptimizeReport, OptimizeError> = async {
             self.ensure_write_compatible()
@@ -501,7 +504,7 @@ impl TimeSeriesTable {
                 let schema =
                     crate::metadata::schema_compat::require_table_schema(&self.state.table_meta)?;
                 for source in &removed {
-                    let rewrite = rewrite_mixed_parquet_segment(
+                    let (rewrite, files) = rewrite_mixed_parquet_segment(
                         self.location(),
                         schema,
                         &self.index,
@@ -511,14 +514,19 @@ impl TimeSeriesTable {
                         ),
                     )
                     .await?;
-                    split_paths.extend(rewrite.staged_object_paths.iter().cloned());
+                    split_files.extend(files);
                     splits.push(rewrite);
                 }
                 validate_staged_plan(self, &removed, &splits).await?;
             }
 
             let added = self
-                .stage_optimization_compaction(&mut removed, &splits, &mut compacted)
+                .stage_optimization_compaction(
+                    &mut removed,
+                    &splits,
+                    &mut split_files,
+                    &mut compacted,
+                )
                 .await?;
             let mut report = OptimizeReport::no_op(starting_version);
             report.no_op = removed.is_empty();
@@ -570,6 +578,9 @@ impl TimeSeriesTable {
                     actions,
                     Default::default(),
                     || {
+                        for (_, guard) in &mut split_files {
+                            guard.disarm();
+                        }
                         for output in &mut compacted {
                             output.preserve();
                         }
@@ -594,7 +605,7 @@ impl TimeSeriesTable {
                 Err(OptimizeError::Commit { source })
             }
             Err(error) => Err(self
-                .rollback_optimization(&split_paths, &mut compacted, error)
+                .rollback_optimization(&mut split_files, &mut compacted, error)
                 .await),
             ok => ok,
         };
@@ -1375,6 +1386,20 @@ mod tests {
         Ok(())
     }
 
+    async fn append_single_a(table: &mut TimeSeriesTable, root: &Path) -> Result<(), TableError> {
+        let source = "data/single.parquet";
+        write_arrow_parquet_with_unit(
+            &root.join(source),
+            TimeUnit::Millisecond,
+            &[Some(240_000)],
+            &["A"],
+            &[12.0],
+        )
+        .expect("write single source");
+        append_parquet_fixture(table, source).await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn ambiguous_commit_retains_staged_objects_and_preserves_state() -> Result<(), TableError>
     {
@@ -1385,7 +1410,7 @@ mod tests {
         )
         .await?;
         append_mixed_source(&mut table, temp.path(), "data/candidate.parquet", 0).await?;
-        append_mixed_source(&mut table, temp.path(), "data/other.parquet", 240_000).await?;
+        append_single_a(&mut table, temp.path()).await?;
         let state_before = table.state().clone();
         let objects_before = optimization_objects(temp.path()).expect("optimization objects");
         let commit_path = temp
@@ -1435,6 +1460,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_optimize_removes_unpublished_split_files() -> Result<(), TableError> {
+        for during_split in [true, false] {
+            let temp = TempDir::new().expect("temp directory");
+            let root = temp.path();
+            let location = TableLocation::local(root);
+            let mut table = TimeSeriesTable::create(
+                location.clone(),
+                make_table_meta_with_unit(LogicalTimestampUnit::Millis),
+            )
+            .await?;
+            append_mixed_source(&mut table, root, "data/mixed.parquet", 0).await?;
+            append_single_a(&mut table, root).await?;
+            let before = table.state().clone();
+            let files = optimization_objects(root).unwrap();
+            let mut pause = if during_split {
+                crate::storage::pause_write_new_after_create(root.join(SEGMENT_COVERAGE_DIR))
+            } else {
+                crate::storage::pause_atomic_write_before_rename(
+                    root.join(layout::current_rel_path()),
+                )
+            };
+            let mut future = Box::pin(table.optimize());
+            tokio::select! {
+                () = pause.wait_until_paused() => {},
+                result = &mut future => panic!("finished before pause: {result:?}"),
+            }
+            drop(future);
+            pause.release();
+            assert_eq!(
+                optimization_objects(root).unwrap(),
+                files,
+                "during_split={during_split}"
+            );
+            assert!(
+                !root
+                    .join(layout::commit_rel_path(before.version + 1))
+                    .exists()
+            );
+            let mut reopened = TimeSeriesTable::open(location).await?;
+            assert_eq!(reopened.state(), &before);
+            assert_eq!(table.state(), &before);
+            let retry = reopened.optimize().await?;
+            assert_eq!(retry.rows_read, 5);
+            assert_eq!(retry.committed_version, before.version + 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn published_directory_sync_failure_keeps_optimization_outputs() -> Result<(), TableError>
     {
         let temp = TempDir::new().expect("temp directory");
@@ -1445,7 +1519,7 @@ mod tests {
         )
         .await?;
         append_mixed_source(&mut table, temp.path(), "data/candidate.parquet", 0).await?;
-        append_mixed_source(&mut table, temp.path(), "data/other.parquet", 240_000).await?;
+        append_single_a(&mut table, temp.path()).await?;
         let before = table.state().clone();
         crate::storage::inject_parent_sync_failure(temp.path().join(layout::current_rel_path()));
         assert!(matches!(
@@ -1495,16 +1569,24 @@ mod tests {
             "data/_staged/entity-rewrite/first.parquet".to_string(),
             format!("{SEGMENT_COVERAGE_DIR}/second.roar"),
         ];
+        let mut split_files = Vec::new();
         for path in &paths {
             let absolute = temp.path().join(path);
             std::fs::create_dir_all(absolute.parent().expect("object parent"))
                 .expect("create object parent");
             std::fs::write(&absolute, b"staged").expect("write staged object");
+            let mut guard = crate::storage::FileCleanupGuard::new_disarmed(
+                table.location().as_ref(),
+                Path::new(path),
+            )
+            .unwrap();
+            guard.arm();
+            split_files.push((path.clone(), guard));
             crate::storage::inject_cleanup_failure(absolute);
         }
 
         let error = table
-            .rollback_optimization(&paths, &mut [], invalid_plan("primary failure"))
+            .rollback_optimization(&mut split_files, &mut [], invalid_plan("primary failure"))
             .await;
         let message = error.to_string();
 
@@ -1684,16 +1766,7 @@ mod tests {
         )
         .await?;
         append_mixed_source(&mut table, temp.path(), "data/mixed.parquet", 0).await?;
-        let source = "data/single.parquet";
-        write_arrow_parquet_with_unit(
-            &temp.path().join(source),
-            TimeUnit::Millisecond,
-            &[Some(240_000)],
-            &["A"],
-            &[12.0],
-        )
-        .expect("write single source");
-        append_parquet_fixture(&mut table, source).await?;
+        append_single_a(&mut table, temp.path()).await?;
         let single = table
             .state()
             .segments

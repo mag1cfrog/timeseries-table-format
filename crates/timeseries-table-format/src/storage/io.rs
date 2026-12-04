@@ -36,6 +36,7 @@ pub(crate) struct CommitLock {
 }
 
 /// Guard that removes a file on drop unless disarmed.
+#[derive(Debug)]
 pub(crate) struct FileCleanupGuard {
     path: PathBuf,
     armed: bool,
@@ -53,6 +54,10 @@ impl FileCleanupGuard {
             path: join_local(location, rel_path)?,
             armed: false,
         })
+    }
+
+    pub(crate) fn is_armed(&self) -> bool {
+        self.armed
     }
 
     pub(crate) fn arm(&mut self) {

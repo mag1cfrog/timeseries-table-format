@@ -44,9 +44,9 @@ use crate::{
         segments::{FileFormat, SegmentEntityLayout, SegmentMeta, SegmentMetaError},
     },
     storage::{
-        OutputSink, StorageError, TableLocation, ensure_canonical_relative_storage_path,
-        layout::ENTITY_REWRITE_DATA_DIR, open_new_output_sink, open_parquet_reader,
-        remove_file_if_exists,
+        FileCleanupGuard, OutputSink, StorageError, TableLocation,
+        ensure_canonical_relative_storage_path, layout::ENTITY_REWRITE_DATA_DIR,
+        open_new_output_sink_with_guard, open_parquet_reader, remove_file_if_exists,
     },
     transaction_log::segments::SegmentError,
 };
@@ -265,12 +265,22 @@ fn validate_rewrite_path(path: &str, description: &'static str) -> Result<(), En
     })
 }
 
-async fn cleanup_created(location: &TableLocation, created_paths: &[String]) -> Vec<StorageError> {
+pub(crate) type SplitFileGuards = Vec<(String, FileCleanupGuard)>;
+
+pub(crate) async fn cleanup_split_files(
+    location: &TableLocation,
+    files: &mut SplitFileGuards,
+) -> Vec<StorageError> {
     let mut errors = Vec::new();
-    for path in created_paths.iter().rev() {
-        if let Err(error) = remove_file_if_exists(location.as_ref(), Path::new(path)).await {
+    while let Some((path, mut guard)) = files.pop() {
+        if !guard.is_armed() {
+            continue;
+        }
+        if let Err(error) = remove_file_if_exists(location.as_ref(), Path::new(&path)).await {
             errors.push(error);
         }
+        // Explicit rollback reports unlink failures to the caller.
+        guard.disarm();
     }
     errors
 }
@@ -281,7 +291,7 @@ async fn stage_identity_data(
     index: &IndexSpec,
     identity: &EntityIdentity,
     output_path: &str,
-    created_paths: &mut Vec<String>,
+    created_paths: &mut SplitFileGuards,
     alignment: Option<&BatchSchemaAlignment>,
 ) -> Result<(u64, u64), EntityRewriteError> {
     let source_rel = Path::new(source_path);
@@ -322,10 +332,10 @@ async fn stage_identity_data(
             backtrace: Backtrace::capture(),
         })?;
 
-    let sink = open_new_output_sink(location.as_ref(), Path::new(output_path))
+    let (sink, guard) = open_new_output_sink_with_guard(location.as_ref(), Path::new(output_path))
         .await
         .map_err(|source| EntityRewriteError::Storage { source })?;
-    created_paths.push(output_path.to_string());
+    created_paths.push((output_path.to_string(), guard));
     let mut writer = ArrowWriter::try_new(
         SinkWriter(sink),
         schema,
@@ -557,7 +567,7 @@ async fn rewrite_inner(
     index: &IndexSpec,
     source: &SegmentMeta,
     attempt_id: Uuid,
-    created_paths: &mut Vec<String>,
+    created_paths: &mut SplitFileGuards,
     policy: MissingColumnPolicy,
 ) -> Result<StagedEntityRewrite, EntityRewriteError> {
     let (source_coverage, alignment) =
@@ -638,16 +648,21 @@ async fn rewrite_inner(
                 },
             }
         })?;
+        let mut guard =
+            FileCleanupGuard::new_disarmed(location.as_ref(), Path::new(&coverage_path))
+                .map_err(|source| EntityRewriteError::Storage { source })?;
         let sidecar_write =
             write_coverage_sidecar_new_bytes(location, Path::new(&coverage_path), &coverage_bytes)
                 .await;
         if let Err(source) = sidecar_write {
             if source.storage_cleanup_failed() {
-                created_paths.push(coverage_path);
+                guard.arm();
+                created_paths.push((coverage_path, guard));
             }
             return Err(EntityRewriteError::CoverageSidecar { source });
         }
-        created_paths.push(coverage_path.clone());
+        guard.arm();
+        created_paths.push((coverage_path.clone(), guard));
         let persisted_coverage = read_entity_coverage_sidecar(location, Path::new(&coverage_path))
             .await
             .map_err(|source| EntityRewriteError::CoverageSidecar { source })?;
@@ -686,7 +701,10 @@ async fn rewrite_inner(
             "replacement coverage union does not equal committed source coverage",
         ));
     }
-    let unique_paths = created_paths.iter().collect::<HashSet<_>>();
+    let unique_paths = created_paths
+        .iter()
+        .map(|(path, _)| path)
+        .collect::<HashSet<_>>();
     if unique_paths.len() != created_paths.len() {
         return Err(invalid_output("staged object paths are not unique"));
     }
@@ -694,7 +712,7 @@ async fn rewrite_inner(
     Ok(StagedEntityRewrite {
         source_path: source.path.clone(),
         replacements,
-        staged_object_paths: created_paths.clone(),
+        staged_object_paths: created_paths.iter().map(|(path, _)| path.clone()).collect(),
         rows_read,
         rows_written,
         materialized_identities,
@@ -708,7 +726,7 @@ async fn rewrite_with_attempt_id(
     source: &SegmentMeta,
     attempt_id: Uuid,
     policy: MissingColumnPolicy,
-) -> Result<StagedEntityRewrite, EntityRewriteError> {
+) -> Result<(StagedEntityRewrite, SplitFileGuards), EntityRewriteError> {
     let mut created_paths = Vec::new();
     match rewrite_inner(
         location,
@@ -721,9 +739,9 @@ async fn rewrite_with_attempt_id(
     )
     .await
     {
-        Ok(rewrite) => Ok(rewrite),
+        Ok(rewrite) => Ok((rewrite, created_paths)),
         Err(source) => {
-            let cleanup_errors = cleanup_created(location, &created_paths).await;
+            let cleanup_errors = cleanup_split_files(location, &mut created_paths).await;
             if cleanup_errors.is_empty() {
                 Err(source)
             } else {
@@ -756,7 +774,7 @@ pub(crate) async fn rewrite_mixed_parquet_segment(
     index: &IndexSpec,
     source: &SegmentMeta,
     policy: MissingColumnPolicy,
-) -> Result<StagedEntityRewrite, EntityRewriteError> {
+) -> Result<(StagedEntityRewrite, SplitFileGuards), EntityRewriteError> {
     rewrite_with_attempt_id(
         location,
         table_schema,
@@ -971,7 +989,7 @@ mod tests {
 
         // The public table gate still rejects this feature. Exercise only the
         // internal staging path against a historical committed source.
-        let rewrite = rewrite_mixed_parquet_segment(
+        let (rewrite, _guards) = rewrite_mixed_parquet_segment(
             &fixture.location,
             &canonical,
             &fixture.index,
@@ -1074,7 +1092,7 @@ mod tests {
     async fn mixed_rewrite_stages_exactly_two_verified_outputs() -> TestResult {
         let fixture = rewrite_fixture().await?;
 
-        let rewrite = rewrite_mixed_parquet_segment(
+        let (rewrite, _guards) = rewrite_mixed_parquet_segment(
             &fixture.location,
             &fixture.table_schema,
             &fixture.index,
@@ -1157,7 +1175,7 @@ mod tests {
         let source_bytes = std::fs::read(temp.path().join(source_path))?;
         let source_coverage_bytes = std::fs::read(temp.path().join(source_coverage_path))?;
 
-        let rewrite = rewrite_mixed_parquet_segment(
+        let (rewrite, _guards) = rewrite_mixed_parquet_segment(
             &location,
             table_schema,
             index,
@@ -1342,7 +1360,7 @@ mod tests {
         source.entity_layout = SegmentEntityLayout::Mixed;
         source.coverage_path = Some(source_coverage_path.to_string());
 
-        let rewrite = rewrite_mixed_parquet_segment(
+        let (rewrite, _guards) = rewrite_mixed_parquet_segment(
             &location,
             &table_schema,
             &index,
