@@ -1784,3 +1784,44 @@ fn check_interrupted_export(
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_honors_sigint_at_the_second_piped_prompt()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let temp = TempDir::new()?;
+    let table = create_table_with_segment(&temp, "trades")?;
+    let mut shell = tokio::process::Command::new(cli_bin())
+        .arg("shell")
+        .arg("--table")
+        .arg(table)
+        .env("TERM", "dumb")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = shell.stdin.take().ok_or("missing shell stdin")?;
+    let mut stdout = BufReader::new(shell.stdout.take().ok_or("missing shell stdout")?);
+    stdin.write_all(b"help\n").await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for _ in 0..2 {
+            let mut text = Vec::new();
+            while !text.ends_with(b">> ") {
+                text.push(stdout.read_u8().await?);
+            }
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    let pid = shell.id().ok_or("shell exited before SIGINT")?;
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
+    // Keep stdin open: EOF would mask an ignored interrupt.
+    let status = tokio::time::timeout(Duration::from_secs(3), shell.wait()).await??;
+    assert_eq!(status.code(), Some(130));
+    drop(stdin);
+    Ok(())
+}

@@ -1109,12 +1109,11 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
     })
 }
 
-fn shell_blocking(
+fn open_shell(
     handle: Handle,
     table_root: Option<PathBuf>,
-    history: Option<PathBuf>,
     backend: BackendArg,
-) -> CliResult<()> {
+) -> CliResult<(ShellContext, String)> {
     let table_root = match table_root {
         Some(path) => path,
         None => prompt_path("table root path: ")?,
@@ -1132,8 +1131,14 @@ fn shell_blocking(
         handle.block_on(append_first_segment(&table_root, &mut table))?;
     }
 
-    let (mut ctx, table_name) = handle.block_on(build_context(table_root, backend))?;
+    handle.block_on(build_context(table_root, backend))
+}
 
+async fn run_shell(
+    mut ctx: ShellContext,
+    table_name: String,
+    history: Option<PathBuf>,
+) -> CliResult<()> {
     let history_path = history.unwrap_or_else(|| ctx.table_root.join(".ts_table_history"));
 
     // rustyline editor
@@ -1165,7 +1170,16 @@ fn shell_blocking(
         }
         let prompt = format_prompt();
 
-        let line = match rl.readline(&prompt) {
+        // Readline may wait on a pipe indefinitely. Keep the shell future
+        // interruptible while the editor owns stdin on a blocking thread.
+        let (editor, line) = tokio::task::spawn_blocking(move || {
+            let line = rl.readline(&prompt);
+            (rl, line)
+        })
+        .await
+        .map_err(shell_thread_error)?;
+        rl = editor;
+        let line = match line {
             Ok(l) => l,
             Err(ReadlineError::Interrupted) => {
                 // Ctrl-C
@@ -1191,8 +1205,7 @@ fn shell_blocking(
         // Save to history best-effort
         let _ = rl.add_history_entry(trimmed);
 
-        let result =
-            handle.block_on(crate::until_interrupted(process_command(&mut ctx, trimmed)))?;
+        let result = process_command(&mut ctx, trimmed).await?;
         if matches!(result.action, CommandAction::Break) {
             break;
         }
@@ -1208,26 +1221,25 @@ fn shell_blocking(
     Ok(())
 }
 
-/// Run an interactive shell in a blocking thread (rustyline is blocking).
+fn shell_thread_error(error: tokio::task::JoinError) -> CliError {
+    CliError::PathInvariantNoSource {
+        message: format!("shell thread failed: {error}"),
+        path: None,
+    }
+}
+
+/// Run the shell with one interrupt listener across input and command execution.
 pub async fn cmd_shell(
     table_root: Option<PathBuf>,
     history: Option<PathBuf>,
     backend: BackendArg,
 ) -> CliResult<()> {
     let handle = Handle::current();
-
-    // Move everything into the blocking closure.
-    tokio::task::spawn_blocking(move || shell_blocking(handle, table_root, history, backend))
-        .await
-        .map_err(|e| {
-            // JoinError -> treat as internal error
-            CliError::PathInvariantNoSource {
-                message: format!("shell thread failed: {e}"),
-                path: None,
-            }
-        })??;
-
-    Ok(())
+    let (ctx, table_name) =
+        tokio::task::spawn_blocking(move || open_shell(handle, table_root, backend))
+            .await
+            .map_err(shell_thread_error)??;
+    crate::until_interrupted(run_shell(ctx, table_name, history)).await
 }
 
 #[cfg(test)]
