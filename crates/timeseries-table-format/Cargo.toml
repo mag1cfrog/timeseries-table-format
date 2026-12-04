@@ -28,6 +28,7 @@ cli = [
     "dep:clap",
     "dep:futures-util",
     "dep:rustyline",
+    "dep:rustix",
     "dep:tabled",
     "dep:terminal_size",
     "dep:tracing-subscriber",
@@ -72,6 +73,7 @@ uuid = { version = "1.24.0", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1.1", optional = true, features = ["fs"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.31", features = ["term"] }

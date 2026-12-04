@@ -95,16 +95,17 @@ fn take_output_write_failure(path: &Path) -> bool {
 }
 
 enum LocalFinish {
-    Rename(PathBuf),
-    Keep,
+    Rename(PathBuf, FileCleanupGuard),
+    Keep(Option<FileCleanupGuard>),
+    #[cfg(feature = "cli")]
+    Export(export::StagedExport),
 }
 
 /// Local filesystem sink that either renames or keeps its path on finish.
 struct LocalSink {
     path: PathBuf,
-    finish: LocalFinish,
     writer: io::BufWriter<std::fs::File>,
-    guard: FileCleanupGuard,
+    finish: LocalFinish,
 }
 
 impl LocalSink {
@@ -120,9 +121,8 @@ impl LocalSink {
 
     fn staged(final_path: PathBuf, path: PathBuf, file: std::fs::File) -> Self {
         Self {
-            guard: FileCleanupGuard::new_armed(path.clone()),
             writer: io::BufWriter::new(file),
-            finish: LocalFinish::Rename(final_path),
+            finish: LocalFinish::Rename(final_path, FileCleanupGuard::new_armed(path.clone())),
             path,
         }
     }
@@ -130,24 +130,29 @@ impl LocalSink {
     async fn open_new(location: &StorageLocation, rel_path: &Path) -> StorageResult<Self> {
         let path = join_local(location, rel_path)?;
         let file = create_new_file(location, &path).await?;
-        Ok(Self::from_new_file(path, file))
+        let guard = FileCleanupGuard::new_armed(path.clone());
+        Ok(Self::from_new_file(path, file, Some(guard)))
     }
 
-    fn from_new_file(path: PathBuf, file: std::fs::File) -> Self {
-        let guard = FileCleanupGuard::new_armed(path.clone());
+    fn from_new_file(
+        path: PathBuf,
+        file: std::fs::File,
+        cleanup_on_drop: Option<FileCleanupGuard>,
+    ) -> Self {
         Self {
             path,
-            finish: LocalFinish::Keep,
+            finish: LocalFinish::Keep(cleanup_on_drop),
             writer: io::BufWriter::new(file),
-            guard,
         }
     }
 
     #[cfg(test)]
     fn destination(&self) -> &Path {
         match &self.finish {
-            LocalFinish::Rename(path) => path,
-            LocalFinish::Keep => &self.path,
+            LocalFinish::Rename(path, _) => path,
+            LocalFinish::Keep(_) => &self.path,
+            #[cfg(feature = "cli")]
+            LocalFinish::Export(_) => &self.path,
         }
     }
 
@@ -199,17 +204,30 @@ impl LocalSink {
             ))));
         }
 
-        if let LocalFinish::Rename(final_path) = &self.finish {
-            std::fs::rename(&self.path, final_path)
+        match &mut self.finish {
+            LocalFinish::Rename(final_path, guard) => {
+                std::fs::rename(&self.path, &*final_path)
+                    .map_err(StorageBackendError::from)
+                    .context(OtherIoSnafu {
+                        path: final_path.display().to_string(),
+                    })?;
+                sync_parent_dir(final_path)?;
+                guard.disarm();
+            }
+            LocalFinish::Keep(guard) => {
+                sync_parent_dir(&self.path)?;
+                if let Some(guard) = guard {
+                    guard.disarm();
+                }
+            }
+            #[cfg(feature = "cli")]
+            LocalFinish::Export(staged) => staged
+                .publish(&self.path)
                 .map_err(StorageBackendError::from)
                 .context(OtherIoSnafu {
-                    path: final_path.display().to_string(),
-                })?;
-            sync_parent_dir(final_path)?;
-        } else {
-            sync_parent_dir(&self.path)?;
+                    path: self.path.display().to_string(),
+                })?,
         }
-        self.guard.disarm();
         Ok(())
     }
 }
@@ -290,8 +308,7 @@ pub(crate) async fn open_new_rewrite_output(
     let path = join_local(location, rel_path)?;
     let file = create_rewrite_file(location, &path, first_output).await?;
     let guard = FileCleanupGuard::for_rewrite_output(path.clone());
-    let mut local = LocalSink::from_new_file(path, file);
-    local.guard.disarm();
+    let local = LocalSink::from_new_file(path, file, None);
     Ok((
         OutputSink {
             inner: OutputSinkInner::Local(local),

@@ -220,8 +220,8 @@ enum Command {
 
         /// Replace this file once the export completes. After a forced stop, retry
         /// with the same output path to clean up the interrupted export.
-        /// Unix exports are owner-only. Shared writable Unix directories must
-        /// have the sticky bit and belong to you or root.
+        /// Unix exports are owner-only. Directories along the output path must
+        /// belong to you or root and have the sticky bit if shared writable.
         #[arg(long)]
         output: Option<PathBuf>,
 

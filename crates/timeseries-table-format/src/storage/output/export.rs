@@ -1,138 +1,180 @@
 //! Recoverable staging for CLI exports to a local file.
-use std::{
-    fs::{self, File, OpenOptions, TryLockError},
-    io,
-    path::{Path, PathBuf},
-};
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix::ExportDirectory;
+
+#[cfg(not(unix))]
+use std::{ffi::OsStr, fs::File};
+use std::{fs::TryLockError, io, path::Path};
 
 use snafu::ResultExt;
 use uuid::Uuid;
 
-use super::{LocalSink, OutputLocation, OutputSink, OutputSinkInner};
-use crate::storage::{
-    OtherIoSnafu, StorageBackendError, StorageResult, create_parent_dir, join_local,
-};
+use super::{LocalFinish, LocalSink, OutputLocation, OutputSink, OutputSinkInner};
+use crate::storage::{OtherIoSnafu, StorageBackendError, StorageResult, join_local};
 
 impl OutputLocation {
-    /// Stage an export in a new sibling file. On Unix, only the exporting user
-    /// can access the file. Shared writable Unix parents must protect other
-    /// users' entries with the sticky bit. A retry reclaims abandoned attempts.
+    /// Stage a private sibling of the destination and reclaim abandoned attempts.
+    /// Unix directory entries along the output path must be protected from
+    /// replacement by other users, including during directory creation.
     pub async fn open_export_sink(&self) -> StorageResult<OutputSink> {
         let dest = join_local(&self.storage, &self.rel_path)?;
-        create_parent_dir(&self.storage, &dest).await?;
-        let dir = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let hash = blake3::hash(dest.file_name().unwrap_or_default().as_encoded_bytes());
-        let prefix = format!(".tstable-export-{hash}-");
-        let (path, file) = async {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let parent = fs::metadata(dir)?;
-                // A private file mode alone cannot protect its name from replacement.
-                if parent.mode() & 0o022 != 0
-                    && (parent.mode() & 0o1000 == 0 || (parent.uid() != 0 && parent.uid() != unsafe { libc::geteuid() })) {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied,
-                        "shared writable export directory must be sticky and owned by the exporting user or root"));
-                }
-            }
-            reclaim_abandoned_exports(dir, &prefix).await?;
-            create_export_file(dir, &prefix)
-        }
-        .await
-        .map_err(StorageBackendError::from)
-        .with_context(|_| OtherIoSnafu {
-            path: dest.display().to_string(),
-        })?;
+        #[cfg(not(unix))]
+        crate::storage::create_parent_dir(&self.storage, &dest).await?;
+        let sink = open_export(&dest)
+            .await
+            .map_err(StorageBackendError::from)
+            .with_context(|_| OtherIoSnafu {
+                path: dest.display().to_string(),
+            })?;
         Ok(OutputSink {
-            inner: OutputSinkInner::Local(LocalSink::staged(dest, path, file)),
+            inner: OutputSinkInner::Local(sink),
         })
     }
 }
 
-fn create_export_file(dir: &Path, prefix: &str) -> io::Result<(PathBuf, File)> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // Allow recovery to inspect the file and publication to rename it.
-        options.share_mode(1 | 4); // FILE_SHARE_READ | FILE_SHARE_DELETE
-    }
+async fn open_export(dest: &Path) -> io::Result<LocalSink> {
+    let name = dest
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing export filename"))?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let prefix = format!(".tstable-export-{}-", blake3::hash(name.as_encoded_bytes()));
+    let parent = parent.to_owned();
+    let (dir, prefix) = tokio::task::spawn_blocking(move || {
+        let dir = ExportDirectory::open(&parent)?;
+        dir.visit_names(|entry| {
+            let attempt = entry
+                .to_str()
+                .and_then(|n| n.strip_prefix(&prefix))
+                .and_then(|s| s.strip_suffix(".tmp"));
+            if attempt.is_some_and(|s| {
+                Uuid::parse_str(s)
+                    .is_ok_and(|id| id.get_version_num() == 4 && id.hyphenated().to_string() == s)
+            }) {
+                match dir.reclaim(entry) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    result => result?,
+                }
+            }
+            Ok(())
+        })?;
+        Ok::<_, io::Error>((dir, prefix))
+    })
+    .await
+    .map_err(io::Error::other)??;
     loop {
-        let path = dir.join(format!("{prefix}{}.tmp", Uuid::new_v4()));
-        let file = match options.open(&path) {
+        let attempt = format!("{prefix}{}.tmp", Uuid::new_v4());
+        let file = match dir.create(attempt.as_ref()) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             result => result?,
         };
-        // A concurrent retry may have reclaimed the empty file before we locked it.
+        // A concurrent retry may reclaim the empty file before we acquire its lock.
         match file.try_lock() {
-            Ok(()) if path.try_exists()? => return Ok((path, file)),
+            Ok(()) if dir.still_names(attempt.as_ref(), &file)? => {
+                return Ok(LocalSink {
+                    path: dest.to_owned(),
+                    writer: io::BufWriter::new(file),
+                    finish: LocalFinish::Export(StagedExport {
+                        dir,
+                        attempt: Some(attempt),
+                    }),
+                });
+            }
             Ok(()) | Err(TryLockError::WouldBlock) => continue,
             Err(TryLockError::Error(e)) => {
-                fs::remove_file(path)?;
+                dir.remove(attempt.as_ref())?;
                 return Err(e);
             }
         }
     }
 }
 
-async fn reclaim_abandoned_exports(dir: &Path, prefix: &str) -> io::Result<()> {
-    let mut entries = tokio::fs::read_dir(dir).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let name = entry.file_name();
-        let attempt = name
-            .to_str()
-            .and_then(|n| n.strip_prefix(prefix))
-            .and_then(|s| s.strip_suffix(".tmp"));
-        if attempt.is_some_and(|s| {
-            Uuid::parse_str(s)
-                .is_ok_and(|id| id.get_version_num() == 4 && id.hyphenated().to_string() == s)
-        }) {
-            match reclaim_export_file(&entry.path()) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                result => result?,
-            }
-        }
-    }
-    Ok(())
+pub(super) struct StagedExport {
+    dir: ExportDirectory,
+    attempt: Option<String>,
 }
 
-fn reclaim_export_file(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() {
-        return Ok(());
+impl StagedExport {
+    pub(super) fn publish(&mut self, destination: &Path) -> io::Result<()> {
+        let name = destination
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing export filename"))?;
+        let attempt = self
+            .attempt
+            .as_deref()
+            .ok_or_else(|| io::Error::other("export already published"))?;
+        self.dir.rename(attempt.as_ref(), name)?;
+        self.attempt = None;
+        self.dir.sync()
     }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        // The output parent may be shared by several accounts.
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+}
+
+impl Drop for StagedExport {
+    fn drop(&mut self) {
+        if let Some(name) = &self.attempt {
+            let _ = self.dir.remove(name.as_ref());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct ExportDirectory(std::path::PathBuf);
+
+#[cfg(not(unix))]
+impl ExportDirectory {
+    fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self(path.to_owned()))
+    }
+    fn visit_names(&self, mut visit: impl FnMut(&OsStr) -> io::Result<()>) -> io::Result<()> {
+        for entry in std::fs::read_dir(&self.0)? {
+            visit(&entry?.file_name())?;
+        }
+        Ok(())
+    }
+    fn create(&self, name: &OsStr) -> io::Result<File> {
+        let mut options = File::options();
+        options.read(true).write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1 | 4); // FILE_SHARE_READ | FILE_SHARE_DELETE
+        }
+        options.open(self.0.join(name))
+    }
+    fn still_names(&self, name: &OsStr, _file: &File) -> io::Result<bool> {
+        self.0.join(name).try_exists()
+    }
+    fn reclaim(&self, name: &OsStr) -> io::Result<()> {
+        let path = self.0.join(name);
+        if !std::fs::symlink_metadata(&path)?.is_file() {
             return Ok(());
         }
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = File::open(path)?;
+        match file.try_lock() {
+            Ok(()) => self.remove(name),
+            Err(TryLockError::WouldBlock) => Ok(()),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
     }
-    let previous = options.open(path)?;
-    match previous.try_lock() {
-        Ok(()) => fs::remove_file(path),
-        Err(TryLockError::WouldBlock) => Ok(()),
-        Err(TryLockError::Error(e)) => Err(e),
+    fn remove(&self, name: &OsStr) -> io::Result<()> {
+        std::fs::remove_file(self.0.join(name))
+    }
+    fn rename(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        std::fs::rename(self.0.join(from), self.0.join(to))
+    }
+    fn sync(&self) -> io::Result<()> {
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::{fs, io::Write};
 
     #[cfg(unix)]
     #[tokio::test]
@@ -168,6 +210,38 @@ mod tests {
         assert_eq!(fs::read(&dest)?, b"result");
         assert_eq!(fs::read(shared.join("keep"))?, b"unrelated");
         assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_uses_the_validated_directory_through_publication_and_cleanup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().join("parent");
+        let dir = parent.join("out");
+        fs::create_dir_all(&dir)?;
+        let link = temp.path().join("alias");
+        std::os::unix::fs::symlink("parent", &link)?;
+        let location = OutputLocation::parse(&link.join("out/new/report").to_string_lossy())?;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777))?;
+        assert!(location.open_export_sink().await.is_err());
+        assert!(!dir.join("new").exists());
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
+        let mut publish = location.open_export_sink().await?;
+        publish.write_all(b"published")?;
+        let cancel = location.open_export_sink().await?;
+        let moved = temp.path().join("moved");
+        let dir = dir.join("new");
+        fs::rename(&dir, &moved)?;
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("report"), b"unrelated")?;
+        drop(cancel);
+        publish.finish().await?;
+        assert_eq!(fs::read(dir.join("report"))?, b"unrelated");
+        assert_eq!(fs::read(moved.join("report"))?, b"published");
+        assert_eq!(fs::read_dir(&moved)?.count(), 1);
         Ok(())
     }
 

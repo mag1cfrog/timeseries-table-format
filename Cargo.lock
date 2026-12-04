@@ -3431,6 +3431,7 @@ dependencies = [
  "predicates",
  "rayon",
  "roaring",
+ "rustix",
  "rustyline",
  "serde",
  "serde_json",
