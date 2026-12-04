@@ -167,6 +167,7 @@ impl TransactionLogStore {
                         segments.remove(&path);
                     }
                     LogAction::UpdateTableMeta(delta) => {
+                        delta.ensure_read_compatible().map_err(CommitError::from)?;
                         if let Some(previous) = &table_meta {
                             previous
                                 .ensure_valid_protocol_transition_to(&delta)
@@ -197,9 +198,6 @@ impl TransactionLogStore {
             current_version,
             backtrace: snafu::Backtrace::capture(),
         })?;
-        table_meta
-            .ensure_read_compatible()
-            .map_err(CommitError::from)?;
 
         if let TableKind::TimeSeries(index) = &table_meta.kind {
             index
@@ -431,6 +429,34 @@ mod tests {
         let mut expected = ordered.clone();
         expected.sort();
         assert_eq!(ordered, expected);
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_subsecond_feature_declared_after_first_use() -> TestResult {
+        let (_tmp, store) = create_test_log_store();
+        let declared = TableMeta::new_time_series(IndexSpec {
+            column: "ts".into(),
+            entity_columns: vec![],
+            kind: IndexKind::Timestamp {
+                index_granularity: TimeIndexGranularity::Nanoseconds(1),
+                timezone: None,
+            },
+        });
+        let mut undeclared = declared.clone();
+        undeclared.required_reader_features.clear();
+        let first = store
+            .commit_with_expected_version(0, vec![LogAction::UpdateTableMeta(undeclared)])
+            .await?;
+        store
+            .commit_with_expected_version(first, vec![LogAction::UpdateTableMeta(declared)])
+            .await?;
+        assert!(matches!(
+            store.rebuild_table_state().await,
+            Err(CommitError::Protocol {
+                source: crate::metadata::protocol::TableProtocolError::MissingSubsecondTimeGranularityFeature, ..
+            })
+        ));
+        Ok(())
     }
 
     #[tokio::test]
