@@ -913,6 +913,43 @@ pub(crate) async fn file_size(location: &StorageLocation, rel_path: &Path) -> St
     }
 }
 
+/// Check for an optional file. An existing entry must resolve to a regular file.
+pub(crate) async fn regular_file_exists(
+    location: &StorageLocation,
+    rel_path: &Path,
+) -> StorageResult<bool> {
+    let path = join_local(location, rel_path)?;
+    let metadata = match fs::symlink_metadata(&path).await {
+        // A dangling link is an existing, unreadable entry.
+        Ok(entry) if entry.is_symlink() => fs::metadata(&path).await,
+        // A file in place of a parent directory cannot contain the requested entry.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false);
+        }
+        result => result,
+    };
+    metadata
+        .and_then(|entry| {
+            if entry.is_file() {
+                Ok(true)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected a regular file",
+                ))
+            }
+        })
+        .map_err(StorageBackendError::from)
+        .with_context(|_| OtherIoSnafu {
+            path: path.display().to_string(),
+        })
+}
+
 /// Read fresh metadata for one regular file without following symbolic links.
 pub(crate) async fn regular_file_metadata(
     location: &StorageLocation,

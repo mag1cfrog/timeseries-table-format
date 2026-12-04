@@ -395,10 +395,11 @@ impl TransactionLogStore {
         if expected == 0 {
             // Creating version 1 must not adopt a previous table's checkpoint on reopen.
             let latest = storage::layout::latest_checkpoint_rel_path();
-            match storage::regular_file_metadata(self.location.as_ref(), &latest).await {
-                Ok(_) => return Err(CommitError::ExistingCheckpointPointer),
-                Err(StorageError::NotFound { .. }) => {}
-                Err(source) => return Err(CommitError::Storage { source }),
+            if storage::regular_file_exists(self.location.as_ref(), &latest)
+                .await
+                .map_err(|source| CommitError::Storage { source })?
+            {
+                return Err(CommitError::ExistingCheckpointPointer);
             }
         }
 

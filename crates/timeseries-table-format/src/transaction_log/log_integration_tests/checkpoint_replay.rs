@@ -164,3 +164,46 @@ async fn only_an_absent_pointer_falls_back_to_full_replay() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn checkpoint_lookup_preserves_a_legacy_file_in_the_table_root() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let legacy_file = tmp.path().join("_checkpoints");
+    fs::write(&legacy_file, b"existing user file")?;
+
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    store
+        .commit_with_expected_version(1, vec![LogAction::AddSegment(sample_segment("kept", 2))])
+        .await?;
+    let reopened = TimeSeriesTable::open(store.location().clone()).await?;
+    assert_eq!(reopened.state().version, 2);
+    assert!(reopened.state().segments.contains_key("data/kept.parquet"));
+    assert!(table.write_checkpoint().await.is_err());
+    assert_eq!(fs::read(legacy_file)?, b"existing user file");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn checkpoint_lookup_reports_a_dangling_latest_link() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    table.write_checkpoint().await?;
+    let latest = tmp.path().join(layout::latest_checkpoint_rel_path());
+    let target = latest.with_file_name("pointer-target");
+    fs::rename(&latest, &target)?;
+    symlink(&target, &latest)?;
+    assert_eq!(store.rebuild_table_state().await?, *table.state());
+
+    fs::remove_file(&target)?;
+    assert!(matches!(
+        store.rebuild_table_state().await,
+        Err(CommitError::Storage { source: StorageError::OtherIo { path, .. } })
+            if path.ends_with("LATEST")
+    ));
+    assert!(table.write_checkpoint().await.is_err());
+    assert_eq!(fs::read_link(&latest)?, target);
+    Ok(())
+}

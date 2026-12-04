@@ -152,16 +152,12 @@ impl TransactionLogStore {
     }
 
     async fn read_checkpoint_pointer(&self) -> storage::StorageResult<Option<String>> {
-        match storage::read_to_string(
-            self.location().as_ref(),
-            &layout::latest_checkpoint_rel_path(),
-        )
-        .await
-        {
-            Ok(contents) => Ok(Some(contents)),
-            Err(StorageError::NotFound { .. }) => Ok(None),
-            Err(error) => Err(error),
+        let location = self.location().as_ref();
+        let latest = layout::latest_checkpoint_rel_path();
+        if storage::regular_file_exists(location, &latest).await? {
+            return storage::read_to_string(location, &latest).await.map(Some);
         }
+        Ok(None)
     }
 
     pub(super) async fn load_checkpoint_for_replay(
