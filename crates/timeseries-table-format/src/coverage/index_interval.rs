@@ -138,10 +138,10 @@ fn epoch_nanos(value: DateTime<Utc>) -> i128 {
 }
 
 fn timestamp_index_interval_id(
-    nanos: i128,
-    width: i128,
+    epoch_nanos: i128,
+    width_nanos: i128,
 ) -> Result<IndexIntervalId, IndexIntervalMappingError> {
-    let ordinal = nanos.div_euclid(width);
+    let ordinal = epoch_nanos.div_euclid(width_nanos);
     let ordinal = i64::try_from(ordinal)
         .map_err(|_| IndexIntervalMappingError::TimestampOrdinalOutOfRange { ordinal })?;
     Ok(signed_index_interval_id(ordinal))
@@ -182,16 +182,16 @@ pub fn index_interval_id_for_value(
 }
 
 fn timestamp_interval_for_id(
-    width: i128,
+    width_nanos: i128,
     index_interval_id: IndexIntervalId,
 ) -> Result<IndexInterval, IndexIntervalMappingError> {
     let ordinal = i128::from((index_interval_id ^ SIGN_BIT) as i64);
     let domain_end = epoch_nanos(DateTime::<Utc>::MAX_UTC) + 1;
     // An arbitrary ID times a wide bucket can exceed i128 before clipping to Chrono's domain.
     let start = ordinal
-        .saturating_mul(width)
+        .saturating_mul(width_nanos)
         .max(epoch_nanos(DateTime::<Utc>::MIN_UTC));
-    let end = (ordinal + 1).saturating_mul(width).min(domain_end);
+    let end = (ordinal + 1).saturating_mul(width_nanos).min(domain_end);
     let outside_domain = || IndexIntervalMappingError::IntervalIdOutsideDomain {
         kind: "timestamp",
         index_interval_id,
@@ -435,10 +435,10 @@ mod tests {
 
     #[test]
     fn timestamp_ordinals_are_checked_at_both_extremes() {
-        for (seconds, id) in [(i64::MIN, 0), (i64::MAX, u64::MAX)] {
-            assert_eq!(timestamp_index_interval_id(i128::from(seconds), 1), Ok(id));
+        for (ordinal, id) in [(i64::MIN, 0), (i64::MAX, u64::MAX)] {
+            assert_eq!(timestamp_index_interval_id(i128::from(ordinal), 1), Ok(id));
             assert_eq!(
-                index_interval_id_from_epoch_secs(&TimeIndexGranularity::Seconds(1), seconds),
+                index_interval_id_from_epoch_secs(&TimeIndexGranularity::Seconds(1), ordinal),
                 Ok(id)
             );
             let wide = timestamp_kind(TimeIndexGranularity::Days(u32::MAX));
