@@ -4,6 +4,8 @@
 //! that mutate table state: adding/removing segments or updating table metadata.
 //! The surrounding modules own the data structures referenced here, while this
 //! module focuses on the log’s “verbs”.
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +53,11 @@ pub struct Commit {
 
     /// Commit creation timestamp, stored as RFC3339 UTC.
     pub timestamp: DateTime<Utc>,
+
+    /// User-supplied provenance for this version. Missing in older logs and empty by default.
+    /// Writers accept up to 64 KiB of UTF-8 key and value bytes combined.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub commit_metadata: BTreeMap<String, String>,
 
     /// Ordered list of actions that describe how table state changes in this commit.
     pub actions: Vec<LogAction>,

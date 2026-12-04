@@ -17,7 +17,10 @@ use crate::transaction_log::actions::{Commit, LogAction};
 use crate::transaction_log::*;
 use chrono::Utc;
 use snafu::Backtrace;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+const MAX_COMMIT_METADATA_BYTES: usize = 64 * 1024;
 
 fn is_unknown_action(action: &serde_json::Value) -> bool {
     let name = match action {
@@ -255,26 +258,14 @@ impl TransactionLogStore {
         expected: u64,
         actions: Vec<LogAction>,
     ) -> Result<u64, CommitError> {
-        self.commit_inner(expected, actions, || {}).await
+        self.commit_with_path_preservation(expected, actions, BTreeMap::new(), || {})
+            .await
     }
 
     /// Commit while preserving newly created paths that may be referenced.
     ///
     /// `preserve_referenced_paths` runs before post-outcome tracing when the
     /// commit succeeds or becomes ambiguous.
-    pub(crate) async fn commit_with_path_preservation<F>(
-        &self,
-        expected: u64,
-        actions: Vec<LogAction>,
-        preserve_referenced_paths: F,
-    ) -> Result<u64, CommitError>
-    where
-        F: FnOnce(),
-    {
-        self.commit_inner(expected, actions, preserve_referenced_paths)
-            .await
-    }
-
     #[tracing::instrument(
         name = "transaction.commit",
         level = "debug",
@@ -290,11 +281,12 @@ impl TransactionLogStore {
             outcome = tracing::field::Empty
         )
     )]
-    async fn commit_inner<F>(
+    pub(crate) async fn commit_with_path_preservation<F>(
         &self,
         expected: u64,
         actions: Vec<LogAction>,
-        on_commit_may_exist: F,
+        commit_metadata: BTreeMap<String, String>,
+        preserve_referenced_paths: F,
     ) -> Result<u64, CommitError>
     where
         F: FnOnce(),
@@ -315,11 +307,25 @@ impl TransactionLogStore {
         };
         span.record("proposed_version", version);
 
+        let size_bytes = commit_metadata
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum();
+        if size_bytes > MAX_COMMIT_METADATA_BYTES {
+            span.record("failure_stage", "commit_metadata");
+            span.record("outcome", "failed");
+            return Err(CommitError::CommitMetadataTooLarge {
+                size_bytes,
+                limit_bytes: MAX_COMMIT_METADATA_BYTES,
+            });
+        }
+
         // 3) Build commit payload
         let commit = Commit {
             version,
             base_version: expected,
             timestamp: Utc::now(),
+            commit_metadata,
             actions,
         };
 
@@ -385,7 +391,7 @@ impl TransactionLogStore {
                 cleanup_error,
                 ..
             }) => {
-                on_commit_may_exist();
+                preserve_referenced_paths();
                 span.record("failure_stage", "atomic_create");
                 span.record("outcome", "ambiguous");
                 return Err(CommitError::AmbiguousOutcome {
@@ -410,7 +416,7 @@ impl TransactionLogStore {
         let current_rel = storage::layout::current_rel_path();
         let current_contents = format!("{version}\n");
         let mut published = false;
-        let mut preserve_paths = Some(on_commit_may_exist);
+        let mut preserve_paths = Some(preserve_referenced_paths);
         if let Err(publish_error) = storage::write_atomic_with_publication(
             self.location.as_ref(),
             &current_rel,
@@ -726,8 +732,65 @@ mod tests {
 
         // Verify commit file was created.
         let commit_path = tmp.path().join(layout::commit_rel_path(1));
-        assert!(commit_path.exists());
+        let json: serde_json::Value = serde_json::from_slice(&tokio::fs::read(commit_path).await?)?;
+        assert!(json.get("commit_metadata").is_none());
+        assert!(store.load_commit(1).await?.commit_metadata.is_empty());
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn commit_metadata_is_published_with_its_actions() -> TestResult {
+        let (_tmp, store) = create_test_log_store();
+        let metadata = BTreeMap::from([("source".to_owned(), "vendor-a".to_owned())]);
+        let actions = vec![LogAction::UpdateTableMeta(
+            crate::table::test_util::make_basic_table_meta(),
+        )];
+        let version = store
+            .commit_with_path_preservation(0, actions.clone(), metadata.clone(), || {})
+            .await?;
+        let stale_metadata = BTreeMap::from([("source".to_owned(), "vendor-b".to_owned())]);
+        let stale = store
+            .commit_with_path_preservation(0, vec![], stale_metadata, || {})
+            .await;
+        assert!(matches!(
+            stale,
+            Err(CommitError::Conflict {
+                expected: 0,
+                found: 1,
+                ..
+            })
+        ));
+        assert_eq!(store.load_current_version().await?, version);
+        let committed = store.load_commit(version).await?;
+        assert_eq!(committed.commit_metadata, metadata);
+        assert_eq!(committed.actions, actions);
+
+        let next = store.commit_with_expected_version(version, vec![]).await?;
+        assert!(store.load_commit(next).await?.commit_metadata.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn commit_metadata_limit_counts_utf8_key_and_value_bytes() -> TestResult {
+        let (tmp, store) = create_test_log_store();
+        let key = "source";
+        let value = "é".repeat((MAX_COMMIT_METADATA_BYTES - key.len()) / 2);
+        let oversized = BTreeMap::from([(key.to_owned(), format!("{value}x"))]);
+        let result = store
+            .commit_with_path_preservation(0, vec![], oversized, || {})
+            .await;
+        assert!(matches!(result, Err(CommitError::CommitMetadataTooLarge {
+            size_bytes, limit_bytes: MAX_COMMIT_METADATA_BYTES
+        }) if size_bytes == MAX_COMMIT_METADATA_BYTES + 1));
+        assert_eq!(store.load_current_version().await?, 0);
+        assert!(!tmp.path().join(layout::commit_rel_path(1)).exists());
+
+        let at_limit = BTreeMap::from([(key.to_owned(), value)]);
+        let version = store
+            .commit_with_path_preservation(0, vec![], at_limit.clone(), || {})
+            .await?;
+        assert_eq!(store.load_commit(version).await?.commit_metadata, at_limit);
         Ok(())
     }
 
@@ -894,6 +957,7 @@ mod tests {
             version: 1,
             base_version: 0,
             timestamp: Utc::now(),
+            commit_metadata: Default::default(),
             actions: vec![LogAction::RemoveSegment {
                 path: "never-published.parquet".into(),
             }],
@@ -1030,7 +1094,7 @@ mod tests {
         storage::inject_parent_sync_failure(tmp.path().join(layout::current_rel_path()));
         let preserved = std::cell::Cell::new(false);
         let error = store
-            .commit_with_path_preservation(0, vec![], || preserved.set(true))
+            .commit_with_path_preservation(0, vec![], BTreeMap::new(), || preserved.set(true))
             .await
             .expect_err("directory sync must fail after CURRENT is visible");
         assert!(matches!(error, CommitError::PublicationUncertain { .. }));

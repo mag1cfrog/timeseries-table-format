@@ -225,7 +225,9 @@ impl TimeSeriesTable {
             actions.push(LogAction::AddSegment(replacement.replacement.clone()));
         }
         self.log
-            .commit_with_path_preservation(staged.version, actions, || staged.preserve())
+            .commit_with_path_preservation(staged.version, actions, Default::default(), || {
+                staged.preserve()
+            })
             .await?;
         self.state = next;
         Ok(report)

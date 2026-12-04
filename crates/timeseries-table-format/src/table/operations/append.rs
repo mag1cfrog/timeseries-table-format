@@ -1091,7 +1091,7 @@ impl TimeSeriesTable {
         telemetry.start_phase("transaction_commit");
         let new_version = match self
             .log
-            .commit_with_path_preservation(expected_version, actions, || {
+            .commit_with_path_preservation(expected_version, actions, Default::default(), || {
                 owned_data_guard.disarm();
                 segment_sidecar_guard.disarm();
                 snapshot_sidecar_guard.disarm();

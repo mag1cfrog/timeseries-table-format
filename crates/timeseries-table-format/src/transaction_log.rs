@@ -158,6 +158,17 @@ pub enum CommitError {
         backtrace: Backtrace,
     },
 
+    /// The supplied provenance exceeds the per-commit byte limit.
+    #[snafu(display(
+        "Commit metadata contains {size_bytes} bytes of keys and values (limit {limit_bytes})"
+    ))]
+    CommitMetadataTooLarge {
+        /// Combined UTF-8 byte length of the keys and values.
+        size_bytes: usize,
+        /// Maximum combined byte length accepted by the writer.
+        limit_bytes: usize,
+    },
+
     /// A commit payload could not be encoded within the log reader's JSON limits.
     #[snafu(display("Failed to encode a readable commit {version}: {source}"))]
     CommitSerialization {
@@ -453,6 +464,7 @@ mod tests {
             version: 1,
             base_version: 0,
             timestamp: ts1,
+            commit_metadata: Default::default(),
             actions: vec![
                 LogAction::UpdateTableMeta(table_meta),
                 LogAction::AddSegment(seg_meta),
@@ -620,6 +632,7 @@ mod tests {
             version: 1,
             base_version: 0,
             timestamp: ts,
+            commit_metadata: Default::default(),
             actions: vec![],
         };
 
