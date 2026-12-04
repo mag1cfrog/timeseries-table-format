@@ -139,7 +139,7 @@ async fn stage_groups<'a>(
     Ok(staged)
 }
 
-async fn input_totals(
+async fn read_input_coverage_and_row_count(
     table: &TimeSeriesTable,
     group: &CompactionGroup<'_>,
     identity: Option<&EntityIdentity>,
@@ -228,7 +228,7 @@ async fn stage_group(
 ) -> Result<SegmentMeta, CompactError> {
     let location = table.location();
     let index = table.index_spec();
-    let (expected, rows) = input_totals(table, group, identity).await?;
+    let (expected, rows) = read_input_coverage_and_row_count(table, group, identity).await?;
     let logical = require_table_schema(&table.state().table_meta)?;
     let schema = logical.to_arrow_schema_ref().map_err(|source| {
         SchemaCompatibilityError::RegisteredSchemaConversion {
