@@ -68,8 +68,8 @@ async fn planner_merge_preserves_payload_schema_coverage_and_live_snapshot() -> 
     let plan = plan_compaction(table.state(), None)?;
     assert_eq!(plan.len(), 1);
     let staged = stage_plan(&table, &plan).await?;
-    assert_eq!(staged[0].inputs, plan[0].inputs);
-    let meta = &staged[0].outputs[0].replacement;
+    assert_eq!(staged.groups[0].inputs, plan[0].inputs);
+    let meta = &staged.groups[0].outputs[0];
     assert_eq!(meta.row_count, 4);
     assert_eq!(meta.entity_layout, plan[0].inputs[0].entity_layout);
     let sidecar = meta.coverage_path.as_ref().unwrap();
@@ -113,7 +113,7 @@ async fn failed_sidecar_write_cleans_only_attempt_outputs_and_can_retry() -> Tes
             .is_empty()
     );
     let retry = stage_plan(&table, &plan).await?;
-    assert_eq!(retry[0].outputs[0].replacement.row_count, 4);
+    assert_eq!(retry.groups[0].outputs[0].row_count, 4);
     Ok(())
 }
 
@@ -181,18 +181,15 @@ async fn planner_split_preserves_null_rows_and_one_key_per_output() -> TestResul
     );
     let staged = stage_plan(&table, &plan).await?;
     // B has only one non-null index value and cannot form two valid segments.
-    assert_eq!(staged.len(), 1);
-    let outputs = &staged[0].outputs;
+    assert_eq!(staged.groups.len(), 1);
+    let outputs = &staged.groups[0].outputs;
     assert_eq!(
-        outputs
-            .iter()
-            .map(|o| o.replacement.row_count)
-            .collect::<Vec<_>>(),
+        outputs.iter().map(|o| o.row_count).collect::<Vec<_>>(),
         [2, 4]
     );
     let mut decoded = Vec::new();
     for output in outputs {
-        let path = Path::new(&output.replacement.path);
+        let path = Path::new(&output.path);
         let reader = storage::open_parquet_reader(table.location().as_ref(), path).await?;
         let batches: Vec<_> = ParquetRecordBatchStreamBuilder::new(reader)
             .await?
@@ -209,7 +206,7 @@ async fn planner_split_preserves_null_rows_and_one_key_per_output() -> TestResul
                     .iter(),
             );
         }
-        let sidecar = output.replacement.coverage_path.as_ref().unwrap();
+        let sidecar = output.coverage_path.as_ref().unwrap();
         assert_eq!(
             read_entity_coverage_sidecar(table.location(), Path::new(sidecar))
                 .await?
@@ -252,15 +249,11 @@ async fn stages_many_to_many_and_rolls_back_an_earlier_group_on_late_failure() -
     let before =
         storage::list_files(table.location().as_ref(), Path::new(SEGMENT_COVERAGE_DIR)).await?;
     let staged = stage_plan(&table, &plan).await?;
-    for (group, planned) in staged.iter().zip(&plan) {
+    for (group, planned) in staged.groups.iter().zip(&plan) {
         assert_eq!(group.inputs.len(), 5);
         assert_eq!(group.outputs.len() as u64, planned.output_files);
         assert!(group.outputs.len() > 1);
-        let sizes: Vec<_> = group
-            .outputs
-            .iter()
-            .map(|o| o.replacement.row_count)
-            .collect();
+        let sizes: Vec<_> = group.outputs.iter().map(|o| o.row_count).collect();
         assert_eq!(sizes.iter().sum::<u64>(), 640);
         assert!(sizes.iter().max().unwrap() - sizes.iter().min().unwrap() < 20);
     }
@@ -268,7 +261,19 @@ async fn stages_many_to_many_and_rolls_back_an_earlier_group_on_late_failure() -
     let source = temp.path().join(&plan[1].inputs[0].path);
     let contents = std::fs::read(&source)?;
     std::fs::write(&source, b"broken footer")?;
-    assert!(stage_plan(&table, &plan).await.is_err());
+    storage::inject_cleanup_failure(temp.path().join(ENTITY_REWRITE_DATA_DIR));
+    storage::inject_cleanup_failure(temp.path().join(SEGMENT_COVERAGE_DIR));
+    let Err(CompactError::Cleanup {
+        source: cause,
+        failures,
+    }) = stage_plan(&table, &plan).await
+    else {
+        panic!("expected the staging failure and both cleanup failures");
+    };
+    assert!(matches!(*cause, CompactError::Inspection { .. }));
+    assert_eq!(failures.len(), 2);
+    assert!(failures[0].to_string().contains(ENTITY_REWRITE_DATA_DIR));
+    assert!(failures[1].to_string().contains(SEGMENT_COVERAGE_DIR));
     assert!(
         storage::list_files(
             table.location().as_ref(),
@@ -282,7 +287,7 @@ async fn stages_many_to_many_and_rolls_back_an_earlier_group_on_late_failure() -
         storage::list_files(table.location().as_ref(), Path::new(SEGMENT_COVERAGE_DIR)).await?
     );
     std::fs::write(source, contents)?;
-    assert_eq!(stage_plan(&table, &plan).await?.len(), 2);
+    assert_eq!(stage_plan(&table, &plan).await?.groups.len(), 2);
     Ok(())
 }
 
@@ -324,13 +329,13 @@ async fn split_uses_compressed_row_group_sizes_and_outputs_need_no_second_pass()
     let plan = plan_compaction(table.state(), target)?;
     assert_eq!(plan[0].output_files, 2);
     let staged = stage_plan(&table, &plan).await?;
-    let outputs = &staged[0].outputs;
+    let outputs = &staged.groups[0].outputs;
     assert_eq!(outputs.len(), 2);
-    assert!(outputs[0].replacement.row_count > HALF as u64);
+    assert!(outputs[0].row_count > HALF as u64);
     let mut after = table.state().clone();
     after.segments = outputs
         .iter()
-        .map(|o| (o.replacement.path.clone(), o.replacement.clone()))
+        .map(|o| (o.path.clone(), o.clone()))
         .collect();
     assert!(plan_compaction(&after, target)?.is_empty());
     Ok(())

@@ -60,10 +60,10 @@ impl TimeSeriesTable {
         self.ensure_write_compatible()?;
         let starting_version = self.state.version;
         let plan = plan_compaction(&self.state, target)?;
-        let staged = stage_plan(self, &plan).await?;
+        let mut staged = stage_plan(self, &plan).await?;
         let mut removed = Vec::new();
         let mut outputs = Vec::new();
-        for group in staged {
+        for group in staged.groups {
             removed.extend(group.inputs.iter().map(|s| s.path.clone()));
             outputs.extend(group.outputs);
         }
@@ -82,11 +82,7 @@ impl TimeSeriesTable {
         let actions = removed
             .iter()
             .map(|path| LogAction::RemoveSegment { path: path.clone() })
-            .chain(
-                outputs
-                    .iter()
-                    .map(|o| LogAction::AddSegment(o.replacement.clone())),
-            )
+            .chain(outputs.iter().cloned().map(LogAction::AddSegment))
             .collect();
         let result = self
             .log
@@ -96,9 +92,7 @@ impl TimeSeriesTable {
                 actions,
                 Default::default(),
                 || {
-                    for output in &mut outputs {
-                        output.preserve();
-                    }
+                    staged.files.preserve();
                 },
             )
             .await;
@@ -106,24 +100,14 @@ impl TimeSeriesTable {
             Ok(version) => version,
             Err(source) if source.may_have_committed() => return Err(source.into()),
             Err(source) => {
-                let mut failures = Vec::new();
-                for output in outputs.iter_mut().rev() {
-                    output.cleanup(self.location(), &mut failures).await;
-                }
-                if failures.is_empty() {
-                    return Err(source.into());
-                }
-                return Err(CompactError::Cleanup {
-                    source: Box::new(source),
-                    failures,
-                });
+                let failures = staged.files.cleanup(self.location()).await;
+                return Err(CompactError::from(source).with_cleanup_failures(failures));
             }
         };
         for path in removed {
             self.state.segments.remove(&path);
         }
-        for output in outputs {
-            let meta = output.replacement;
+        for meta in outputs {
             self.state.segments.insert(meta.path.clone(), meta);
         }
         self.state.version = report.committed_version;

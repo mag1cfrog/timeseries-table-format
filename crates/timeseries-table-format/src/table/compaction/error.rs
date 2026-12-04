@@ -88,13 +88,26 @@ pub enum CompactError {
         #[snafu(backtrace)]
         source: CommitError,
     },
-    /// A definite commit failure was followed by cleanup failures.
+    /// Staging or publication failed and rollback could not remove every owned file.
     #[snafu(display("{source}; compaction cleanup also failed: [{}]", failures.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")))]
     Cleanup {
-        /// Original commit failure.
+        /// Original staging or publication failure.
         #[snafu(backtrace)]
-        source: Box<CommitError>,
+        source: Box<CompactError>,
         /// Files that could not be removed during rollback.
         failures: Vec<StorageError>,
     },
+}
+
+impl CompactError {
+    pub(crate) fn with_cleanup_failures(self, failures: Vec<StorageError>) -> Self {
+        if failures.is_empty() {
+            self
+        } else {
+            Self::Cleanup {
+                source: Box::new(self),
+                failures,
+            }
+        }
+    }
 }

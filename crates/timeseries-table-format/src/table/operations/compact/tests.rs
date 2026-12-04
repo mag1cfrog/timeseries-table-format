@@ -247,7 +247,7 @@ async fn rollback_reports_both_commit_and_cleanup_failure() -> TestResult {
     else {
         panic!("expected commit and cleanup errors");
     };
-    assert!(!source.may_have_committed());
+    assert!(matches!(*source, CompactError::Commit { source } if !source.may_have_committed()));
     assert_eq!(failures.len(), 1);
     assert_eq!(table.state(), &state);
     // Drop retries the failed unlink after the one-shot failure.

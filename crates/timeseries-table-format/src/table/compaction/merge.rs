@@ -36,38 +36,26 @@ use crate::{
     table::{AppendWriterOptions, TimeSeriesTable},
 };
 
-/// Owns both private objects until publication transfers ownership to the log.
-pub(crate) struct StagedOutput {
-    pub(crate) replacement: SegmentMeta,
-    data_guard: FileCleanupGuard,
-    sidecar_guard: FileCleanupGuard,
-}
+/// Files owned by this attempt, including outputs still being written or verified.
+#[derive(Default)]
+pub(crate) struct CompactionFiles(Vec<(String, FileCleanupGuard)>);
 
-impl StagedOutput {
+impl CompactionFiles {
     pub(crate) fn preserve(&mut self) {
-        self.data_guard.disarm();
-        self.sidecar_guard.disarm();
+        for (_, guard) in &mut self.0 {
+            guard.disarm();
+        }
     }
 
-    pub(crate) async fn cleanup(
-        &mut self,
-        location: &TableLocation,
-        failures: &mut Vec<storage::StorageError>,
-    ) {
-        let files = [
-            (
-                self.replacement.coverage_path.as_deref(),
-                &mut self.sidecar_guard,
-            ),
-            (Some(self.replacement.path.as_str()), &mut self.data_guard),
-        ];
-        for (path, guard) in files {
-            let Some(path) = path else { continue };
+    pub(crate) async fn cleanup(&mut self, location: &TableLocation) -> Vec<storage::StorageError> {
+        let mut failures = Vec::new();
+        for (path, guard) in self.0.iter_mut().rev() {
             match storage::remove_file_if_exists(location.as_ref(), Path::new(path)).await {
                 Ok(()) => guard.disarm(),
                 Err(error) => failures.push(error),
             }
         }
+        failures
     }
 }
 
@@ -78,13 +66,18 @@ fn invalid(reason: &'static str) -> CompactError {
 /// One compaction's live inputs and verified replacement files awaiting publication.
 pub(crate) struct StagedCompaction<'a> {
     pub(crate) inputs: &'a [&'a SegmentMeta],
-    pub(crate) outputs: Vec<StagedOutput>,
+    pub(crate) outputs: Vec<SegmentMeta>,
+}
+
+pub(crate) struct StagedCompactionPlan<'a> {
+    pub(crate) groups: Vec<StagedCompaction<'a>>,
+    pub(crate) files: CompactionFiles,
 }
 
 pub(crate) async fn stage_plan<'a>(
     table: &TimeSeriesTable,
     plan: &'a [CompactionPlan<'a>],
-) -> Result<Vec<StagedCompaction<'a>>, CompactError> {
+) -> Result<StagedCompactionPlan<'a>, CompactError> {
     stage_plan_with_split_outputs(table, plan, &HashMap::new()).await
 }
 
@@ -92,8 +85,24 @@ pub(crate) async fn stage_plan_with_split_outputs<'a>(
     table: &TimeSeriesTable,
     plan: &'a [CompactionPlan<'a>],
     split_outputs: &HashMap<&str, &SegmentMeta>,
-) -> Result<Vec<StagedCompaction<'a>>, CompactError> {
+) -> Result<StagedCompactionPlan<'a>, CompactError> {
     table.ensure_write_compatible()?;
+    let mut files = CompactionFiles::default();
+    match stage_groups(table, plan, split_outputs, &mut files).await {
+        Ok(groups) => Ok(StagedCompactionPlan { groups, files }),
+        Err(source) => {
+            let failures = files.cleanup(table.location()).await;
+            Err(source.with_cleanup_failures(failures))
+        }
+    }
+}
+
+async fn stage_groups<'a>(
+    table: &TimeSeriesTable,
+    plan: &'a [CompactionPlan<'a>],
+    split_outputs: &HashMap<&str, &SegmentMeta>,
+    files: &mut CompactionFiles,
+) -> Result<Vec<StagedCompaction<'a>>, CompactError> {
     let mut paths = HashSet::new();
     let mut staged = Vec::new();
     for group in plan {
@@ -121,7 +130,7 @@ pub(crate) async fn stage_plan_with_split_outputs<'a>(
                 ));
             }
         }
-        let outputs = stage_group(table, group, identity).await?;
+        let outputs = stage_group(table, group, identity, files).await?;
         if !outputs.is_empty() {
             staged.push(StagedCompaction {
                 inputs: &group.inputs,
@@ -218,7 +227,8 @@ async fn stage_group(
     table: &TimeSeriesTable,
     group: &CompactionPlan<'_>,
     identity: &EntityIdentity,
-) -> Result<Vec<StagedOutput>, CompactError> {
+    files: &mut CompactionFiles,
+) -> Result<Vec<SegmentMeta>, CompactError> {
     let location = table.location();
     let index = table.index_spec();
     let (expected, rows, total_bytes) = input_totals(table, group, identity).await?;
@@ -242,7 +252,7 @@ async fn stage_group(
     let attempt = Uuid::new_v4();
     let mut outputs = Vec::new();
     let mut observed = EntityCoverage::empty();
-    let mut pending = PendingOutput::open(location, &schema, attempt, 0).await?;
+    let mut pending = PendingOutput::open(location, &schema, attempt, 0, files).await?;
     let mut ordinal = 1;
     let mut has_key = false;
     let mut bytes_before = 0;
@@ -303,10 +313,11 @@ async fn stage_group(
                     }
                     outputs.push(
                         pending
-                            .finish(table, identity, &mut observed, attempt)
+                            .finish(table, identity, &mut observed, attempt, files)
                             .await?,
                     );
-                    pending = PendingOutput::open(location, &schema, attempt, ordinal).await?;
+                    pending =
+                        PendingOutput::open(location, &schema, attempt, ordinal, files).await?;
                     ordinal += 1;
                     cut = cut_row(ordinal);
                     start = row;
@@ -328,14 +339,14 @@ async fn stage_group(
     }
     outputs.push(
         pending
-            .finish(table, identity, &mut observed, attempt)
+            .finish(table, identity, &mut observed, attempt, files)
             .await?,
     );
     if ordinal != count
         || observed != expected
         || outputs
             .iter()
-            .map(|out| u128::from(out.replacement.row_count))
+            .map(|out| u128::from(out.row_count))
             .sum::<u128>()
             != u128::from(rows)
     {
@@ -349,7 +360,6 @@ async fn stage_group(
 struct PendingOutput {
     path: String,
     writer: ArrowWriter<storage::OutputSink>,
-    data_guard: FileCleanupGuard,
 }
 
 impl PendingOutput {
@@ -358,20 +368,18 @@ impl PendingOutput {
         schema: &SchemaRef,
         attempt: Uuid,
         ordinal: u64,
+        files: &mut CompactionFiles,
     ) -> Result<Self, CompactError> {
         let path = format!("{ENTITY_REWRITE_DATA_DIR}/{attempt}/{ordinal:010}.parquet");
-        let data_guard = FileCleanupGuard::new_disarmed(location.as_ref(), Path::new(&path))?;
-        let sink = storage::open_new_output_sink(location.as_ref(), Path::new(&path)).await?;
+        let (sink, guard) =
+            storage::open_new_output_sink_with_guard(location.as_ref(), Path::new(&path)).await?;
+        files.0.push((path.clone(), guard));
         let writer = ArrowWriter::try_new(
             sink,
             schema.clone(),
             Some(AppendWriterOptions::default().writer_properties()),
         )?;
-        Ok(Self {
-            path,
-            writer,
-            data_guard,
-        })
+        Ok(Self { path, writer })
     }
 
     async fn finish(
@@ -380,16 +388,12 @@ impl PendingOutput {
         identity: &EntityIdentity,
         observed: &mut EntityCoverage,
         attempt: Uuid,
-    ) -> Result<StagedOutput, CompactError> {
-        let Self {
-            writer,
-            path,
-            mut data_guard,
-        } = self;
+        files: &mut CompactionFiles,
+    ) -> Result<SegmentMeta, CompactError> {
+        let Self { writer, path } = self;
         let location = table.location();
         let index = table.index_spec();
         writer.into_inner()?.finish().await?;
-        data_guard.arm();
         let (mut replacement, _) =
             segment_meta_from_parquet(location, Path::new(&path), index).await?;
         let coverage = compute_segment_entity_coverage(location, Path::new(&path), index).await?;
@@ -411,10 +415,12 @@ impl PendingOutput {
         {
             if error.storage_cleanup_failed() {
                 sidecar_guard.arm();
+                files.0.push((sidecar, sidecar_guard));
             }
             return Err(error.into());
         }
         sidecar_guard.arm();
+        files.0.push((sidecar.clone(), sidecar_guard));
         if read_entity_coverage_sidecar(location, Path::new(&sidecar)).await? != coverage {
             return Err(CompactError::Invalid {
                 reason: "staged sidecar differs from replacement coverage",
@@ -422,11 +428,7 @@ impl PendingOutput {
         }
         replacement.entity_layout = SegmentEntityLayout::Single(identity.clone());
         replacement.coverage_path = Some(sidecar);
-        Ok(StagedOutput {
-            replacement,
-            data_guard,
-            sidecar_guard,
-        })
+        Ok(replacement)
     }
 }
 

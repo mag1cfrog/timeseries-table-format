@@ -25,7 +25,7 @@ use crate::{
         TableError, TimeSeriesTable,
         compaction::{
             CompactError,
-            merge::{StagedOutput, stage_plan_with_split_outputs},
+            merge::{CompactionFiles, stage_plan_with_split_outputs},
             plan_compaction_with_split_outputs,
         },
     },
@@ -384,7 +384,7 @@ impl TimeSeriesTable {
         removed: &mut Vec<SegmentMeta>,
         splits: &[StagedEntityRewrite],
         split_files: &mut SplitFileGuards,
-        compacted: &mut Vec<StagedOutput>,
+        compaction_files: &mut CompactionFiles,
     ) -> Result<Vec<SegmentMeta>, OptimizeError> {
         let mut split_by_path: HashMap<_, _> = splits
             .iter()
@@ -393,8 +393,10 @@ impl TimeSeriesTable {
             .collect();
         let plan =
             plan_compaction_with_split_outputs(&self.state, split_by_path.values().copied(), None)?;
-        let groups = stage_plan_with_split_outputs(self, &plan, &split_by_path).await?;
-        for group in groups {
+        let staged = stage_plan_with_split_outputs(self, &plan, &split_by_path).await?;
+        *compaction_files = staged.files;
+        let mut compacted = Vec::new();
+        for group in staged.groups {
             for &input in group.inputs {
                 if split_by_path.remove(input.path.as_str()).is_none() {
                     removed.push(input.clone());
@@ -424,20 +426,17 @@ impl TimeSeriesTable {
                 guard.disarm();
             }
         }
-        added.extend(compacted.iter().map(|output| output.replacement.clone()));
+        added.extend(compacted);
         Ok(added)
     }
 
     async fn rollback_optimization(
         &self,
         split_files: &mut SplitFileGuards,
-        compacted: &mut [StagedOutput],
+        compaction_files: &mut CompactionFiles,
         source: OptimizeError,
     ) -> OptimizeError {
-        let mut cleanup_errors = Vec::new();
-        for output in compacted.iter_mut().rev() {
-            output.cleanup(self.location(), &mut cleanup_errors).await;
-        }
+        let mut cleanup_errors = compaction_files.cleanup(self.location()).await;
         cleanup_errors.extend(cleanup_split_files(self.location(), split_files).await);
         if cleanup_errors.is_empty() {
             source
@@ -478,7 +477,7 @@ impl TimeSeriesTable {
     )]
     pub async fn optimize(&mut self) -> Result<OptimizeReport, TableError> {
         let mut split_files = Vec::new();
-        let mut compacted = Vec::new();
+        let mut compaction_files = CompactionFiles::default();
         let result: Result<OptimizeReport, OptimizeError> = async {
             self.ensure_write_compatible()
                 .map_err(OptimizeError::from)?;
@@ -525,7 +524,7 @@ impl TimeSeriesTable {
                     &mut removed,
                     &splits,
                     &mut split_files,
-                    &mut compacted,
+                    &mut compaction_files,
                 )
                 .await?;
             let mut report = OptimizeReport::no_op(starting_version);
@@ -581,9 +580,7 @@ impl TimeSeriesTable {
                         for (_, guard) in &mut split_files {
                             guard.disarm();
                         }
-                        for output in &mut compacted {
-                            output.preserve();
-                        }
+                        compaction_files.preserve();
                     },
                 )
                 .await?;
@@ -605,7 +602,7 @@ impl TimeSeriesTable {
                 Err(OptimizeError::Commit { source })
             }
             Err(error) => Err(self
-                .rollback_optimization(&mut split_files, &mut compacted, error)
+                .rollback_optimization(&mut split_files, &mut compaction_files, error)
                 .await),
             ok => ok,
         };
@@ -1586,7 +1583,11 @@ mod tests {
         }
 
         let error = table
-            .rollback_optimization(&mut split_files, &mut [], invalid_plan("primary failure"))
+            .rollback_optimization(
+                &mut split_files,
+                &mut CompactionFiles::default(),
+                invalid_plan("primary failure"),
+            )
             .await;
         let message = error.to_string();
 
