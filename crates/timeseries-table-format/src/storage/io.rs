@@ -772,6 +772,30 @@ pub(crate) async fn write_atomic_with_publication(
     }
 }
 
+async fn read_local_regular_file(path: PathBuf) -> io::Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Opening a FIFO can block before we can inspect its file type.
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let mut file = options.read(true).open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+    .await?
+}
+
 /// Read the file at `rel_path` within the given `location` and return its
 /// contents as a `String`.
 ///
@@ -786,7 +810,13 @@ pub(crate) async fn read_to_string(
         StorageLocation::Local(_) => {
             let abs = join_local(location, rel_path)?;
 
-            match fs::read_to_string(&abs).await {
+            match read_local_regular_file(abs.clone())
+                .await
+                .and_then(|bytes| {
+                    String::from_utf8(bytes).map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidData, error.utf8_error())
+                    })
+                }) {
                 Ok(s) => Ok(s),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Err(StorageBackendError::from(e))
                     .context(NotFoundSnafu {
@@ -877,7 +907,7 @@ pub(crate) async fn read_all_bytes(
             let abs = join_local(location, rel_path)?;
             let path_str = rel_path.display().to_string();
 
-            match fs::read(&abs).await {
+            match read_local_regular_file(abs).await {
                 Ok(bytes) => Ok(bytes),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     Err(StorageBackendError::from(e)).context(NotFoundSnafu { path: path_str })

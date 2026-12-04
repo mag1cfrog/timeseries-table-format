@@ -230,3 +230,40 @@ async fn checkpoint_lookup_reports_a_dangling_latest_link() -> TestResult {
     assert_eq!(fs::read_link(&latest)?, target);
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn replay_rejects_a_checkpoint_fifo_with_or_without_a_symlink() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    table.write_checkpoint().await?;
+    let path = tmp.path().join(layout::checkpoint_rel_path(1));
+    fs::remove_file(&path)?;
+    let fifo_name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    // SAFETY: fifo_name supplies a live, NUL-terminated Unix path.
+    if unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    for linked in [false, true] {
+        if linked {
+            let target = path.with_extension("fifo");
+            fs::rename(&path, &target)?;
+            symlink(target, &path)?;
+        }
+        // A read/write peer releases a regressed blocking reader after the timeout.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.rebuild_table_state(),
+        )
+        .await;
+        if result.is_err() {
+            fs::OpenOptions::new().read(true).write(true).open(&path)?;
+        }
+        assert!(matches!(result?, Err(CommitError::Storage {
+            source: StorageError::OtherIo { source: crate::storage::StorageBackendError::Filesystem { source }, .. }
+        }) if source.kind() == std::io::ErrorKind::InvalidData));
+    }
+    Ok(())
+}

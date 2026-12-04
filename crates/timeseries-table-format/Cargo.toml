@@ -68,6 +68,9 @@ tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "env-filter", "fmt", "tracing-log"], optional = true }
 uuid = { version = "1.24.0", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 arrow-csv = { workspace = true }
 assert_cmd = "2"

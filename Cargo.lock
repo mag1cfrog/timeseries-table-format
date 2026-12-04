@@ -3423,6 +3423,7 @@ dependencies = [
  "datafusion",
  "futures",
  "futures-util",
+ "libc",
  "log",
  "object_store",
  "parquet",
