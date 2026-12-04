@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use crate::{
     table::{
         CompactError, TableError, TimeSeriesTable,
-        compaction::{merge::stage_plan, plan_compaction},
+        compaction::{plan_compaction, staging::stage_plan},
         error::CompactSnafu,
     },
     transaction_log::LogAction,

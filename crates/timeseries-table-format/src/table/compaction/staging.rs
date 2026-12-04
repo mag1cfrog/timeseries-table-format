@@ -10,7 +10,7 @@ use futures::TryStreamExt;
 use parquet::arrow::{ArrowWriter, async_reader::ParquetRecordBatchStreamBuilder};
 use uuid::Uuid;
 
-use super::{CompactError, CompactionPlan};
+use super::{CompactError, CompactionGroup};
 use crate::TableLocation;
 use crate::{
     batch_schema::{BatchSchemaAlignment, MissingColumnPolicy},
@@ -63,33 +63,33 @@ fn invalid(reason: &'static str) -> CompactError {
     CompactError::Invalid { reason }
 }
 
-/// One compaction's live inputs and verified replacement files awaiting publication.
-pub(crate) struct StagedCompaction<'a> {
+/// One group's live inputs and verified replacements awaiting publication.
+pub(crate) struct StagedCompactionGroup<'a> {
     pub(crate) inputs: &'a [&'a SegmentMeta],
     pub(crate) outputs: Vec<SegmentMeta>,
 }
 
-pub(crate) struct StagedCompactionPlan<'a> {
-    pub(crate) groups: Vec<StagedCompaction<'a>>,
+pub(crate) struct StagedCompaction<'a> {
+    pub(crate) groups: Vec<StagedCompactionGroup<'a>>,
     pub(crate) files: CompactionFiles,
 }
 
 pub(crate) async fn stage_plan<'a>(
     table: &TimeSeriesTable,
-    plan: &'a [CompactionPlan<'a>],
-) -> Result<StagedCompactionPlan<'a>, CompactError> {
+    plan: &'a [CompactionGroup<'a>],
+) -> Result<StagedCompaction<'a>, CompactError> {
     stage_plan_with_split_outputs(table, plan, &HashMap::new()).await
 }
 
 pub(crate) async fn stage_plan_with_split_outputs<'a>(
     table: &TimeSeriesTable,
-    plan: &'a [CompactionPlan<'a>],
+    plan: &'a [CompactionGroup<'a>],
     split_outputs: &HashMap<&str, &SegmentMeta>,
-) -> Result<StagedCompactionPlan<'a>, CompactError> {
+) -> Result<StagedCompaction<'a>, CompactError> {
     table.ensure_write_compatible()?;
     let mut files = CompactionFiles::default();
     match stage_groups(table, plan, split_outputs, &mut files).await {
-        Ok(groups) => Ok(StagedCompactionPlan { groups, files }),
+        Ok(groups) => Ok(StagedCompaction { groups, files }),
         Err(source) => {
             let failures = files.cleanup(table.location()).await;
             Err(source.with_cleanup_failures(failures))
@@ -99,10 +99,10 @@ pub(crate) async fn stage_plan_with_split_outputs<'a>(
 
 async fn stage_groups<'a>(
     table: &TimeSeriesTable,
-    plan: &'a [CompactionPlan<'a>],
+    plan: &'a [CompactionGroup<'a>],
     split_outputs: &HashMap<&str, &SegmentMeta>,
     files: &mut CompactionFiles,
-) -> Result<Vec<StagedCompaction<'a>>, CompactError> {
+) -> Result<Vec<StagedCompactionGroup<'a>>, CompactError> {
     let mut paths = HashSet::new();
     let mut staged = Vec::new();
     for group in plan {
@@ -112,7 +112,9 @@ async fn stage_groups<'a>(
         let SegmentEntityLayout::Single(identity) = &first.entity_layout else {
             return Err(invalid("expected a single entity"));
         };
-        if group.output_files == 0 || group.inputs.len() == 1 && group.output_files == 1 {
+        if group.planned_output_count == 0
+            || group.inputs.len() == 1 && group.planned_output_count == 1
+        {
             return Err(invalid("expected a merge or split"));
         }
         for &source in &group.inputs {
@@ -132,7 +134,7 @@ async fn stage_groups<'a>(
         }
         let outputs = stage_group(table, group, identity, files).await?;
         if !outputs.is_empty() {
-            staged.push(StagedCompaction {
+            staged.push(StagedCompactionGroup {
                 inputs: &group.inputs,
                 outputs,
             });
@@ -143,7 +145,7 @@ async fn stage_groups<'a>(
 
 async fn input_totals(
     table: &TimeSeriesTable,
-    group: &CompactionPlan<'_>,
+    group: &CompactionGroup<'_>,
     identity: &EntityIdentity,
 ) -> Result<(EntityCoverage, u64, u64), CompactError> {
     let location = table.location();
@@ -175,7 +177,7 @@ async fn input_totals(
             .checked_add(size)
             .ok_or(invalid("input byte count overflow"))?;
     }
-    if group.output_files > rows {
+    if group.planned_output_count > rows {
         return Err(invalid("more planned outputs than input rows"));
     }
     Ok((expected, rows, total_bytes))
@@ -225,7 +227,7 @@ fn row_at_byte(offsets: &[(u64, u64)], local: u128, file_bytes: u64, rows: u64) 
 
 async fn stage_group(
     table: &TimeSeriesTable,
-    group: &CompactionPlan<'_>,
+    group: &CompactionGroup<'_>,
     identity: &EntityIdentity,
     files: &mut CompactionFiles,
 ) -> Result<Vec<SegmentMeta>, CompactError> {
@@ -237,7 +239,7 @@ async fn stage_group(
         .get(identity)
         .ok_or(invalid("missing entity coverage"))?
         .cardinality();
-    let count = group.output_files.min(keys_left);
+    let count = group.planned_output_count.min(keys_left);
     if count == 1 && group.inputs.len() == 1 {
         return Ok(Vec::new());
     }

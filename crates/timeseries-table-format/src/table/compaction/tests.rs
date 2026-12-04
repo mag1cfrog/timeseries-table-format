@@ -37,7 +37,7 @@ fn snapshot(segments: impl IntoIterator<Item = SegmentMeta>) -> TableState {
     }
 }
 
-fn paths<'a>(group: &CompactionPlan<'a>) -> Vec<&'a str> {
+fn paths<'a>(group: &CompactionGroup<'a>) -> Vec<&'a str> {
     group.inputs.iter().map(|s| s.path.as_str()).collect()
 }
 
@@ -56,7 +56,7 @@ fn default_target_merges_and_splits_into_balanced_outputs() {
         assert_eq!(plan.len(), usize::from(expected.is_some()));
         if let Some(count) = expected {
             assert_eq!(plan[0].inputs.len(), files as usize);
-            assert_eq!(plan[0].output_files, count);
+            assert_eq!(plan[0].planned_output_count, count);
             let bytes = u64::from(files) * size;
             let outputs = snapshot((0..count).map(|i| {
                 let size = bytes / count + u64::from(i < bytes % count);
@@ -84,7 +84,10 @@ fn exact_thresholds_and_unknown_sizes_separate_adjacent_runs() {
         segment("trailing", 9, 5),
     ]);
     let plan = plan_compaction(&state, NonZeroU64::new(100)).unwrap();
-    let groups: Vec<_> = plan.iter().map(|g| (paths(g), g.output_files)).collect();
+    let groups: Vec<_> = plan
+        .iter()
+        .map(|g| (paths(g), g.planned_output_count))
+        .collect();
     assert_eq!(
         groups,
         [
@@ -150,7 +153,7 @@ fn split_outputs_and_live_files_merge_together_in_index_order_per_entity() {
     let plan = plan_compaction_with_split_outputs(&state, &outputs, None).unwrap();
     assert_eq!(
         plan.iter()
-            .map(|g| (paths(g), g.output_files))
+            .map(|g| (paths(g), g.planned_output_count))
             .collect::<Vec<_>>(),
         [(vec!["a1", "live-a", "a2"], 1), (vec!["b1", "b2"], 1)]
     );
@@ -162,7 +165,7 @@ fn no_split_outputs_still_plans_compaction_of_live_files() {
     let plan = plan_compaction_with_split_outputs(&state, [], None).unwrap();
     assert_eq!(plan.len(), 1);
     assert_eq!(paths(&plan[0]), ["first", "second"]);
-    assert_eq!(plan[0].output_files, 1);
+    assert_eq!(plan[0].planned_output_count, 1);
 }
 
 #[test]
@@ -170,7 +173,7 @@ fn byte_math_handles_large_totals_and_limits_splits_to_available_rows() {
     let state = snapshot((0..4).map(|i| segment(&i.to_string(), i, u64::MAX / 2)));
     let plan = plan_compaction(&state, Some(NonZeroU64::MAX)).unwrap();
     assert_eq!(plan.len(), 1);
-    assert_eq!(plan[0].output_files, 2);
+    assert_eq!(plan[0].planned_output_count, 2);
 
     let mut two = segment("two-rows", 1, u64::MAX);
     two.row_count = 2;
@@ -180,7 +183,7 @@ fn byte_math_handles_large_totals_and_limits_splits_to_available_rows() {
     let plan = plan_compaction(&state, NonZeroU64::new(1)).unwrap();
     assert_eq!(plan.len(), 1);
     assert_eq!(paths(&plan[0]), ["two-rows"]);
-    assert_eq!(plan[0].output_files, 2);
+    assert_eq!(plan[0].planned_output_count, 2);
 }
 
 #[test]

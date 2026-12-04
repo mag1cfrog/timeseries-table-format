@@ -24,9 +24,8 @@ use crate::{
     table::{
         TableError, TimeSeriesTable,
         compaction::{
-            CompactError,
-            merge::{CompactionFiles, stage_plan_with_split_outputs},
-            plan_compaction_with_split_outputs,
+            CompactError, plan_compaction_with_split_outputs,
+            staging::{CompactionFiles, stage_plan_with_split_outputs},
         },
     },
     transaction_log::{CommitError, LogAction, SegmentMeta, TableState},
@@ -236,7 +235,7 @@ fn invalid_plan(reason: impl Into<String>) -> OptimizeError {
     }
 }
 
-async fn validate_staged_plan(
+async fn validate_staged_splits(
     table: &TimeSeriesTable,
     candidates: &[SegmentMeta],
     staged: &[StagedEntityRewrite],
@@ -517,7 +516,7 @@ impl TimeSeriesTable {
                     split_files.extend(files);
                     splits.push(rewrite);
                 }
-                validate_staged_plan(self, &removed, &splits).await?;
+                validate_staged_splits(self, &removed, &splits).await?;
             }
 
             let added = self

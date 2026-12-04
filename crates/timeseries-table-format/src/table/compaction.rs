@@ -2,7 +2,7 @@
 
 mod error;
 pub use error::CompactError;
-pub(crate) mod merge;
+pub(crate) mod staging;
 
 use std::{collections::BTreeMap, num::NonZeroU64};
 
@@ -14,13 +14,16 @@ use crate::{
     transaction_log::{SegmentMeta, TableState},
 };
 
+/// All groups selected for compaction in one table snapshot.
+pub type CompactionPlan<'a> = Vec<CompactionGroup<'a>>;
+
 /// Consecutive inputs for one entity and the number of output files the planner expects.
 #[derive(Debug, PartialEq, Eq)]
-pub struct CompactionPlan<'a> {
+pub struct CompactionGroup<'a> {
     /// Source segments in ordered-index order, with path as the final tie-breaker.
     pub inputs: Vec<&'a SegmentMeta>,
     /// Estimated number of evenly sized outputs, based on compressed input bytes.
-    pub output_files: u64,
+    pub planned_output_count: u64,
 }
 
 /// Plan rewrites against one snapshot. The default output target is 1 GiB.
@@ -37,7 +40,7 @@ pub struct CompactionPlan<'a> {
 pub fn plan_compaction(
     state: &TableState,
     target_file_size_bytes: Option<NonZeroU64>,
-) -> Result<Vec<CompactionPlan<'_>>, IndexValueError> {
+) -> Result<CompactionPlan<'_>, IndexValueError> {
     plan_compaction_with_split_outputs(state, [], target_file_size_bytes)
 }
 
@@ -47,7 +50,7 @@ pub(crate) fn plan_compaction_with_split_outputs<'a>(
     state: &'a TableState,
     split_outputs: impl IntoIterator<Item = &'a SegmentMeta>,
     target_file_size_bytes: Option<NonZeroU64>,
-) -> Result<Vec<CompactionPlan<'a>>, IndexValueError> {
+) -> Result<CompactionPlan<'a>, IndexValueError> {
     let target = u128::from(target_file_size_bytes.map_or(1 << 30, NonZeroU64::get));
     // Use Apache Iceberg's 75% and 180% file rewrite thresholds. Splitting a file
     // just over 180% in half gives two files near 90% of target, both above the
@@ -75,7 +78,7 @@ pub(crate) fn plan_compaction_with_split_outputs<'a>(
     let mut plan = Vec::new();
     for segments in by_entity.into_values() {
         for run in segments.chunk_by(|a, b| is_small(a) && is_small(b)) {
-            let output_files = if let [segment] = run {
+            let planned_output_count = if let [segment] = run {
                 let Some(size) = segment.file_size else {
                     continue;
                 };
@@ -89,9 +92,9 @@ pub(crate) fn plan_compaction_with_split_outputs<'a>(
                 let bytes = run.iter().filter_map(|s| s.file_size).map(u128::from).sum();
                 balanced_file_count(bytes, target, small_below)
             };
-            plan.push(CompactionPlan {
+            plan.push(CompactionGroup {
                 inputs: run.to_vec(),
-                output_files: output_files as u64,
+                planned_output_count: planned_output_count as u64,
             });
         }
     }

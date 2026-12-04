@@ -126,17 +126,17 @@ async fn rejects_duplicate_stale_and_invalid_counts_before_writing() -> TestResu
     let mut stale = inputs[1].clone();
     stale.row_count += 1;
     for group in [
-        CompactionPlan {
+        CompactionGroup {
             inputs: vec![inputs[0]; 2],
-            output_files: 1,
+            planned_output_count: 1,
         },
-        CompactionPlan {
+        CompactionGroup {
             inputs: vec![inputs[0], &stale],
-            output_files: 1,
+            planned_output_count: 1,
         },
-        CompactionPlan {
+        CompactionGroup {
             inputs: inputs.clone(),
-            output_files: 0,
+            planned_output_count: 0,
         },
     ] {
         assert!(matches!(
@@ -176,7 +176,9 @@ async fn planner_split_preserves_null_rows_and_one_key_per_output() -> TestResul
     append_series(&mut table, "B", vec![None, Some(0), None]).await?;
     let plan = plan_compaction(table.state(), std::num::NonZeroU64::new(1))?;
     assert_eq!(
-        plan.iter().map(|g| g.output_files).collect::<Vec<_>>(),
+        plan.iter()
+            .map(|g| g.planned_output_count)
+            .collect::<Vec<_>>(),
         [6, 3]
     );
     let staged = stage_plan(&table, &plan).await?;
@@ -251,7 +253,7 @@ async fn stages_many_to_many_and_rolls_back_an_earlier_group_on_late_failure() -
     let staged = stage_plan(&table, &plan).await?;
     for (group, planned) in staged.groups.iter().zip(&plan) {
         assert_eq!(group.inputs.len(), 5);
-        assert_eq!(group.outputs.len() as u64, planned.output_files);
+        assert_eq!(group.outputs.len() as u64, planned.planned_output_count);
         assert!(group.outputs.len() > 1);
         let sizes: Vec<_> = group.outputs.iter().map(|o| o.row_count).collect();
         assert_eq!(sizes.iter().sum::<u64>(), 640);
@@ -327,7 +329,7 @@ async fn split_uses_compressed_row_group_sizes_and_outputs_need_no_second_pass()
     let source = table.state().segments.values().next().unwrap();
     let target = std::num::NonZeroU64::new(source.file_size.unwrap().div_ceil(2));
     let plan = plan_compaction(table.state(), target)?;
-    assert_eq!(plan[0].output_files, 2);
+    assert_eq!(plan[0].planned_output_count, 2);
     let staged = stage_plan(&table, &plan).await?;
     let outputs = &staged.groups[0].outputs;
     assert_eq!(outputs.len(), 2);
