@@ -826,8 +826,14 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
     if trimmed.split_whitespace().next() == Some("history") {
         match HistoryOptions::try_parse_from(trimmed.split_whitespace()) {
             Ok(options) => {
+                let start = Instant::now();
                 if let Err(error) = cmd_history(&ctx.table_root, options.limit).await {
                     println!("{error}");
+                }
+                let elapsed = start.elapsed();
+                set_status(ctx, "history", Some(elapsed));
+                if ctx.timing {
+                    eprintln!("history elapsed_ms: {}", elapsed.as_millis());
                 }
             }
             Err(error) => print!("{error}"),
@@ -1348,6 +1354,17 @@ mod tests {
             "explain SELECT * FROM {} ORDER BY ts",
             quote_identifier(table_name)
         )
+    }
+
+    #[tokio::test]
+    async fn history_updates_status_with_timing_off() -> TestResult<()> {
+        let tmp = build_table_with_rows(1).await?;
+        let (mut ctx, _) = build_context(tmp.path().to_path_buf(), BackendArg::DataFusion).await?;
+        process_command(&mut ctx, "history --limit 0").await?;
+        let status = ctx.last_status.expect("last command status");
+        assert_eq!(status.label, "history");
+        assert!(status.elapsed.is_some());
+        Ok(())
     }
 
     #[tokio::test]

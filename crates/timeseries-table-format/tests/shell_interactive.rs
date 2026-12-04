@@ -279,7 +279,7 @@ async fn shell_with_table_prompts_for_first_segment() -> TestResult<()> {
     write_segment(&seg_path)?;
 
     let input = format!(
-        "--commit-metadata {{\"source\": \"daily import\"}} {}\nhistory --limit 1\nexit\n",
+        "--commit-metadata {{\"source\": \"daily import\"}} {}\n\\timing\nhistory --limit 1\nexit\n",
         seg_path.display()
     );
     let table_root_str = table_root.to_string_lossy();
@@ -293,6 +293,8 @@ async fn shell_with_table_prompts_for_first_segment() -> TestResult<()> {
 
     assert!(stdout.contains(r#""commit_metadata":{"source":"daily import"}"#));
     assert!(!stdout.contains(r#""operation":"create""#));
+    assert!(!stdout.contains("elapsed_ms"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("history elapsed_ms: "));
 
     let table = TimeSeriesTable::open(TableLocation::local(&table_root)).await?;
     assert!(table.state().table_meta.logical_schema().is_some());
