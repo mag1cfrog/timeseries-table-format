@@ -32,6 +32,9 @@
 //!     0000000001.json          # Commit version 1
 //!     0000000002.json          # Commit version 2
 //!     0000000003.json          # Commit version 3
+//!   _checkpoints/table_state/
+//!     LATEST                   # checkpoint version (e.g. "2\n")
+//!     0000000002.checkpoint.parquet
 //!   data/                      # Parquet segments live here (convention for now)
 //! ```
 //!
@@ -58,10 +61,8 @@
 //! }
 //! ```
 //!
-//! In v0.1 the log is strictly append-only, and table state is reconstructed by
-//! replaying every commit up to the version referenced by `CURRENT`. This module
-//! does not know about query engines; it only provides the persisted metadata
-//! and an API for committing changes safely.
+//! Readers start from the latest published checkpoint when available and replay
+//! subsequent commits through `CURRENT`. The append-only log retains the full history.
 pub mod actions;
 pub mod checkpoint;
 mod checkpoint_store;
@@ -96,6 +97,26 @@ use crate::{
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 pub enum CommitError {
+    /// LATEST does not identify a positive committed table version.
+    #[snafu(display("Invalid checkpoint LATEST {contents:?} for committed version {current}"))]
+    InvalidCheckpointPointer {
+        /// Contents of LATEST.
+        contents: String,
+        /// Selected committed version.
+        current: u64,
+    },
+
+    /// A published checkpoint could not be decoded for the selected version.
+    #[snafu(display("Unable to read checkpoint {version}: {source}"))]
+    CheckpointDecode {
+        /// Version referenced by LATEST.
+        version: u64,
+        /// Original checkpoint codec failure.
+        source: parquet::errors::ParquetError,
+        /// Backtrace captured at the codec boundary.
+        backtrace: Backtrace,
+    },
+
     /// A persisted metadata update violates the nullable-addition contract.
     #[snafu(
         context(false),

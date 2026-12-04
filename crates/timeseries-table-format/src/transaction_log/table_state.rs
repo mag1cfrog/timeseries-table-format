@@ -1,11 +1,4 @@
-//! Reconstructing the current table state by replaying log commits.
-//!
-//! `TableState` materializes the metadata stored in `_timeseries_log/` and the
-//! [`TransactionLogStore::rebuild_table_state`] helper walks all commits from version 1 up
-//! to the `CURRENT` pointer, applying their actions in order. This keeps read
-//! logic isolated from the append-only write path and documents the invariant
-//! that table readers must see a state consistent with the latest committed
-//! version.
+//! Materialize a committed table state from a checkpoint and subsequent log actions.
 use std::collections::HashMap;
 
 #[cfg(feature = "test-counters")]
@@ -96,23 +89,33 @@ impl TableState {
 }
 
 impl TransactionLogStore {
-    /// Rebuild the current TableState by replaying all commits up to CURRENT.
-    ///
-    /// v0.1 behavior:
-    /// - If CURRENT == 0 (no commits), this returns
-    ///   [`CommitError::UninitializedTableState`].
-    /// - The first commit must include at least one UpdateTableMeta action
-    ///   to bootstrap TableMeta; the last UpdateTableMeta wins.
+    /// Restore the published checkpoint and apply subsequent commits through CURRENT.
+    /// Without a checkpoint, replay starts at version 1. A broken published
+    /// checkpoint or missing subsequent commit is reported as an error.
     pub async fn rebuild_table_state(&self) -> Result<TableState, CommitError> {
-        self.replay_table_state(|_, _| {})
+        let (checkpoint, current) = self.load_checkpoint_for_replay().await?;
+        self.replay_commits(checkpoint, current, |_, _| {})
             .await
             .map(|(state, _)| state)
     }
 
-    /// Observe each decoded action once and report the first commit containing
-    /// an unknown action. A writer of a materialized snapshot needs every action.
-    pub(crate) async fn replay_table_state<F>(
+    /// Replay every commit for callers that need the history. Report the first
+    /// unknown action so checkpoint writers can reject an incomplete snapshot.
+    pub(crate) async fn replay_full_history<F>(
         &self,
+        observe: F,
+    ) -> Result<(TableState, Option<u64>), CommitError>
+    where
+        F: FnMut(u64, &LogAction),
+    {
+        let current = self.load_current_version().await?;
+        self.replay_commits(None, current, observe).await
+    }
+
+    async fn replay_commits<F>(
+        &self,
+        checkpoint: Option<TableState>,
+        current_version: u64,
         mut observe: F,
     ) -> Result<(TableState, Option<u64>), CommitError>
     where
@@ -121,23 +124,25 @@ impl TransactionLogStore {
         #[cfg(feature = "test-counters")]
         REBUILD_TABLE_STATE_COUNT.with(|c| c.set(c.get() + 1));
 
-        let current_version = self.load_current_version().await?;
-
         if current_version == 0 {
             return Err(CommitError::UninitializedTableState {
                 backtrace: snafu::Backtrace::capture(),
             });
         }
 
-        let mut table_meta: Option<TableMeta> = None;
-        let mut segments: HashMap<String, SegmentMeta> = HashMap::new();
+        let (base_version, mut table_meta, mut segments, mut table_coverage) = match checkpoint {
+            Some(state) if state.version == current_version => return Ok((state, None)),
+            Some(state) => (
+                state.version,
+                Some(state.table_meta),
+                state.segments,
+                state.table_coverage,
+            ),
+            None => (0, None, HashMap::new(), None),
+        };
         let mut persisted_segment_layouts = Vec::new();
-
-        let mut table_coverage: Option<TableCoveragePointer> = None;
-
         let mut first_unknown_action_version = None;
-        // Replay all commits from 1..=current_version in order
-        for v in 1..=current_version {
+        for v in (base_version + 1)..=current_version {
             let (commit, has_unknown_action) = self.load_commit_with_unknown_action_flag(v).await?;
             if has_unknown_action {
                 first_unknown_action_version.get_or_insert(v);
@@ -521,7 +526,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_table_state_observes_each_action_once() -> TestResult {
+    async fn replay_full_history_observes_each_action_once() -> TestResult {
         let (_tmp, store) = create_test_log_store();
         let segment = sample_segment("seg1");
         store
@@ -539,7 +544,7 @@ mod tests {
         let mut observed_versions = Vec::new();
 
         let (state, _) = store
-            .replay_table_state(|version, _| observed_versions.push(version))
+            .replay_full_history(|version, _| observed_versions.push(version))
             .await?;
 
         assert_eq!(state.version, 2);

@@ -1,0 +1,166 @@
+use std::fs;
+
+use super::*;
+use crate::{TimeSeriesTable, transaction_log::checkpoint::encode_checkpoint};
+
+#[tokio::test]
+async fn open_and_refresh_replay_only_commits_after_the_checkpoint() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let meta = sample_table_meta();
+    let mut stale = TimeSeriesTable::create(store.location().clone(), meta.clone()).await?;
+    let old = sample_segment("old", 1);
+    store
+        .commit_with_expected_version(
+            1,
+            vec![
+                LogAction::AddSegment(old.clone()),
+                LogAction::AddSegment(sample_segment("kept", 2)),
+                LogAction::UpdateTableCoverage {
+                    index_kind: sample_time_index_spec().kind,
+                    coverage_path: "_coverage/v2.roar".into(),
+                },
+            ],
+        )
+        .await?;
+    stale.write_checkpoint().await?;
+    let updated = meta.with_added_columns(vec![LogicalField {
+        name: "size".into(),
+        data_type: LogicalDataType::Int64,
+        nullable: true,
+        metadata: Default::default(),
+    }])?;
+    store
+        .commit_with_expected_version(
+            2,
+            vec![
+                LogAction::UpdateTableMeta(updated),
+                LogAction::RemoveSegment { path: old.path },
+                LogAction::AddSegment(sample_segment("new", 4)),
+            ],
+        )
+        .await?;
+    store
+        .commit_with_expected_version(
+            3,
+            vec![LogAction::UpdateTableCoverage {
+                index_kind: sample_time_index_spec().kind,
+                coverage_path: "_coverage/v4.roar".into(),
+            }],
+        )
+        .await?;
+    let (expected, _) = store.replay_full_history(|_, _| {}).await?;
+    for version in 1..=2 {
+        fs::remove_file(tmp.path().join(layout::commit_rel_path(version)))?;
+    }
+
+    let reopened = TimeSeriesTable::open(store.location().clone()).await?;
+    assert_eq!(*reopened.state(), expected);
+    assert!(stale.refresh().await?);
+    assert_eq!(*stale.state(), expected);
+
+    fs::remove_file(tmp.path().join(layout::commit_rel_path(3)))?;
+    assert!(matches!(
+        stale.load_latest_state().await,
+        Err(crate::TableError::StateAccess {
+            source: crate::TableStateAccessError::Commit {
+                source: CommitError::Storage {
+                    source: StorageError::NotFound { .. }
+                }
+            }
+        })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_at_current_needs_no_commit_files_even_at_max_version() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    table.write_checkpoint().await?;
+    fs::remove_file(tmp.path().join(layout::commit_rel_path(1)))?;
+    assert_eq!(
+        *TimeSeriesTable::open(store.location().clone())
+            .await?
+            .state(),
+        *table.state()
+    );
+
+    let mut state = table.state().clone();
+    state.version = u64::MAX;
+    encode_checkpoint(
+        &state,
+        fs::File::create(tmp.path().join(layout::checkpoint_rel_path(u64::MAX)))?,
+    )?;
+    fs::write(
+        tmp.path().join(layout::latest_checkpoint_rel_path()),
+        u64::MAX.to_string(),
+    )?;
+    fs::write(
+        tmp.path().join(layout::current_rel_path()),
+        u64::MAX.to_string(),
+    )?;
+    assert_eq!(store.rebuild_table_state().await?, state);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tail_validation_uses_checkpoint_segments_and_schema() -> TestResult {
+    let (_tmp, store) = create_test_log_store();
+    let meta = sample_table_meta();
+    let table = TimeSeriesTable::create(store.location().clone(), meta.clone()).await?;
+    let segment = sample_segment("duplicate", 1);
+    store
+        .commit_with_expected_version(1, vec![LogAction::AddSegment(segment.clone())])
+        .await?;
+    table.write_checkpoint().await?;
+    store
+        .commit_with_expected_version(2, vec![LogAction::AddSegment(segment)])
+        .await?;
+    assert!(matches!(
+        store.rebuild_table_state().await,
+        Err(CommitError::DuplicateLiveSegmentPath { .. })
+    ));
+
+    let (_tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), meta).await?;
+    table.write_checkpoint().await?;
+    let incompatible = TableMeta::new_time_series(sample_time_index_spec());
+    store
+        .commit_with_expected_version(1, vec![LogAction::UpdateTableMeta(incompatible)])
+        .await?;
+    assert!(matches!(
+        store.rebuild_table_state().await,
+        Err(CommitError::SchemaEvolution { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_an_absent_pointer_falls_back_to_full_replay() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    table.write_checkpoint().await?;
+    let latest = tmp.path().join(layout::latest_checkpoint_rel_path());
+    let path = tmp.path().join(layout::checkpoint_rel_path(1));
+    fs::write(&path, b"broken")?;
+    assert!(matches!(
+        store.rebuild_table_state().await,
+        Err(CommitError::CheckpointDecode { version: 1, .. })
+    ));
+    fs::remove_file(&latest)?;
+    assert_eq!(store.rebuild_table_state().await?, *table.state());
+
+    for contents in ["", "broken", "0", "2"] {
+        fs::write(&latest, contents)?;
+        assert!(matches!(
+            store.rebuild_table_state().await,
+            Err(CommitError::InvalidCheckpointPointer { current: 1, .. })
+        ));
+    }
+    fs::write(&latest, "1\n")?;
+    fs::remove_file(&path)?;
+    assert!(
+        matches!(store.rebuild_table_state().await, Err(CommitError::Storage { source: StorageError::NotFound { path, .. } }) if path.ends_with("0000000001.checkpoint.parquet"))
+    );
+    Ok(())
+}

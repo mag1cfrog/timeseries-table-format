@@ -1,4 +1,4 @@
-//! Publish a compressed Parquet snapshot under `_checkpoints/table_state/`.
+//! Read and publish compressed Parquet snapshots under `_checkpoints/table_state/`.
 
 use bytes::Bytes;
 use parquet::errors::ParquetError;
@@ -7,7 +7,7 @@ use snafu::{Backtrace, ResultExt, Snafu};
 use crate::{
     storage::{self, StorageError, layout},
     transaction_log::{
-        CommitError, TransactionLogStore,
+        CommitError, TableState, TransactionLogStore,
         checkpoint::{decode_checkpoint, encode_checkpoint},
     },
 };
@@ -76,7 +76,7 @@ impl TransactionLogStore {
             storage::try_acquire_publication_lock(location, &layout::checkpoint_lock_rel_path())
                 .await?
                 .ok_or(CheckpointError::InProgress)?;
-        let (state, first_unknown_action) = self.replay_table_state(|_, _| {}).await?;
+        let (state, first_unknown_action) = self.replay_full_history(|_, _| {}).await?;
         state
             .table_meta
             .ensure_write_compatible()
@@ -85,7 +85,16 @@ impl TransactionLogStore {
             return Err(CheckpointError::UnknownAction { version });
         }
         let version = state.version;
-        let latest = self.latest_checkpoint_version(version).await?;
+        let latest = self
+            .read_checkpoint_pointer()
+            .await?
+            .map(|contents| {
+                parse_checkpoint_version(&contents, version).ok_or(CheckpointError::InvalidLatest {
+                    contents,
+                    current: version,
+                })
+            })
+            .transpose()?;
         let path = layout::checkpoint_rel_path(version);
         match storage::regular_file_metadata(location, &path).await {
             Ok(_) => {
@@ -119,25 +128,55 @@ impl TransactionLogStore {
         Ok(version)
     }
 
-    pub(super) async fn latest_checkpoint_version(
-        &self,
-        current: u64,
-    ) -> Result<Option<u64>, CheckpointError> {
+    async fn read_checkpoint_pointer(&self) -> storage::StorageResult<Option<String>> {
         match storage::read_to_string(
             self.location().as_ref(),
             &layout::latest_checkpoint_rel_path(),
         )
         .await
         {
-            Ok(contents) => contents
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|v| (1..=current).contains(v))
-                .map(Some)
-                .ok_or(CheckpointError::InvalidLatest { contents, current }),
+            Ok(contents) => Ok(Some(contents)),
             Err(StorageError::NotFound { .. }) => Ok(None),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         }
     }
+
+    pub(super) async fn load_checkpoint_for_replay(
+        &self,
+    ) -> Result<(Option<TableState>, u64), CommitError> {
+        // A published checkpoint is immutable. Reading LATEST first lets CURRENT
+        // advance concurrently without making a newly published checkpoint appear too new.
+        let pointer = self
+            .read_checkpoint_pointer()
+            .await
+            .map_err(|source| CommitError::Storage { source })?;
+        let current = self.load_current_version().await?;
+        let Some(contents) = pointer else {
+            return Ok((None, current));
+        };
+        let version = parse_checkpoint_version(&contents, current)
+            .ok_or(CommitError::InvalidCheckpointPointer { contents, current })?;
+        let bytes = storage::read_all_bytes(
+            self.location().as_ref(),
+            &layout::checkpoint_rel_path(version),
+        )
+        .await
+        .map_err(|source| CommitError::Storage { source })?;
+        let state = decode_checkpoint(Bytes::from(bytes), version).map_err(|source| {
+            CommitError::CheckpointDecode {
+                version,
+                source,
+                backtrace: Backtrace::capture(),
+            }
+        })?;
+        Ok((Some(state), current))
+    }
+}
+
+fn parse_checkpoint_version(contents: &str, current: u64) -> Option<u64> {
+    contents
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|v| (1..=current).contains(v))
 }

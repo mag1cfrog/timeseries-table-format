@@ -346,7 +346,7 @@ async fn retained_paths(
     let mut paths = HashMap::new();
     let (state, _) = table
         .log
-        .replay_table_state(|version, action| match action {
+        .replay_full_history(|version, action| match action {
             LogAction::AddSegment(segment) => {
                 paths.entry(segment.path.clone()).or_insert(version);
                 if let Some(path) = &segment.coverage_path {
@@ -748,6 +748,8 @@ mod tests {
             }],
         )
         .await?;
+
+        table.write_checkpoint().await?;
 
         let invalid_orphan = "data/_managed/append/00000000-0000-0000-0000-000000000001.parquet";
         let valid_orphan =

@@ -5,12 +5,7 @@ use crate::transaction_log::{
     checkpoint::{decode_checkpoint, encode_checkpoint, validate_checkpoint_state},
     table_state::TableCoveragePointer,
 };
-use std::{
-    collections::HashMap,
-    fs::{self, File},
-    num::NonZeroU64,
-    time::Instant,
-};
+use std::{collections::HashMap, fs, num::NonZeroU64, time::Instant};
 
 fn checkpoint_bytes(state: &TableState) -> bytes::Bytes {
     let mut bytes = Vec::new();
@@ -272,9 +267,7 @@ async fn compare_checkpoint_reads() -> TestResult {
     }
     let state = store.rebuild_table_state().await?;
     let json_path = tmp.path().join("state.json");
-    let parquet_path = tmp
-        .path()
-        .join(format!("{VERSIONS:010}.checkpoint.parquet"));
+    let parquet_path = tmp.path().join(layout::checkpoint_rel_path(VERSIONS));
     let mut segments: Vec<_> = state.segments.values().cloned().collect();
     segments.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     fs::write(
@@ -286,15 +279,18 @@ async fn compare_checkpoint_reads() -> TestResult {
             segments,
         })?,
     )?;
-    encode_checkpoint(&state, File::create_new(&parquet_path)?)?;
-    let mut log_bytes = fs::metadata(tmp.path().join(layout::current_rel_path()))?.len();
+    store.write_checkpoint().await?;
+    let current_bytes = fs::metadata(tmp.path().join(layout::current_rel_path()))?.len();
+    let mut log_bytes = current_bytes;
     for version in 1..=VERSIONS {
         log_bytes += fs::metadata(tmp.path().join(layout::commit_rel_path(version)))?.len();
     }
     let sizes = [
         log_bytes,
         fs::metadata(&json_path)?.len(),
-        fs::metadata(&parquet_path)?.len(),
+        fs::metadata(&parquet_path)?.len()
+            + current_bytes
+            + fs::metadata(tmp.path().join(layout::latest_checkpoint_rel_path()))?.len(),
     ];
     let mut timings = [Vec::new(), Vec::new(), Vec::new()];
     for round in 0..10 {
@@ -302,10 +298,10 @@ async fn compare_checkpoint_reads() -> TestResult {
             let method = (round + offset) % 3;
             let start = Instant::now();
             let loaded = match method {
-                0 => store.rebuild_table_state().await?,
+                0 => store.replay_full_history(|_, _| {}).await?.0,
                 1 => serde_json::from_slice::<JsonCheckpoint>(&fs::read(&json_path)?)?
                     .into_state()?,
-                _ => decode_checkpoint(File::open(&parquet_path)?, VERSIONS)?,
+                _ => store.rebuild_table_state().await?,
             };
             let elapsed = start.elapsed();
             assert_eq!(loaded, state);
