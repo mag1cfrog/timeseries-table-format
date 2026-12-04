@@ -67,7 +67,9 @@ def test_optimize_returns_read_only_report_and_updates_table(tmp_path):
     assert table.version() == 3
 
 
-def test_optimize_preserves_an_entity_with_only_a_null_index_after_replacement(tmp_path):
+def test_optimize_preserves_an_entity_with_only_a_null_index_after_replacement(
+    tmp_path,
+):
     root = tmp_path / "series"
     table = _create_entity_table(root)
     batch = pa.table(
