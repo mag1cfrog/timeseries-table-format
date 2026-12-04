@@ -143,6 +143,7 @@ impl TransactionLogStore {
     ///
     /// - On storage-layer failures, returns `CommitError::Storage`.
     /// - On JSON parse failures, returns [`CommitError::CommitDeserialization`].
+    /// - If the payload version differs from `version`, returns [`CommitError::CommitVersionMismatch`].
     pub async fn load_commit(&self, version: u64) -> Result<Commit, CommitError> {
         self.load_commit_with_unknown_action_flag(version)
             .await

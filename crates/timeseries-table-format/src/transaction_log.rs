@@ -252,7 +252,7 @@ pub enum CommitError {
         expected: u64,
         /// Version stored in the payload.
         found: u64,
-        /// Backtrace captured while rebuilding table state.
+        /// Backtrace captured while loading the commit.
         backtrace: Backtrace,
     },
 
