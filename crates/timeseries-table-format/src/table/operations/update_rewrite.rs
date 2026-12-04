@@ -484,6 +484,10 @@ async fn rewrite_segment(
         .ok_or_else(|| invalid("missing canonical schema"))?;
     crate::metadata::schema_compat::validate_file_metadata(schema, builder.schema())
         .map_err(Box::new)?;
+    let builder = match source.visible_row_selection(&staged.location).await? {
+        Some(selection) => builder.with_row_selection(selection),
+        None => builder,
+    };
     let mut reader = builder.with_batch_size(READ_ROWS).build()?;
     // Parquet omits schema metadata from decoded batches; the built reader agrees.
     let alignment = BatchSchemaAlignment::for_historical_segment(
@@ -578,8 +582,8 @@ async fn rewrite_segment(
     writer.into_inner()?.finish().await?;
     let (mut meta, _) = segment_meta_from_parquet(&staged.location, Path::new(path), index).await?;
     if meta.row_count != row
-        || meta.index_min != source.index_min
-        || meta.index_max != source.index_max
+        || (source.deletion_vector.is_none()
+            && (meta.index_min != source.index_min || meta.index_max != source.index_max))
     {
         return Err(invalid(
             "replacement row count or index bounds differ from source",

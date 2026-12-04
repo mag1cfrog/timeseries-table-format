@@ -95,6 +95,7 @@ impl Fixture {
             segments.insert(
                 path.clone(),
                 SegmentMeta {
+                    deletion_vector: None,
                     path,
                     format: FileFormat::Parquet,
                     entity_layout: if entities.is_empty() {

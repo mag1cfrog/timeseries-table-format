@@ -56,6 +56,14 @@ type SegmentScanStream =
 #[snafu(visibility(pub(crate)))]
 #[non_exhaustive]
 pub enum ScanError {
+    /// Failed to load the row selection for a masked segment.
+    #[snafu(context(false), display("Scan deletion vector: {source}"))]
+    DeletionVector {
+        /// Sidecar integrity or storage failure.
+        #[snafu(source(from(crate::coverage::io::CoverageSidecarError, Box::new)))]
+        source: Box<crate::coverage::io::CoverageSidecarError>,
+    },
+
     /// A canonical or historical schema cannot be aligned for this scan.
     #[snafu(display("Scan schema validation failed at {path:?}: {source}"))]
     Schema {
@@ -285,6 +293,7 @@ fn timestamp_bounds_for_field(
 
 async fn build_segment_scan_stream<S, E>(
     reader: impl AsyncFileReader + Unpin + 'static,
+    selection: Option<parquet::arrow::arrow_reader::RowSelection>,
     path: String,
     index: &IndexSpec,
     start: S,
@@ -306,6 +315,10 @@ where
             path: &path,
             operation: "reading metadata",
         })?;
+    let builder = match selection {
+        Some(selection) => builder.with_row_selection(selection),
+        None => builder,
+    };
     let file_schema = Arc::clone(builder.schema());
     let reader = builder
         .with_batch_size(SCAN_BATCH_SIZE)
@@ -474,6 +487,7 @@ where
 
     build_segment_scan_stream(
         reader,
+        segment.visible_row_selection(location).await?,
         segment.path.clone(),
         index,
         start,
@@ -769,6 +783,7 @@ mod tests {
 
     fn indexed_segment(path: &str, min: IndexValue, max: IndexValue) -> SegmentMeta {
         SegmentMeta {
+            deletion_vector: None,
             path: path.to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,
@@ -940,6 +955,7 @@ mod tests {
         let (reader, stats, release) = TrackingReader::with_gate(data.clone(), 2);
         let mut stream = build_segment_scan_stream(
             reader,
+            None,
             "source.parquet".into(),
             &signed_scan_index(),
             0i64,
@@ -962,6 +978,7 @@ mod tests {
         let (reader, stats) = TrackingReader::with_failure(data, 1);
         let mut stream = build_segment_scan_stream(
             reader,
+            None,
             "source.parquet".into(),
             &signed_scan_index(),
             0i64,
@@ -1305,6 +1322,7 @@ mod tests {
         let (reader, stats) = TrackingReader::new(data.clone());
         let mut stream = build_segment_scan_stream(
             reader,
+            None,
             "data/int64-stream.parquet".to_string(),
             &signed_scan_index(),
             0i64,
@@ -1333,6 +1351,7 @@ mod tests {
         let (reader, stats, release) = TrackingReader::with_gate(data, 2);
         let mut stream = build_segment_scan_stream(
             reader,
+            None,
             "data/int64-stream.parquet".to_string(),
             &signed_scan_index(),
             0i64,
@@ -1374,6 +1393,7 @@ mod tests {
         let (reader, stats) = TrackingReader::with_failure(data, 1);
         let mut stream = build_segment_scan_stream(
             reader,
+            None,
             "data/lazy-read-failure.parquet".to_string(),
             &signed_scan_index(),
             0i64,
@@ -1609,6 +1629,7 @@ mod tests {
         let (reader, stats) = TrackingReader::new(data.clone());
         let mut stream = build_segment_scan_stream(
             reader,
+            None,
             "data/multi-row-group.parquet".to_string(),
             &timestamp_scan_index(),
             Utc.timestamp_millis_opt(0).single().unwrap(),
@@ -1639,6 +1660,7 @@ mod tests {
         let (reader, gated_stats, release) = TrackingReader::with_gate(data, 2);
         let mut stream = build_segment_scan_stream(
             reader,
+            None,
             "data/multi-row-group.parquet".to_string(),
             &timestamp_scan_index(),
             Utc.timestamp_millis_opt(0).single().unwrap(),
@@ -1703,6 +1725,7 @@ mod tests {
 
         let mut stream = build_segment_scan_stream(
             reader,
+            None,
             "data/filtered-row-groups.parquet".to_string(),
             &timestamp_scan_index(),
             Utc.timestamp_millis_opt(10_000).single().unwrap(),
@@ -1736,6 +1759,7 @@ mod tests {
         write_parquet_without_time_column(&path, &["A"], &[1.0])?;
 
         let segment = SegmentMeta {
+            deletion_vector: None,
             path: rel.to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,
@@ -1779,6 +1803,7 @@ mod tests {
         write_arrow_parquet_int_time(&path, &ts_vals, &["A", "B"], &[1.0, 2.0])?;
 
         let segment = SegmentMeta {
+            deletion_vector: None,
             path: rel.to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,
@@ -1834,6 +1859,7 @@ mod tests {
             .unwrap();
 
         let segment = SegmentMeta {
+            deletion_vector: None,
             path: rel.to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,
@@ -2020,6 +2046,7 @@ mod tests {
             &[1.0, 2.0, 3.0],
         )?;
         let segment = SegmentMeta {
+            deletion_vector: None,
             path: rel.to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,
@@ -2174,6 +2201,7 @@ mod tests {
         write_arrow_parquet_with_unit(&path, ArrowTimeUnit::Millisecond, &[], &[], &[])?;
 
         let segment = SegmentMeta {
+            deletion_vector: None,
             path: rel.to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,
@@ -2212,6 +2240,7 @@ mod tests {
         )?;
 
         let segment = SegmentMeta {
+            deletion_vector: None,
             path: rel.to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,
@@ -2244,6 +2273,7 @@ mod tests {
         write_parquet_without_time_column(&path, &["A"], &[1.0])?;
 
         let segment = SegmentMeta {
+            deletion_vector: None,
             path: rel.to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,
@@ -2256,6 +2286,7 @@ mod tests {
 
         table.state.segments.insert(segment.path.clone(), segment);
         let unopened = SegmentMeta {
+            deletion_vector: None,
             path: "data/should-not-open.parquet".to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,
@@ -2295,6 +2326,7 @@ mod tests {
         write_arrow_parquet_int_time(&path, &[1_000], &["A"], &[1.0])?;
 
         let segment = SegmentMeta {
+            deletion_vector: None,
             path: rel.to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,
@@ -2426,6 +2458,7 @@ mod tests {
         let mut table = TimeSeriesTable::create(location, meta).await?;
         let rel = "data/missing.parquet";
         let segment = SegmentMeta {
+            deletion_vector: None,
             path: rel.to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,

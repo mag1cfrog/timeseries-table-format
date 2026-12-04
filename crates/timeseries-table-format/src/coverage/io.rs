@@ -43,6 +43,15 @@ use crate::coverage::serde::coverage_to_bytes;
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 pub enum CoverageSidecarError {
+    /// A deletion vector does not agree with the snapshot that references it.
+    #[snafu(display("Invalid deletion vector {path}: {reason}"))]
+    InvalidDeletionVector {
+        /// Table-relative path to the bitmap.
+        path: String,
+        /// Failed integrity check.
+        reason: &'static str,
+    },
+
     /// Layout validation error (e.g., invalid coverage ID or path).
     #[snafu(context(false), display("Coverage sidecar layout error: {source}"))]
     Layout {

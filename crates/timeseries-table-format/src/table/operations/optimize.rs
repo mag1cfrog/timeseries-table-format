@@ -240,6 +240,9 @@ async fn validate_staged_plan(
     let mut live_object_paths = HashSet::new();
     for segment in table.state.segments.values() {
         live_object_paths.insert(segment.path.as_str());
+        if let Some(vector) = &segment.deletion_vector {
+            live_object_paths.insert(vector.path.as_str());
+        }
         if let Some(path) = segment.coverage_path.as_deref() {
             live_object_paths.insert(path);
         }
@@ -655,6 +658,7 @@ mod tests {
 
     fn segment(path: &str, layout: SegmentEntityLayout, minute: u32) -> SegmentMeta {
         SegmentMeta {
+            deletion_vector: None,
             path: path.to_string(),
             format: FileFormat::Parquet,
             entity_layout: layout,

@@ -35,7 +35,7 @@ pub enum FileFormat {
     // Csv,
 }
 
-/// Entity distribution within one physical segment.
+/// Entity distribution among the visible rows of a segment.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SegmentEntityLayout {
     /// The table has no configured entity columns.
@@ -57,25 +57,40 @@ pub struct SegmentMeta {
     /// File format for this segment.
     pub format: FileFormat,
 
-    /// Exact entity distribution derived before the segment is committed.
+    /// Exact entity distribution among rows visible in this snapshot.
     pub entity_layout: SegmentEntityLayout,
 
-    /// Minimum observed ordered-index value in this segment (inclusive).
+    /// Minimum ordered-index value in the physical file, including hidden rows.
     pub index_min: IndexValue,
 
-    /// Maximum observed ordered-index value in this segment (inclusive).
+    /// Maximum ordered-index value in the physical file, including hidden rows.
     pub index_max: IndexValue,
 
-    /// Number of rows in this segment.
+    /// Number of visible rows in this snapshot.
     pub row_count: u64,
 
     /// Optional file size in bytes at the time metadata was captured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_size: Option<u64>,
 
-    /// Coverage sidecar pointer.
+    /// Immutable physical row positions hidden in this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_vector: Option<DeletionVector>,
+
+    /// Coverage sidecar pointer for visible rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_path: Option<String>,
+}
+
+/// Location and integrity information for a segment's cumulative deletion bitmap.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeletionVector {
+    /// Sidecar path relative to the table root.
+    pub path: String,
+    /// Number of physical rows in the original immutable Parquet file.
+    pub physical_row_count: u64,
+    /// BLAKE3 digest of the serialized physical row positions.
+    pub checksum: String,
 }
 
 /// Exact Parquet ordered-index column validation failure.
@@ -319,6 +334,7 @@ mod tests {
 
     fn seg(id: &str, ts_min: i64, ts_max: i64) -> SegmentMeta {
         SegmentMeta {
+            deletion_vector: None,
             path: format!("data/{id}.parquet"),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,
@@ -429,6 +445,7 @@ mod tests {
             index_granularity: NonZeroU64::new(1).unwrap(),
         };
         let valid = SegmentMeta {
+            deletion_vector: None,
             path: "data/valid.parquet".to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,
@@ -471,6 +488,7 @@ mod tests {
     fn integer_segment_ordering_uses_native_bounds_then_path() {
         let mut segments = vec![
             SegmentMeta {
+                deletion_vector: None,
                 path: "data/z.parquet".to_string(),
                 format: FileFormat::Parquet,
                 entity_layout: SegmentEntityLayout::NotApplicable,
@@ -481,6 +499,7 @@ mod tests {
                 coverage_path: None,
             },
             SegmentMeta {
+                deletion_vector: None,
                 path: "data/b.parquet".to_string(),
                 format: FileFormat::Parquet,
                 entity_layout: SegmentEntityLayout::NotApplicable,
@@ -491,6 +510,7 @@ mod tests {
                 coverage_path: None,
             },
             SegmentMeta {
+                deletion_vector: None,
                 path: "data/a.parquet".to_string(),
                 format: FileFormat::Parquet,
                 entity_layout: SegmentEntityLayout::NotApplicable,
@@ -516,6 +536,7 @@ mod tests {
         let mut segments = vec![
             seg("timestamp", 0, 1),
             SegmentMeta {
+                deletion_vector: None,
                 path: "data/integer.parquet".to_string(),
                 format: FileFormat::Parquet,
                 entity_layout: SegmentEntityLayout::NotApplicable,
@@ -540,6 +561,7 @@ mod tests {
             (IndexValue::UInt64(0), IndexValue::UInt64(u64::MAX)),
         ] {
             let segment = SegmentMeta {
+                deletion_vector: None,
                 path: "data/extremes.parquet".to_string(),
                 format: FileFormat::Parquet,
                 entity_layout: SegmentEntityLayout::NotApplicable,

@@ -4,6 +4,7 @@
 //! metadata derivation and coverage computation).
 
 pub mod coverage;
+pub(crate) mod deletion_vector;
 pub mod entity_coverage;
 mod entity_rewrite;
 pub(crate) mod measured_file;

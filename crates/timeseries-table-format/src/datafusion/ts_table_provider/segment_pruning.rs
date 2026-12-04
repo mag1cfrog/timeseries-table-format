@@ -249,6 +249,7 @@ mod tests {
 
     fn segment(path: &str, min: IndexValue, max: IndexValue) -> SegmentMeta {
         SegmentMeta {
+            deletion_vector: None,
             path: path.to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,

@@ -902,7 +902,7 @@ impl TimeSeriesTable {
         // - logical_schema == Some(..): enforce no schema evolution by field name.
         let maybe_table_schema = self.state.table_meta.logical_schema.as_ref();
 
-        let maybe_updated_meta = match maybe_table_schema {
+        let mut maybe_updated_meta = match maybe_table_schema {
             None if expected_version == 1 => {
                 let mut updated_meta = self.state.table_meta.clone();
                 updated_meta.logical_schema = Some(segment_schema.clone());
@@ -928,7 +928,7 @@ impl TimeSeriesTable {
 
         // 3-5) Load, compute, and compare coverage using the entity-column mode.
         telemetry.start_phase("coverage_and_overlap");
-        let mut replaced_segments = Vec::new();
+        let mut replacements = keep_new::ReplacementPlan::default();
         let (seg_cov_bytes, new_snap_cov_bytes, entity_layout) = if has_entity_columns {
             let table_cov = self
                 .load_entity_coverage_with_recovery::<AppendError>()
@@ -945,8 +945,8 @@ impl TimeSeriesTable {
             let entity_layout = classify_entity_layout(relative_path, segment_cov)?;
 
             if existing_rows == ExistingRows::KeepNew {
-                replaced_segments = self
-                    .fully_replaced_segments(
+                replacements = self
+                    .plan_segment_replacements(
                         &segment_meta,
                         keep_new::IncomingCoverage::ByEntity(segment_cov),
                         segment_cov.intersection_cardinality(&table_cov),
@@ -991,8 +991,8 @@ impl TimeSeriesTable {
             let overlap = segment_cov.intersect(&table_cov);
             let overlap_count = overlap.cardinality();
             if existing_rows == ExistingRows::KeepNew {
-                replaced_segments = self
-                    .fully_replaced_segments(
+                replacements = self
+                    .plan_segment_replacements(
                         &segment_meta,
                         keep_new::IncomingCoverage::Global(segment_cov),
                         u128::from(overlap_count),
@@ -1055,58 +1055,39 @@ impl TimeSeriesTable {
             .map_err(CoverageSidecarError::from)
             .map_err(AppendError::from)?;
 
+        replacements
+            .sidecars
+            .push((seg_cov_path.clone(), seg_cov_bytes));
+        replacements
+            .sidecars
+            .push((snapshot_path.clone(), new_snap_cov_bytes));
         let mut created_sidecars = Vec::new();
-        let mut segment_sidecar_guard = storage::FileCleanupGuard::new_disarmed(
-            self.location().as_ref(),
-            Path::new(&seg_cov_path),
-        )
-        .map_err(AppendError::from)?;
-        if let Err(source) = write_coverage_sidecar_new_bytes(
-            self.location(),
-            Path::new(&seg_cov_path),
-            &seg_cov_bytes,
-        )
-        .await
-        {
-            if source.storage_cleanup_failed() {
-                created_sidecars.push(seg_cov_path.clone());
+        let mut sidecar_guards = Vec::<storage::FileCleanupGuard>::new();
+        for (path, bytes) in replacements.sidecars {
+            let mut guard = storage::FileCleanupGuard::new_disarmed(
+                self.location().as_ref(),
+                Path::new(&path),
+            )?;
+            if let Err(source) =
+                write_coverage_sidecar_new_bytes(self.location(), Path::new(&path), &bytes).await
+            {
+                if source.storage_cleanup_failed() {
+                    created_sidecars.push(path);
+                }
+                let cleanup_started = Instant::now();
+                let error = self
+                    .rollback_created_artifacts(&created_sidecars, source.into())
+                    .await;
+                telemetry.record_cleanup(cleanup_started, &error);
+                for guard in &mut sidecar_guards {
+                    guard.disarm();
+                }
+                return Err(error);
             }
-            let cleanup_started = Instant::now();
-            let error = self
-                .rollback_created_artifacts(&created_sidecars, AppendError::from(source))
-                .await;
-            telemetry.record_cleanup(cleanup_started, &error);
-            return Err(error);
+            guard.arm();
+            sidecar_guards.push(guard);
+            created_sidecars.push(path);
         }
-        segment_sidecar_guard.arm();
-        created_sidecars.push(seg_cov_path.clone());
-
-        let mut snapshot_sidecar_guard = storage::FileCleanupGuard::new_disarmed(
-            self.location().as_ref(),
-            Path::new(&snapshot_path),
-        )
-        .map_err(AppendError::from)?;
-        if let Err(source) = write_coverage_sidecar_new_bytes(
-            self.location(),
-            Path::new(&snapshot_path),
-            &new_snap_cov_bytes,
-        )
-        .await
-        {
-            if source.storage_cleanup_failed() {
-                created_sidecars.push(snapshot_path.clone());
-            }
-            let error = AppendError::from(source);
-            let cleanup_started = Instant::now();
-            let error = self
-                .rollback_created_artifacts(&created_sidecars, error)
-                .await;
-            telemetry.record_cleanup(cleanup_started, &error);
-            segment_sidecar_guard.disarm();
-            return Err(error);
-        }
-        snapshot_sidecar_guard.arm();
-        created_sidecars.push(snapshot_path.clone());
         telemetry.complete_phase();
 
         // 7) Build actions and atomically publish the commit.
@@ -1114,12 +1095,28 @@ impl TimeSeriesTable {
         segment_meta.entity_layout = entity_layout;
 
         let mut actions = Vec::new();
+        let feature = crate::metadata::protocol::DELETION_VECTORS_FEATURE;
+        let table_meta = &self.state.table_meta;
+        if !replacements.masked.is_empty()
+            && !(table_meta.required_reader_features().contains(feature)
+                && table_meta.required_writer_features().contains(feature))
+        {
+            let meta = maybe_updated_meta.get_or_insert_with(|| self.state.table_meta.clone());
+            meta.required_reader_features.insert(feature.into());
+            meta.required_writer_features.insert(feature.into());
+        }
         if let Some(updated_meta) = maybe_updated_meta.clone() {
             actions.push(LogAction::UpdateTableMeta(updated_meta));
         }
 
-        for path in &replaced_segments {
+        for path in &replacements.removed {
             actions.push(LogAction::RemoveSegment { path: path.clone() });
+        }
+        for masked in &replacements.masked {
+            actions.push(LogAction::RemoveSegment {
+                path: masked.path.clone(),
+            });
+            actions.push(LogAction::AddSegment(masked.clone()));
         }
         actions.push(LogAction::AddSegment(segment_meta.clone()));
         actions.push(LogAction::UpdateTableCoverage {
@@ -1137,8 +1134,9 @@ impl TimeSeriesTable {
                 segment.commit_metadata.clone(),
                 || {
                     segment.data_guard.disarm();
-                    segment_sidecar_guard.disarm();
-                    snapshot_sidecar_guard.disarm();
+                    for guard in &mut sidecar_guards {
+                        guard.disarm();
+                    }
                 },
             )
             .await
@@ -1157,8 +1155,9 @@ impl TimeSeriesTable {
                     .rollback_created_artifacts(&created_sidecars, error)
                     .await;
                 telemetry.record_cleanup(cleanup_started, &error);
-                segment_sidecar_guard.disarm();
-                snapshot_sidecar_guard.disarm();
+                for guard in &mut sidecar_guards {
+                    guard.disarm();
+                }
                 return Err(error);
             }
         };
@@ -1182,8 +1181,11 @@ impl TimeSeriesTable {
             self.state.table_meta = updated_meta
         }
 
-        for path in replaced_segments {
+        for path in replacements.removed {
             self.state.segments.remove(&path);
+        }
+        for masked in replacements.masked {
+            self.state.segments.insert(masked.path.clone(), masked);
         }
         self.state
             .segments
@@ -1335,13 +1337,12 @@ impl TimeSeriesTable {
             .context(crate::table::error::AppendSnafu)
     }
 
-    /// Write incoming rows, replacing whole segments whose keys are all supplied.
+    /// Append rows, replacing stored keys by complete entity identity and index interval.
     ///
-    /// Keys combine the complete entity identity with the ordered-index interval.
-    /// The input must have unique keys and a non-null index. If any affected old
-    /// segment also contains rows without a replacement, the entire append fails
-    /// with [`AppendError::PartialSegmentReplacement`]. An unaffected segment
-    /// stays live. All replacements and additions publish in one table version.
+    /// Input keys must be unique and the ordered index non-null. Fully covered
+    /// segments are retired. For partial overlaps, a snapshot-bound deletion
+    /// vector hides replaced physical rows in the original Parquet file.
+    /// Live coverage, deletion vectors and the incoming segment publish together.
     /// As with [`Self::append`], compatible concurrent appends can be retried. A
     /// retry reevaluates replacements against the new snapshot. Use zero commit
     /// retries to require the original version.
@@ -4295,7 +4296,11 @@ mod tests {
 
     fn coverage_files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
         let mut files = BTreeMap::new();
-        for rel_dir in [SEGMENT_COVERAGE_DIR, TABLE_SNAPSHOT_DIR] {
+        for rel_dir in [
+            SEGMENT_COVERAGE_DIR,
+            TABLE_SNAPSHOT_DIR,
+            crate::formats::parquet::deletion_vector::DIRECTORY,
+        ] {
             let dir = root.join(rel_dir);
             if !dir.exists() {
                 continue;

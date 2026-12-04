@@ -74,30 +74,91 @@ async fn keep_new_publishes_replacements_and_new_keys_in_one_commit() -> TestRes
 }
 
 #[tokio::test]
-async fn keep_new_rejects_partial_global_segment_without_leaving_artifacts() -> TestResult {
+async fn partial_replacements_accumulate_physical_positions_and_preserve_snapshots() -> TestResult {
     let temp = TempDir::new()?;
     let location = TableLocation::local(temp.path());
     let mut table = TimeSeriesTable::create(location.clone(), timestamp_only_meta()).await?;
+    let old = table
+        .append(
+            AppendRequest::new(timestamp_only_batch_with_millis([
+                120_000, 0, 60_000, 180_000,
+            ])?)
+            .max_rows_per_row_group(1),
+        )
+        .await?;
+    let original = table.clone();
+    let parquet = temp.path().join(&old.segment_path);
+    let bytes = std::fs::read(&parquet)?;
     table
-        .append_keep_new(timestamp_only_batch_with_millis([0])?)
+        .append_keep_new(timestamp_only_batch_with_millis([1])?)
         .await?;
-    let partial = table
-        .append(timestamp_only_batch_with_millis([60_000, 120_000])?)
+    let first_replace = table.clone();
+    table
+        .append_keep_new(timestamp_only_batch_with_millis([60_001, 2])?)
         .await?;
-    let original = table.state().clone();
-    let data = data_files(temp.path())?;
-    let coverage = coverage_files(temp.path())?;
-    let error = table
-        .append_keep_new(timestamp_only_batch_with_millis([1, 60_001, 180_000])?)
-        .await
-        .unwrap_err();
-    assert!(matches!(error, TableError::Append {
-        source: AppendError::PartialSegmentReplacement { segment_path, matched_rows: 1, segment_rows: 2 }
-    } if segment_path == partial.segment_path));
-    assert_eq!(table.state(), &original);
-    assert_eq!(TimeSeriesTable::open(location).await?.state(), &original);
-    assert_eq!(data_files(temp.path())?, data);
-    assert_eq!(coverage_files(temp.path())?, coverage);
+    let reopened = TimeSeriesTable::open(location.clone()).await?;
+    assert_eq!(table.state(), reopened.state());
+    assert_eq!(std::fs::read(parquet)?, bytes);
+    for (handle, expected) in [
+        (&original, vec![0, 60_000, 120_000, 180_000]),
+        (&first_replace, vec![1, 60_000, 120_000, 180_000]),
+        (&reopened, vec![2, 60_001, 120_000, 180_000]),
+    ] {
+        let stream = handle
+            .scan_range(
+                chrono::DateTime::from_timestamp_millis(0).unwrap(),
+                chrono::DateTime::from_timestamp_millis(240_000).unwrap(),
+            )
+            .await?;
+        let mut values = Vec::new();
+        for batch in stream.try_collect::<Vec<_>>().await? {
+            let times = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .unwrap();
+            values.extend_from_slice(times.values());
+        }
+        values.sort_unstable();
+        assert_eq!(values, expected);
+    }
+    let masked = &table.state().segments[&old.segment_path];
+    assert_eq!(masked.row_count, 2);
+    let deleted = masked
+        .deletion_vector
+        .as_ref()
+        .unwrap()
+        .read(&location, 2)
+        .await?;
+    assert_eq!(deleted.present().iter().collect::<Vec<_>>(), vec![1, 2]);
+    let vacuum = reopened
+        .vacuum(chrono::Utc::now(), crate::VacuumMode::Apply)
+        .await?;
+    for snapshot in [&first_replace, &reopened] {
+        let vector = snapshot.state().segments[&old.segment_path]
+            .deletion_vector
+            .as_ref()
+            .unwrap();
+        assert!(
+            vacuum
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.path == vector.path
+                    && matches!(
+                        artifact.reason,
+                        crate::VacuumArtifactReason::ReferencedByCommit { .. }
+                    ))
+        );
+    }
+    let legacy_open = crate::metadata::protocol::TEST_READER_FEATURES
+        .scope(&[], TimeSeriesTable::open(location))
+        .await;
+    assert!(
+        legacy_open
+            .unwrap_err()
+            .to_string()
+            .contains("deletion_vectors")
+    );
     Ok(())
 }
 
@@ -142,18 +203,25 @@ async fn keep_new_cannot_replace_a_different_entity_in_the_same_interval() -> Te
         ])?)
         .await?;
     let incoming = composite_entity_batch(&[(1, "A", "X", 10.0), (1, "A", "Z", 20.0)])?;
-    assert!(matches!(
-        table.append_keep_new(incoming).await,
-        Err(TableError::Append {
-            source: AppendError::PartialSegmentReplacement {
-                matched_rows: 1,
-                segment_rows: 2,
-                ..
-            }
-        })
-    ));
-    assert_eq!(table.current_version().await?, old.committed_version);
-    assert!(table.state().segments.contains_key(&old.segment_path));
+    table.append_keep_new(incoming).await?;
+    let masked = &table.state().segments[&old.segment_path];
+    assert_eq!(masked.row_count, 1);
+    assert_eq!(
+        masked
+            .deletion_vector
+            .as_ref()
+            .unwrap()
+            .read(table.location(), 1)
+            .await?
+            .present()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+    assert!(
+        matches!(&masked.entity_layout, SegmentEntityLayout::Single(identity)
+            if identity.components() == [EntityValue::from("A"), EntityValue::from("Y")])
+    );
     Ok(())
 }
 
@@ -191,16 +259,186 @@ async fn keep_new_rejects_missing_input_keys_and_preserves_old_rows_without_keys
         source: AppendError::GeneratedSegmentCoverage { source, .. }
     }) if matches!(*source, SegmentCoverageError::DuplicateIndexInterval { .. }))
     );
+    assert_eq!(table.state(), &old);
+    table.append_keep_new(batch.slice(0, 1)).await?;
+    let path = old.segments.keys().next().unwrap();
+    let masked = &table.state().segments[path];
+    assert_eq!(masked.row_count, 1);
+    assert_eq!(
+        masked
+            .deletion_vector
+            .as_ref()
+            .unwrap()
+            .read(table.location(), 1)
+            .await?
+            .present()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+    Ok(())
+}
+
+#[cfg(feature = "datafusion")]
+#[tokio::test]
+async fn sql_updates_and_optimize_respect_deletion_vectors() -> TestResult {
+    use crate::datafusion::TsTableProvider;
+    use datafusion::prelude::SessionContext;
+    let temp = TempDir::new()?;
+    let mut index = timestamp_only_index();
+    index.entity_columns = vec!["symbol".into(), "venue".into()];
+    let mut table = TimeSeriesTable::create(
+        TableLocation::local(temp.path()),
+        TableMeta::new_time_series(index),
+    )
+    .await?;
+    let old = composite_entity_batch(&[
+        (0, "A", "X", 1.0),
+        (60_000, "A", "X", 2.0),
+        (0, "B", "Y", 3.0),
+    ])?;
+    let original = table
+        .append(AppendRequest::new(old).max_rows_per_row_group(1))
+        .await?;
+    let ctx = SessionContext::new();
+    ctx.register_table(
+        "prices",
+        Arc::new(TsTableProvider::try_new(Arc::new(table.clone()))?),
+    )?;
+    table
+        .append_keep_new(composite_entity_batch(&[(0, "A", "X", 10.0)])?)
+        .await?;
+    for sql in [
+        "SELECT price FROM prices ORDER BY price",
+        "SELECT price FROM prices WHERE symbol IN ('A','B') AND price > 0 ORDER BY price LIMIT 3",
+    ] {
+        let rows = ctx.sql(sql).await?.collect().await?;
+        let prices = rows
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(prices, [2.0, 3.0, 10.0]);
+    }
+    let counts = ctx
+        .sql("SELECT count(*) FROM prices")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(
+        counts[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        3
+    );
+    let update = composite_entity_batch(&[(60_000, "A", "X", 22.0)])?;
+    table
+        .update_rows(
+            RecordBatchIterator::new([Ok(update.clone())], update.schema()),
+            vec!["price".into()],
+            table.state().version,
+        )
+        .await?;
+    assert!(!table.state().segments.contains_key(&original.segment_path));
+    table
+        .append_keep_new(composite_entity_batch(&[(60_000, "A", "X", 222.0)])?)
+        .await?;
+    let mixed = composite_entity_batch(&[
+        (120_000, "A", "X", 5.0),
+        (180_000, "B", "Y", 6.0),
+        (240_000, "C", "Z", 7.0),
+    ])?;
+    let mixed_report = table.append(mixed).await?;
+    table
+        .append_keep_new(composite_entity_batch(&[(240_000, "C", "Z", 77.0)])?)
+        .await?;
+    assert!(
+        table.state().segments[&mixed_report.segment_path]
+            .deletion_vector
+            .is_some()
+    );
+    table.optimize().await?;
+    assert!(
+        !table
+            .state()
+            .segments
+            .contains_key(&mixed_report.segment_path)
+    );
+    let rows = ctx
+        .sql("SELECT price FROM prices ORDER BY price")
+        .await?
+        .collect()
+        .await?;
+    let prices = rows
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(prices, [3.0, 5.0, 6.0, 10.0, 77.0, 222.0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn masked_append_conflict_cleans_sidecars_and_corrupt_masks_fail_closed() -> TestResult {
+    let temp = TempDir::new()?;
+    let location = TableLocation::local(temp.path());
+    let mut table = TimeSeriesTable::create(location.clone(), timestamp_only_meta()).await?;
+    let original = table.append(timestamp_only_batch(3)?).await?;
+    let mut stale = table.clone();
+    table
+        .append(timestamp_only_batch_with_millis([180_000])?)
+        .await?;
+    let files = coverage_files(temp.path())?;
+    let data = data_files(temp.path())?;
+    let batch = timestamp_only_batch_with_millis([1])?;
     assert!(matches!(
-        table.append_keep_new(batch.slice(0, 1)).await,
+        stale
+            .append_keep_new(AppendRequest::new(batch.clone()).commit_retries(0))
+            .await,
         Err(TableError::Append {
-            source: AppendError::PartialSegmentReplacement {
-                matched_rows: 1,
-                segment_rows: 2,
-                ..
+            source: AppendError::Commit {
+                source: CommitError::Conflict { .. }
             }
         })
     ));
-    assert_eq!(table.state(), &old);
+    assert_eq!(coverage_files(temp.path())?, files);
+    assert_eq!(data_files(temp.path())?, data);
+    table.append_keep_new(batch).await?;
+    let vector = table.state().segments[&original.segment_path]
+        .deletion_vector
+        .as_ref()
+        .unwrap();
+    std::fs::write(temp.path().join(&vector.path), b"bad mask")?;
+    let reopened = TimeSeriesTable::open(location).await?;
+    let scan = reopened
+        .scan_range(
+            chrono::DateTime::from_timestamp_millis(0).unwrap(),
+            chrono::DateTime::from_timestamp_millis(240_000).unwrap(),
+        )
+        .await?;
+    assert!(
+        scan.try_collect::<Vec<_>>()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("checksum mismatch")
+    );
     Ok(())
 }

@@ -626,6 +626,7 @@ pub(crate) async fn segment_meta_from_parquet(
     })?;
 
     let meta_out = SegmentMeta {
+        deletion_vector: None,
         path: path_str,
         format: FileFormat::Parquet,
         // Entity-aware append replaces this after deriving exact coverage.

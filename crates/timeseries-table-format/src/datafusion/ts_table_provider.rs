@@ -469,6 +469,18 @@ impl TableProvider for TsTableProvider {
                 version: None,
             });
 
+            let pf = match seg
+                .visible_row_selection(self.table.location())
+                .await
+                .map_err(df_external)?
+            {
+                Some(selection) => pf.with_extension(
+                    datafusion::datasource::physical_plan::parquet::ParquetRowSelection::new(
+                        selection,
+                    ),
+                ),
+                None => pf,
+            };
             builder = builder.with_file(pf);
         }
 

@@ -254,7 +254,15 @@ fn validate_publication_plan(
     let live: HashSet<_> = state
         .segments
         .values()
-        .flat_map(|s| std::iter::once(s.path.as_str()).chain(s.coverage_path.as_deref()))
+        .flat_map(|s| {
+            std::iter::once(s.path.as_str())
+                .chain(s.coverage_path.as_deref())
+                .chain(
+                    s.deletion_vector
+                        .as_ref()
+                        .map(|vector| vector.path.as_str()),
+                )
+        })
         .chain(
             state
                 .table_coverage

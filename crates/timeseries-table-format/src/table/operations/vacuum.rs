@@ -322,7 +322,9 @@ fn artifact_kind(path: &str) -> ArtifactKind {
     }
     let path = Path::new(path);
     let extension = path.extension().and_then(|extension| extension.to_str());
-    if (path.starts_with(SEGMENT_COVERAGE_DIR) || path.starts_with(TABLE_SNAPSHOT_DIR))
+    if (path.starts_with(SEGMENT_COVERAGE_DIR)
+        || path.starts_with(TABLE_SNAPSHOT_DIR)
+        || path.starts_with(crate::formats::parquet::deletion_vector::DIRECTORY))
         && extension == Some(COVERAGE_EXT)
     {
         ArtifactKind::Coverage
@@ -349,6 +351,9 @@ async fn retained_paths(
         .replay_table_state(|version, action| match action {
             LogAction::AddSegment(segment) => {
                 paths.entry(segment.path.clone()).or_insert(version);
+                if let Some(vector) = &segment.deletion_vector {
+                    paths.entry(vector.path.clone()).or_insert(version);
+                }
                 if let Some(path) = &segment.coverage_path {
                     paths.entry(path.clone()).or_insert(version);
                 }
@@ -662,6 +667,7 @@ mod tests {
         coverage_path: &str,
     ) -> Result<SegmentMeta, Box<dyn std::error::Error>> {
         Ok(SegmentMeta {
+            deletion_vector: None,
             path: path.to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::Single(EntityIdentity::try_new(vec!["A".into()])?),

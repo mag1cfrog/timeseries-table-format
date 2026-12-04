@@ -277,13 +277,14 @@ async fn cleanup_created(location: &TableLocation, created_paths: &[String]) -> 
 
 async fn stage_identity_data(
     location: &TableLocation,
-    source_path: &str,
+    source: &SegmentMeta,
     index: &IndexSpec,
     identity: &EntityIdentity,
     output_path: &str,
     created_paths: &mut Vec<String>,
     alignment: Option<&BatchSchemaAlignment>,
 ) -> Result<(u64, u64), EntityRewriteError> {
+    let source_path = source.path.as_str();
     let source_rel = Path::new(source_path);
     let mut metadata_file = open_parquet_reader(location.as_ref(), source_rel)
         .await
@@ -313,7 +314,16 @@ async fn stage_identity_data(
     let source_file = open_parquet_reader(location.as_ref(), source_rel)
         .await
         .map_err(|source| EntityRewriteError::Storage { source })?;
-    let mut reader = ParquetRecordBatchStreamBuilder::new_with_metadata(source_file, metadata)
+    let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(source_file, metadata);
+    let builder = match source
+        .visible_row_selection(location)
+        .await
+        .map_err(|source| EntityRewriteError::CoverageSidecar { source })?
+    {
+        Some(selection) => builder.with_row_selection(selection),
+        None => builder,
+    };
+    let mut reader = builder
         .with_batch_size(INSPECTION_BATCH_SIZE)
         .build()
         .map_err(|source| EntityRewriteError::Parquet {
@@ -508,7 +518,11 @@ async fn prepare_rewrite_source(
         .is_none_or(|expected| actual_meta.file_size == Some(expected));
     if actual_meta.index_min != source.index_min
         || actual_meta.index_max != source.index_max
-        || actual_meta.row_count != source.row_count
+        || actual_meta.row_count
+            != source
+                .deletion_vector
+                .as_ref()
+                .map_or(source.row_count, |v| v.physical_row_count)
         || !file_size_matches
     {
         return Err(invalid_input(format!(
@@ -540,9 +554,18 @@ async fn prepare_rewrite_source(
         }
     }
 
-    let actual_coverage = compute_segment_entity_coverage(location, Path::new(&source.path), index)
+    let selection = source
+        .visible_row_selection(location)
         .await
-        .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
+        .map_err(|source| EntityRewriteError::CoverageSidecar { source })?;
+    let actual_coverage = super::entity_coverage::compute_selected_entity_coverage(
+        location,
+        Path::new(&source.path),
+        index,
+        selection,
+    )
+    .await
+    .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
     if actual_coverage != committed_coverage {
         return Err(invalid_input(
             "committed source coverage does not match the source Parquet rows",
@@ -574,7 +597,7 @@ async fn rewrite_inner(
         let data_path = format!("{ENTITY_REWRITE_DATA_DIR}/{attempt_id}/{ordinal:010}.parquet");
         let (identity_rows_read, identity_rows_written) = stage_identity_data(
             location,
-            &source.path,
+            source,
             index,
             identity,
             &data_path,

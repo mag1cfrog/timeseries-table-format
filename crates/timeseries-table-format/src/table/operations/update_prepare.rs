@@ -811,6 +811,14 @@ async fn stage(
                 MAX_PROJECTED_ROW_GROUP_BYTES,
             )?;
         }
+        let builder = match segment
+            .visible_row_selection(&TableLocation::local(root))
+            .await
+            .map_err(|error| invalid(error.to_string()))?
+        {
+            Some(selection) => builder.with_row_selection(selection),
+            None => builder,
+        };
         let reader = builder
             .with_projection(mask)
             .with_batch_size(1)

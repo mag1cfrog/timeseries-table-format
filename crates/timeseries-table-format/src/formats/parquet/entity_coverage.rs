@@ -282,6 +282,15 @@ pub async fn compute_segment_entity_coverage(
     rel_path: &Path,
     index: &IndexSpec,
 ) -> Result<EntityCoverage, SegmentCoverageError> {
+    compute_selected_entity_coverage(location, rel_path, index, None).await
+}
+
+pub(super) async fn compute_selected_entity_coverage(
+    location: &TableLocation,
+    rel_path: &Path,
+    index: &IndexSpec,
+    selection: Option<parquet::arrow::arrow_reader::RowSelection>,
+) -> Result<EntityCoverage, SegmentCoverageError> {
     if index.entity_columns.is_empty() {
         return Ok(EntityCoverage::empty());
     }
@@ -344,6 +353,19 @@ pub async fn compute_segment_entity_coverage(
     }
     projected_roots.push(parquet_schema.get_column_root_idx(validated_index.leaf_index));
     let mask = ProjectionMask::roots(parquet_schema, projected_roots);
+    if let Some(selection) = selection {
+        let stream = ParquetRecordBatchStreamBuilder::new_with_metadata(file, metadata)
+            .with_projection(mask)
+            .with_row_selection(selection)
+            .with_batch_size(INSPECTION_BATCH_SIZE)
+            .build()
+            .map_err(|source| SegmentCoverageError::ParquetRead {
+                path: path.clone(),
+                source,
+                backtrace: Backtrace::capture(),
+            })?;
+        return compute_entity_coverage_from_stream(stream, &path, index).await;
+    }
     drop(file);
 
     let row_groups = metadata.metadata().num_row_groups();

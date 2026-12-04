@@ -187,17 +187,19 @@ pub enum AppendError {
         example_index_interval: Box<IndexInterval>,
     },
 
-    /// A keep-new append would replace only part of a live segment.
-    #[snafu(display(
-        "Cannot replace {segment_path}: incoming keys cover {matched_rows} of {segment_rows} rows"
-    ))]
-    PartialSegmentReplacement {
-        /// Existing segment that also has rows to retain.
-        segment_path: String,
-        /// Number of old keys supplied by the input.
-        matched_rows: u128,
-        /// Physical rows in the existing segment, including rows without keys.
-        segment_rows: u64,
+    /// Scanning the existing segment's projected keys failed.
+    #[snafu(display("Reading replacement keys from {path}: {source}"))]
+    ReadReplacementKeys {
+        /// Existing segment path.
+        path: String,
+        /// Parquet decoding error.
+        source: parquet::errors::ParquetError,
+    },
+    /// Physical rows disagree with the coverage used to plan replacement.
+    #[snafu(display("Replacement keys or row count differ from committed metadata for {path}"))]
+    ReplacementKeysMismatch {
+        /// Inconsistent existing segment.
+        path: String,
     },
 
     /// A keep-new input row has no usable ordered index.
