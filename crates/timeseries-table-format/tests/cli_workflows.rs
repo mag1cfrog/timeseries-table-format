@@ -820,6 +820,20 @@ fn cli_compact_merges_files_and_skips_files_over_target()
             &source.to_string_lossy(),
         ])?);
     }
+    let small_target = run_cli(&[
+        "compact",
+        "--table",
+        &table,
+        "--target-file-size-bytes",
+        "1",
+    ])?;
+    assert_cli_success(&small_target);
+    assert_eq!(
+        String::from_utf8(small_target.stdout)?,
+        "starting_version: 3\ncommitted_version: 3\nsource_segments_replaced: 0\nreplacement_segments_written: 0\nno_op: true\n"
+    );
+    assert_eq!(open_table_blocking(&root)?.state().segments.len(), 2);
+
     let merged = run_cli(&["compact", "--table", &table])?;
     assert_cli_success(&merged);
     assert_eq!(
@@ -838,14 +852,6 @@ fn cli_compact_merges_files_and_skips_files_over_target()
     ])?;
     assert!(!invalid.status.success());
     assert!(String::from_utf8(invalid.stderr)?.contains("--target-file-size-bytes"));
-    let small_target = run_cli(&[
-        "compact",
-        "--table",
-        &table,
-        "--target-file-size-bytes",
-        "1",
-    ])?;
-    assert_cli_success(&small_target);
     let reopened = open_table_blocking(&root)?;
     assert_eq!(reopened.state().version, 4);
     assert_eq!(reopened.state().segments.len(), 1);

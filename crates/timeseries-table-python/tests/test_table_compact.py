@@ -25,6 +25,13 @@ def test_compact_reports_merge_and_no_op(table, tmp_path):
             pa.table({"tick": [tick, tick + 1], "symbol": ["A", "A"]}).to_reader()
         )
     stale = ttf.TimeSeriesTable.open(root)
+    skipped = table.compact(target_file_size_bytes=1)
+    assert skipped.no_op
+    assert (skipped.starting_version, skipped.committed_version) == (3, 3)
+    assert (skipped.source_segments_replaced, skipped.replacement_segments_written) == (
+        0,
+        0,
+    )
     report = table.compact()
     assert isinstance(report, ttf.CompactReport)
     assert (report.starting_version, report.committed_version) == (3, 4)
@@ -40,7 +47,6 @@ def test_compact_reports_merge_and_no_op(table, tmp_path):
     assert (exc.value.expected, exc.value.found, exc.value.table_root) == (3, 4, root)
     assert table.compact().no_op
     assert table.version() == 4
-    assert table.compact(target_file_size_bytes=1).no_op
     assert ttf.TimeSeriesTable.open(root).version() == 4
 
 
