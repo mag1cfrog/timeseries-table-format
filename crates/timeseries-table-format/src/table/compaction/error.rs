@@ -19,6 +19,20 @@ pub enum CompactError {
         /// Invariant that failed.
         reason: &'static str,
     },
+    /// A source Parquet footer disagrees with the committed segment metadata.
+    #[snafu(display(
+        "Compaction source {path} differs from snapshot for {field}: expected {expected}, found {found}"
+    ))]
+    SourceMetadataMismatch {
+        /// Table-relative path of the source segment.
+        path: String,
+        /// First differing metadata field.
+        field: &'static str,
+        /// Value in the committed snapshot.
+        expected: String,
+        /// Value observed in storage.
+        found: String,
+    },
     /// Segment bounds could not be ordered for planning.
     #[snafu(context(false), display("Compaction planning failed: {source}"))]
     Plan {

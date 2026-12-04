@@ -252,6 +252,47 @@ fn row_at_byte(offsets: &[(u64, u64)], local: u128, file_bytes: u64, rows: u64) 
         + (u128::from(byte - lo) * u128::from(finish - start)).div_ceil(u128::from(hi - lo))
 }
 
+fn validate_source_metadata(
+    expected: &SegmentMeta,
+    found: &SegmentMeta,
+) -> Result<(), CompactError> {
+    let (field, expected_value, found_value) = if expected.row_count != found.row_count {
+        (
+            "row_count",
+            expected.row_count.to_string(),
+            found.row_count.to_string(),
+        )
+    } else if expected.index_min != found.index_min {
+        (
+            "index_min",
+            expected.index_min.to_string(),
+            found.index_min.to_string(),
+        )
+    } else if expected.index_max != found.index_max {
+        (
+            "index_max",
+            expected.index_max.to_string(),
+            found.index_max.to_string(),
+        )
+    } else if expected.file_size != found.file_size {
+        let display_size =
+            |size: Option<u64>| size.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+        (
+            "file_size",
+            display_size(expected.file_size),
+            display_size(found.file_size),
+        )
+    } else {
+        return Ok(());
+    };
+    Err(CompactError::SourceMetadataMismatch {
+        path: expected.path.clone(),
+        field,
+        expected: expected_value,
+        found: found_value,
+    })
+}
+
 async fn stage_group(
     table: &TimeSeriesTable,
     group: &CompactionGroup<'_>,
@@ -289,13 +330,7 @@ async fn stage_group(
         let source_path = Path::new(&source.path);
         storage::ensure_canonical_relative_storage_path(&source.path)?;
         let (actual, _) = segment_meta_from_parquet(location, source_path, index).await?;
-        if actual.row_count != source.row_count
-            || actual.index_min != source.index_min
-            || actual.index_max != source.index_max
-            || actual.file_size != source.file_size
-        {
-            return Err(invalid("source Parquet metadata differs from snapshot"));
-        }
+        validate_source_metadata(source, &actual)?;
         let reader = storage::open_parquet_reader(location.as_ref(), source_path).await?;
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
         validate_file_metadata(&schema, builder.schema())?;
