@@ -44,6 +44,48 @@ def test_compact_reports_merge_and_no_op(table, tmp_path):
     assert ttf.TimeSeriesTable.open(root).version() == 4
 
 
+def test_compact_without_entity_columns_preserves_rows_and_global_coverage(tmp_path):
+    root = tmp_path / "global"
+    table = ttf.TimeSeriesTable.create(
+        table_root=str(root),
+        index_column="tick",
+        index_type="int64",
+        index_granularity=10,
+    )
+    for ticks, values in [([0, None], ["first", "null"]), ([20], ["last"])]:
+        table.append(pa.table({"tick": ticks, "value": values}).to_reader())
+
+    report = table.compact()
+    assert (report.source_segments_replaced, report.replacement_segments_written) == (
+        2,
+        1,
+    )
+    assert (report.starting_version, report.committed_version) == (3, 4)
+    reopened = ttf.TimeSeriesTable.open(str(root))
+    assert reopened.compact().no_op
+    session = ttf.Session()
+    session.register_tstable("series", str(root))
+    assert session.sql("SELECT * FROM series ORDER BY tick NULLS LAST").to_pydict() == {
+        "tick": [0, 20, None],
+        "value": ["first", "last", "null"],
+    }
+
+    # Force the next append to reconstruct coverage from the merged segment.
+    snapshots = list((root / "_coverage/table").rglob("*.roar"))
+    assert snapshots
+    for path in snapshots:
+        path.unlink()
+    with pytest.raises(ttf.IndexIntervalOverlapError) as error:
+        reopened.append(pa.table({"tick": [29], "value": ["overlap"]}).to_reader())
+    assert error.value.example_identity is None
+    assert (
+        reopened.append(
+            pa.table({"tick": [10], "value": ["gap"]}).to_reader()
+        ).committed_version
+        == 5
+    )
+
+
 def test_compact_keeps_a_merge_that_expands_on_reencoding(table, tmp_path):
     rng = random.Random(42)
     for start in (0, 1000):

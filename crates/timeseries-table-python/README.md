@@ -16,7 +16,7 @@ DataFusion SQL. Query results are returned as `pyarrow.Table` objects.
 - Timestamp, Int64, or UInt64 ordered indexes
 - Per-entity index-interval uniqueness within and across appends
 - Local table roots with managed metadata and table-relative Parquet segment paths
-- Compaction of single-entity segments through `table.compact()`
+- Small-file compaction through `table.compact()`, including on tables without entity columns
 - Dry-run and apply vacuum modes for expired unreferenced table-managed files
 - DataFusion SQL over managed tables and standalone Parquet data
 - Materialized and streaming Arrow result APIs

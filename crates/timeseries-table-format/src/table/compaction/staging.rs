@@ -13,17 +13,19 @@ use super::{CompactError, CompactionGroup};
 use crate::{
     batch_schema::{BatchSchemaAlignment, MissingColumnPolicy},
     coverage::{
-        EntityCoverage, EntityIdentity,
+        Coverage, EntityIdentity,
         io::{
-            CoverageSidecarError, read_entity_coverage_sidecar, write_coverage_sidecar_new_bytes,
+            CoverageSidecarError, read_coverage_sidecar, read_entity_coverage_sidecar,
+            write_coverage_sidecar_new_bytes,
         },
         layout::{
-            coverage_file_id_for_attempt, segment_coverage_key, segment_entity_coverage_id_v1,
+            coverage_file_id_for_attempt, segment_coverage_id_v2, segment_coverage_key,
+            segment_entity_coverage_id_v1,
         },
-        serde::entity_coverage_to_bytes,
+        serde::{coverage_to_bytes, entity_coverage_to_bytes},
     },
     formats::parquet::{
-        INSPECTION_BATCH_SIZE, compute_segment_entity_coverage,
+        INSPECTION_BATCH_SIZE, compute_segment_coverage, compute_segment_entity_coverage,
         segment_meta::segment_meta_from_parquet,
     },
     metadata::{
@@ -105,8 +107,10 @@ async fn stage_groups<'a>(
         let Some(first) = group.inputs.first() else {
             return Err(invalid("empty input group"));
         };
-        let SegmentEntityLayout::Single(identity) = &first.entity_layout else {
-            return Err(invalid("expected a single entity"));
+        let identity = match &first.entity_layout {
+            SegmentEntityLayout::Single(identity) => Some(identity),
+            SegmentEntityLayout::NotApplicable => None,
+            SegmentEntityLayout::Mixed => return Err(invalid("cannot compact a mixed segment")),
         };
         if group.inputs.len() < 2 {
             return Err(invalid("a merge needs at least two inputs"));
@@ -138,10 +142,10 @@ async fn stage_groups<'a>(
 async fn input_totals(
     table: &TimeSeriesTable,
     group: &CompactionGroup<'_>,
-    identity: &EntityIdentity,
-) -> Result<(EntityCoverage, u64), CompactError> {
+    identity: Option<&EntityIdentity>,
+) -> Result<(Coverage, u64), CompactError> {
     let location = table.location();
-    let mut expected = EntityCoverage::empty();
+    let mut expected = Coverage::empty();
     let mut rows = 0u64;
     for &source in &group.inputs {
         let sidecar = source
@@ -149,19 +153,30 @@ async fn input_totals(
             .as_deref()
             .ok_or(invalid("source has no coverage sidecar"))?;
         storage::ensure_canonical_relative_storage_path(sidecar)?;
-        let coverage = read_entity_coverage_sidecar(location, Path::new(sidecar)).await?;
-        if coverage.identity_count() != 1
-            || coverage.get(identity).is_none_or(|c| c.is_empty())
-            || expected.intersection_cardinality(&coverage) != 0
-        {
-            return Err(invalid("unexpected or overlapping source coverage"));
+        if let Some(identity) = identity {
+            let coverage = read_entity_coverage_sidecar(location, Path::new(sidecar)).await?;
+            let intervals = coverage
+                .get(identity)
+                .filter(|_| coverage.identity_count() == 1)
+                .ok_or(invalid("unexpected source entity"))?;
+            add_source_coverage(&mut expected, intervals)?;
+        } else {
+            let coverage = read_coverage_sidecar(location, Path::new(sidecar)).await?;
+            add_source_coverage(&mut expected, &coverage)?;
         }
-        expected.union_inplace(&coverage);
         rows = rows
             .checked_add(source.row_count)
             .ok_or(invalid("input row count overflow"))?;
     }
     Ok((expected, rows))
+}
+
+fn add_source_coverage(expected: &mut Coverage, source: &Coverage) -> Result<(), CompactError> {
+    if source.is_empty() || expected.intersection_cardinality(source) != 0 {
+        return Err(invalid("empty or overlapping source coverage"));
+    }
+    expected.union_inplace(source);
+    Ok(())
 }
 
 fn validate_source_metadata(
@@ -208,7 +223,7 @@ fn validate_source_metadata(
 async fn stage_group(
     table: &TimeSeriesTable,
     group: &CompactionGroup<'_>,
-    identity: &EntityIdentity,
+    identity: Option<&EntityIdentity>,
     files: &mut CompactionFiles,
 ) -> Result<SegmentMeta, CompactError> {
     let location = table.location();
@@ -258,12 +273,29 @@ async fn stage_group(
     }
     writer.into_inner()?.finish().await?;
     let (mut replacement, _) = segment_meta_from_parquet(location, Path::new(&path), index).await?;
-    let coverage = compute_segment_entity_coverage(location, Path::new(&path), index).await?;
-    if replacement.row_count != rows || coverage != expected {
-        return Err(invalid("merged rows or coverage differ from the inputs"));
+    if replacement.row_count != rows {
+        return Err(invalid("merged row count differs from the inputs"));
     }
-    let bytes = entity_coverage_to_bytes(&coverage).map_err(CoverageSidecarError::from)?;
-    let id = coverage_file_id_for_attempt(&segment_entity_coverage_id_v1(index, &bytes), &attempt);
+    let (bytes, content_id) = if let Some(identity) = identity {
+        let coverage = compute_segment_entity_coverage(location, Path::new(&path), index).await?;
+        if coverage.identity_count() != 1 || coverage.get(identity) != Some(&expected) {
+            return Err(invalid("merged entity coverage differs from the inputs"));
+        }
+        let bytes = entity_coverage_to_bytes(&coverage).map_err(CoverageSidecarError::from)?;
+        let id = segment_entity_coverage_id_v1(index, &bytes);
+        replacement.entity_layout = SegmentEntityLayout::Single(identity.clone());
+        (bytes, id)
+    } else {
+        let coverage = compute_segment_coverage(location, Path::new(&path), index).await?;
+        if coverage != expected {
+            return Err(invalid("merged global coverage differs from the inputs"));
+        }
+        let bytes = coverage_to_bytes(&coverage).map_err(CoverageSidecarError::from)?;
+        let id = segment_coverage_id_v2(index, &bytes);
+        replacement.entity_layout = SegmentEntityLayout::NotApplicable;
+        (bytes, id)
+    };
+    let id = coverage_file_id_for_attempt(&content_id, &attempt);
     let sidecar = segment_coverage_key(&id).map_err(CoverageSidecarError::from)?;
     let mut sidecar_guard = FileCleanupGuard::new_disarmed(location.as_ref(), Path::new(&sidecar))?;
     if let Err(error) =
@@ -277,12 +309,11 @@ async fn stage_group(
     }
     sidecar_guard.arm();
     files.0.push(sidecar_guard);
-    if read_entity_coverage_sidecar(location, Path::new(&sidecar)).await? != coverage {
+    if storage::read_all_bytes(location.as_ref(), Path::new(&sidecar)).await? != bytes {
         return Err(CompactError::Invalid {
             reason: "staged sidecar differs from replacement coverage",
         });
     }
-    replacement.entity_layout = SegmentEntityLayout::Single(identity.clone());
     replacement.coverage_path = Some(sidecar);
     Ok(replacement)
 }

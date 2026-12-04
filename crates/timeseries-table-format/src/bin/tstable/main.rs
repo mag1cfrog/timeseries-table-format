@@ -170,7 +170,7 @@ enum Command {
         options: HistoryOptions,
     },
 
-    /// Merge small files within each entity
+    /// Merge small files per entity, or table-wide when there are no entity columns
     Compact {
         #[arg(long)]
         table: PathBuf,

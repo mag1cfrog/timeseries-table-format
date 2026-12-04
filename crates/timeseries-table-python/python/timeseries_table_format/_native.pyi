@@ -575,7 +575,8 @@ class TimeSeriesTable:
         ...
 
     def compact(self, *, target_file_size_bytes: int | None = None) -> CompactReport:
-        """Compact single-entity segments in one commit. The target defaults to 1 GiB."""
+        """Merge small files in one commit, per entity or table-wide if there are no entity columns.
+        The target defaults to 1 GiB."""
         ...
 
     def optimize(self) -> OptimizeReport:

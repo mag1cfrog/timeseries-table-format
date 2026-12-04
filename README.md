@@ -118,7 +118,7 @@ rewriting historical data. The Rust and Python APIs also support atomic updates 
 existing columns by complete row key; see the
 [Python update guide](https://mag1cfrog.github.io/timeseries-table-format/guides/update_rows/) or the
 [Rust update guide](crates/timeseries-table-format/ENGINE.md#keyed-row-updates-rust).
-Single-entity Parquet segments can be compacted through Rust, Python, or the CLI.
+Rust, Python, and the CLI can compact small Parquet files per entity or across a table without entity columns.
 It does not yet support object storage, column dropping/renaming,
 automatic schema merging, row insertion through updates, merges, or time-travel queries.
 

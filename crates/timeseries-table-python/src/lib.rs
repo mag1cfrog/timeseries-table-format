@@ -2466,7 +2466,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             )
         }
 
-        /// Compact single-entity segments in one commit. The target defaults to 1 GiB.
+        /// Merge small files in one commit, per entity or table-wide if there are no entity columns.
+        /// The target defaults to 1 GiB.
         /// An empty plan returns a report with equal starting and committed versions.
         #[pyo3(signature = (*, target_file_size_bytes=None))]
         fn compact(

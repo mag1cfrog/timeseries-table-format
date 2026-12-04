@@ -1,4 +1,4 @@
-//! Plan and stage compaction for live single-entity Parquet segments.
+//! Plan and stage compaction for small Parquet segments.
 
 mod error;
 pub use error::CompactError;
@@ -17,7 +17,7 @@ use crate::{
 /// All groups selected for compaction in one table snapshot.
 pub type CompactionPlan<'a> = Vec<CompactionGroup<'a>>;
 
-/// Inputs to merge into one output file for one entity.
+/// Inputs to merge into one output file.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CompactionGroup<'a> {
     /// Source segments in ordered-index order, with path as the final tie-breaker.
@@ -29,7 +29,7 @@ pub struct CompactionGroup<'a> {
 /// Within each entity, pack files in index order using their compressed input sizes.
 /// Skip files of unknown size, files at or above target, and groups of one.
 /// Each group produces one file. Re-encoding can change its size.
-/// Mixed segments and tables without entity columns have no candidates.
+/// Skip mixed segments. For tables without entity columns, pack files across the whole table.
 ///
 /// An empty plan means no eligible rewrites. Planning performs no storage I/O.
 ///
@@ -54,8 +54,12 @@ pub(crate) fn plan_compaction_with_split_outputs<'a>(
     let mut segments: Vec<_> = state.segments.values().chain(split_outputs).collect();
     sort_segment_meta_by_index(&mut segments)?;
     for segment in segments {
-        if let SegmentEntityLayout::Single(identity) = &segment.entity_layout
-            && let Some(size) = segment.file_size
+        let identity = match &segment.entity_layout {
+            SegmentEntityLayout::Single(identity) => Some(identity),
+            SegmentEntityLayout::NotApplicable => None,
+            SegmentEntityLayout::Mixed => continue,
+        };
+        if let Some(size) = segment.file_size
             && size < target
         {
             by_entity
