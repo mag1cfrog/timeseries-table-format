@@ -508,11 +508,7 @@ async fn commit_failures_clean_replacements_but_ambiguity_preserves_them() -> Te
         let before = files(dir.path())?;
         let commit = dir.path().join(layout::commit_rel_path(state.version + 1));
         if publication {
-            std::fs::create_dir(
-                dir.path()
-                    .join(layout::current_rel_path())
-                    .with_extension("tmp"),
-            )?;
+            storage::inject_atomic_write_failure(dir.path().join(layout::current_rel_path()));
             if cleanup_fails {
                 storage::inject_cleanup_failure(commit.clone());
             }
@@ -730,7 +726,7 @@ async fn primary_commit_failure_retains_typed_cleanup_failure() -> TestResult {
         .next()
         .unwrap();
     storage::inject_cleanup_failure(output.clone());
-    std::fs::create_dir(current.with_extension("tmp"))?;
+    storage::inject_atomic_write_failure(current.clone());
     pause.release();
     let error = future.await.unwrap_err();
     match error {

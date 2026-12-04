@@ -12,7 +12,7 @@ use snafu::{IntoError, ResultExt};
 
 use crate::storage::{
     FileCleanupGuard, OtherIoSnafu, StorageBackendError, StorageLocation, StorageResult,
-    create_new_file, create_parent_dir, create_rewrite_file, join_local, sync_parent_dir,
+    create_new_file, create_rewrite_file, create_temporary_file, join_local, sync_parent_dir,
 };
 
 #[cfg(test)]
@@ -106,17 +106,7 @@ struct LocalSink {
 impl LocalSink {
     async fn open(location: &StorageLocation, rel_path: &Path) -> StorageResult<Self> {
         let final_path = join_local(location, rel_path)?;
-        create_parent_dir(location, &final_path).await?;
-
-        let tmp_path = final_path.with_extension("tmp");
-
-        // Use std::fs::File because Arrow writers require std::io::Write.
-        let file = std::fs::File::create(&tmp_path)
-            .map_err(StorageBackendError::from)
-            .context(OtherIoSnafu {
-                path: tmp_path.display().to_string(),
-            })?;
-
+        let (tmp_path, file) = create_temporary_file(location, &final_path).await?;
         let writer = io::BufWriter::new(file);
         let guard = FileCleanupGuard::new_armed(tmp_path.clone());
 
@@ -144,6 +134,14 @@ impl LocalSink {
         }
     }
 
+    #[cfg(test)]
+    fn destination(&self) -> &Path {
+        match &self.finish {
+            LocalFinish::Rename(path) => path,
+            LocalFinish::Keep => &self.path,
+        }
+    }
+
     fn writer(&mut self) -> &mut dyn Write {
         &mut self.writer
     }
@@ -154,13 +152,13 @@ impl LocalSink {
             let hook = FIRST_WRITE_HOOKS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.path);
+                .remove(self.destination());
             if let Some(hook) = hook {
                 hook();
             }
         }
         #[cfg(test)]
-        if take_output_write_failure(&self.path) {
+        if take_output_write_failure(self.destination()) {
             return Err(io::Error::other("injected output write failure"));
         }
         self.writer.write(bytes)
@@ -183,7 +181,7 @@ impl LocalSink {
             })?;
 
         #[cfg(test)]
-        if take_output_finish_failure(&self.path) {
+        if take_output_finish_failure(self.destination()) {
             return Err(OtherIoSnafu {
                 path: self.path.display().to_string(),
             }
@@ -375,6 +373,21 @@ mod tests {
     use tempfile::TempDir;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn dropping_one_sink_preserves_another_writing_to_the_same_destination() -> TestResult {
+        let temp = TempDir::new()?;
+        let location = StorageLocation::local(temp.path());
+        let path = Path::new("query-result.tmp");
+        let mut first = open_output_sink(&location, path).await?;
+        let second = open_output_sink(&location, path).await?;
+        first.write_all(b"complete")?;
+        drop(second);
+        assert!(!temp.path().join(path).exists());
+        first.finish().await?;
+        assert_eq!(std::fs::read(temp.path().join(path))?, b"complete");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn new_output_sink_creates_exclusively_and_finishes() -> TestResult {

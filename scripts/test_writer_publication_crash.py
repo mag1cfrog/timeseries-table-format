@@ -278,7 +278,7 @@ def verify(args, directory, stage, mode):
         "unpublished_next_log_bytes": occupied.stat().st_size
         if occupied.exists()
         else None,
-        "current_tmp_exists": (log / "CURRENT.tmp").exists(),
+        "current_tmp_exists": any(log.glob(".tsf-*.tmp")),
     }
     try:
         events, _ = run(args.binary, root, "resume", "--commits", 1)

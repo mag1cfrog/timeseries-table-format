@@ -100,7 +100,9 @@ async fn retry_reuses_the_finished_file_before_and_after_pointer_rename() -> Tes
     assert!(task.await.unwrap_err().is_cancelled());
     pause.release();
     assert!(!latest.exists());
-    assert!(!latest.with_extension("tmp").exists());
+    assert!(
+        storage::temporary_files_in(&tmp.path().join(layout::checkpoint_rel_dir()))?.is_empty()
+    );
 
     storage::inject_parent_sync_failure(latest.clone());
     assert!(table.write_checkpoint().await.is_err());
@@ -197,7 +199,7 @@ async fn failed_parquet_write_preserves_the_previous_latest() -> TestResult {
         .commit_with_expected_version(1, vec![LogAction::AddSegment(sample_segment("new", 1))])
         .await?;
     let next = tmp.path().join(layout::checkpoint_rel_path(2));
-    storage::inject_output_finish_failure(next.with_extension("tmp"));
+    storage::inject_output_finish_failure(next.clone());
     assert!(matches!(
         table.write_checkpoint().await,
         Err(TableError::Checkpoint {
@@ -205,7 +207,9 @@ async fn failed_parquet_write_preserves_the_previous_latest() -> TestResult {
         })
     ));
     assert!(!next.exists());
-    assert!(!next.with_extension("tmp").exists());
+    assert!(
+        storage::temporary_files_in(&tmp.path().join(layout::checkpoint_rel_dir()))?.is_empty()
+    );
     let latest = tmp.path().join(layout::latest_checkpoint_rel_path());
     assert_eq!(fs::read_to_string(&latest)?, "1\n");
     assert_eq!(table.write_checkpoint().await?, 2);
@@ -314,7 +318,7 @@ async fn cancelled_encoder_keeps_its_lock_while_commits_proceed() -> TestResult 
     let (release, resume) = mpsc::channel();
     let timeout = Duration::from_secs(10);
     storage::on_first_output_write(
-        checkpoint.with_extension("tmp"),
+        checkpoint.clone(),
         Box::new(move || {
             let _ = entered.send(thread::current().id());
             // Keep a regression on the runtime thread from hanging the test.
@@ -386,5 +390,39 @@ async fn retry_validates_and_reuses_a_linked_checkpoint() -> TestResult {
     assert!(table.write_checkpoint().await.is_err());
     assert_eq!(fs::read_link(path)?, target);
     assert!(!latest.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn publishing_preserves_existing_temporary_siblings() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    fs::create_dir_all(tmp.path().join(layout::checkpoint_rel_dir()))?;
+    let target = tmp.path().join("existing-file");
+    fs::write(&target, b"keep")?;
+    let siblings = [
+        tmp.path()
+            .join(layout::checkpoint_rel_path(1))
+            .with_extension("tmp"),
+        tmp.path()
+            .join(layout::latest_checkpoint_rel_path())
+            .with_extension("tmp"),
+    ];
+    for path in &siblings {
+        std::os::unix::fs::symlink(&target, path)?;
+    }
+
+    assert_eq!(table.write_checkpoint().await?, 1);
+    assert_eq!(fs::read(&target)?, b"keep");
+    for path in siblings {
+        assert_eq!(fs::read_link(path)?, target);
+    }
+    assert_eq!(
+        TimeSeriesTable::open(store.location().clone())
+            .await?
+            .state(),
+        table.state()
+    );
     Ok(())
 }

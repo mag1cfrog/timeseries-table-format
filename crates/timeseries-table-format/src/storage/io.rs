@@ -153,6 +153,30 @@ fn cleanup_failure(path: &Path, operation: StorageError, cleanup: io::Error) -> 
 }
 
 #[cfg(test)]
+static ATOMIC_WRITE_FAILURES: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(test)]
+pub(crate) fn inject_atomic_write_failure(destination: PathBuf) {
+    ATOMIC_WRITE_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(destination);
+}
+
+#[cfg(test)]
+pub(crate) fn temporary_files_in(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "tmp") {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
 static WRITE_NEW_FAILURES: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -493,6 +517,24 @@ pub(super) async fn create_rewrite_file(
     }
 }
 
+/// Create a private sibling for one atomic rename, even if an older writer left debris.
+pub(super) async fn create_temporary_file(
+    location: &StorageLocation,
+    destination: &Path,
+) -> StorageResult<(PathBuf, std::fs::File)> {
+    loop {
+        let path = destination.with_file_name(format!(".tsf-{}.tmp", uuid::Uuid::new_v4()));
+        if path == destination {
+            continue;
+        }
+        match create_new_file(location, &path).await {
+            Ok(file) => return Ok((path, file)),
+            Err(StorageError::AlreadyExists { .. }) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Acquire exclusion on a persistent lock file without waiting for another publisher.
 ///
 /// `None` means another publisher owns it. Each backend must provide exclusion
@@ -717,22 +759,20 @@ pub(crate) async fn write_atomic_with_publication(
         StorageLocation::Local(_) => {
             let abs = join_local(location, rel_path)?;
 
-            create_parent_dir(location, &abs).await?;
-
-            let tmp_path = abs.with_extension("tmp");
-            let mut guard = FileCleanupGuard::new_armed(tmp_path.clone());
-
             #[cfg(test)]
-            wait_at_atomic_write_pause(&ATOMIC_WRITE_OPEN_PAUSES, &abs).await;
-
             {
-                // Opening through Tokio would leave a non-cancellable blocking
-                // task able to recreate this path after the future is dropped.
-                let file = std::fs::File::create(&tmp_path)
-                    .map_err(StorageBackendError::from)
-                    .context(OtherIoSnafu {
-                        path: tmp_path.display().to_string(),
-                    })?;
+                wait_at_atomic_write_pause(&ATOMIC_WRITE_OPEN_PAUSES, &abs).await;
+                if ATOMIC_WRITE_FAILURES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&abs)
+                {
+                    return Err(write_failure(&abs));
+                }
+            }
+            let (tmp_path, file) = create_temporary_file(location, &abs).await?;
+            let mut guard = FileCleanupGuard::new_armed(tmp_path.clone());
+            {
                 let mut file = fs::File::from_std(file);
 
                 file.write_all(contents)
@@ -1341,8 +1381,7 @@ mod tests {
         write_atomic(&location, rel_path, b"data").await?;
 
         // The .tmp file should not remain after successful write.
-        let tmp_path = tmp.path().join("clean.tmp");
-        assert!(!tmp_path.exists());
+        assert!(temporary_files_in(tmp.path())?.is_empty());
         Ok(())
     }
 
@@ -1352,7 +1391,6 @@ mod tests {
         let location = StorageLocation::local(tmp.path());
         let rel_path = Path::new("cancelled.txt");
         let abs = tmp.path().join(rel_path);
-        let tmp_path = abs.with_extension("tmp");
         let mut pause = pause_atomic_write_before_open(abs);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1383,7 +1421,7 @@ mod tests {
         })?;
         drop(runtime);
 
-        assert!(!tmp_path.exists());
+        assert!(temporary_files_in(tmp.path())?.is_empty());
         Ok(())
     }
 

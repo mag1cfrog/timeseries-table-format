@@ -884,11 +884,7 @@ async fn commit_failures_and_ambiguity_preserve_handle_and_existing_objects() ->
             .join(layout::commit_rel_path(before.version + 1));
         if publication {
             // Atomic CURRENT writing fails before publication; CURRENT remains readable.
-            std::fs::create_dir(
-                temp.path()
-                    .join(layout::current_rel_path())
-                    .with_extension("tmp"),
-            )?;
+            storage::inject_atomic_write_failure(temp.path().join(layout::current_rel_path()));
             if cleanup_fails {
                 storage::inject_cleanup_failure(commit_path.clone());
             }
@@ -1020,7 +1016,7 @@ async fn current_rename_failure_reports_rollback_or_ambiguity() -> TestResult {
             cleanup_fails
         );
         assert_eq!(commit.exists(), cleanup_fails);
-        assert!(!current.with_extension("tmp").exists());
+        assert!(storage::temporary_files_in(&temp.path().join(layout::log_rel_dir()))?.is_empty());
         assert_eq!(table.state(), &before);
         // Restore only the pointer deliberately damaged by this fault injection.
         std::fs::remove_dir(&current)?;

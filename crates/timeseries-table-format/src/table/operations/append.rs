@@ -3420,7 +3420,7 @@ mod tests {
         let mut table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
         let commit_path = temp.path().join(layout::commit_rel_path(2));
         let current_path = temp.path().join(layout::current_rel_path());
-        let current_temp_path = current_path.with_extension("tmp");
+        let log_dir = temp.path().join(layout::log_rel_dir());
         let mut pause = crate::storage::pause_atomic_write_before_rename(current_path);
         let mut append = Box::pin(table.append(time_series_batch(vec![0], vec!["A"], vec![1.0])?));
 
@@ -3430,7 +3430,7 @@ mod tests {
         }
 
         assert!(commit_path.is_file());
-        assert!(current_temp_path.is_file());
+        assert_eq!(crate::storage::temporary_files_in(&log_dir)?.len(), 1);
         assert_eq!(data_files(temp.path())?.len(), 1);
         assert_eq!(coverage_files(temp.path())?.len(), 2);
         let before_publication = TimeSeriesTable::open(location.clone()).await?;
@@ -3441,7 +3441,7 @@ mod tests {
         pause.release();
 
         assert!(!commit_path.exists());
-        assert!(!current_temp_path.exists());
+        assert!(crate::storage::temporary_files_in(&log_dir)?.is_empty());
         assert!(data_files(temp.path())?.is_empty());
         assert!(coverage_files(temp.path())?.is_empty());
         assert_eq!(table.state().version, 1);
