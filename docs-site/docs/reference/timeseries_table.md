@@ -186,6 +186,16 @@ An old registration rejects newly planned scans when it detects a schema change.
       members: true
       show_source: false
 
+## CommitHistoryEntry
+
+[`TimeSeriesTable.history`](#timeseries_table_format.TimeSeriesTable.history) returns one entry per
+published table version, newest first.
+
+::: timeseries_table_format.CommitHistoryEntry
+    options:
+      members: true
+      show_source: false
+
 ## AppendReport
 
 `TimeSeriesTable.append(...)` returns this immutable report after a successful commit. Its segment
