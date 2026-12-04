@@ -429,13 +429,18 @@ async fn cmd_append(
 
 async fn cmd_history(table: &Path, limit: Option<usize>) -> CliResult<()> {
     let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
-    let entries = open_table(location, table)
-        .await?
-        .history(limit)
-        .await
-        .context(ReadHistorySnafu {
-            table: table.display().to_string(),
-        })?;
+    let handle = open_table(location, table).await?;
+    print_commit_history(&handle, table, limit).await
+}
+
+async fn print_commit_history(
+    table: &TimeSeriesTable,
+    table_root: &Path,
+    limit: Option<usize>,
+) -> CliResult<()> {
+    let entries = table.history(limit).await.context(ReadHistorySnafu {
+        table: table_root.display().to_string(),
+    })?;
     let mut output = io::stdout().lock();
     for entry in entries {
         serde_json::to_writer(&mut output, &entry)
