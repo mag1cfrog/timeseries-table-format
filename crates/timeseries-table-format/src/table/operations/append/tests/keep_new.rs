@@ -34,7 +34,10 @@ async fn keep_new_publishes_replacements_and_new_keys_in_one_commit() -> TestRes
         .await?;
     assert_eq!(report.row_count, 4);
     assert_eq!(report.committed_version, before.state().version + 1);
-    let reopened = TimeSeriesTable::open(location).await?;
+    // A full-segment replacement uses ordinary log actions supported by older readers.
+    let reopened = crate::metadata::protocol::TEST_READER_FEATURES
+        .scope(&[], TimeSeriesTable::open(location))
+        .await?;
     assert_eq!(reopened.state(), table.state());
     assert_eq!(table.state().segments.len(), 2);
     assert!(table.state().segments.contains_key(&untouched.segment_path));
