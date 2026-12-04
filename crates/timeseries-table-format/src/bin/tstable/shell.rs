@@ -243,17 +243,21 @@ fn prompt_line(prompt: &str) -> CliResult<String> {
     Ok(input.trim_end_matches(['\r', '\n']).to_string())
 }
 
-fn prompt_non_empty_line(prompt: &str) -> CliResult<String> {
+fn prompt_path(prompt: &str) -> CliResult<PathBuf> {
     loop {
         let input = prompt_line(prompt)?;
         if !input.trim().is_empty() {
-            return Ok(input);
+            return Ok(PathBuf::from(input));
         }
     }
 }
 
-fn prompt_non_empty(prompt: &str) -> CliResult<String> {
-    Ok(prompt_non_empty_line(prompt)?.trim().to_string())
+fn prompt_trimmed_non_empty(prompt: &str) -> CliResult<String> {
+    loop {
+        if let Some(input) = prompt_optional(prompt)? {
+            return Ok(input);
+        }
+    }
 }
 
 fn prompt_optional(prompt: &str) -> CliResult<Option<String>> {
@@ -268,9 +272,9 @@ fn prompt_optional(prompt: &str) -> CliResult<Option<String>> {
 
 async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
     println!("table not found; creating new table...");
-    let index_column = prompt_non_empty("index column name: ")?;
+    let index_column = prompt_trimmed_non_empty("index column name: ")?;
     let index_type = loop {
-        let value = prompt_non_empty("index type (timestamp, int64, uint64): ")?;
+        let value = prompt_trimmed_non_empty("index type (timestamp, int64, uint64): ")?;
         match IndexTypeArg::from_str(&value, false) {
             Ok(index_type) => break index_type,
             Err(_) => {
@@ -281,7 +285,7 @@ async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
     let kind = match index_type {
         IndexTypeArg::Timestamp => {
             let index_granularity = loop {
-                let spec = prompt_non_empty(
+                let spec = prompt_trimmed_non_empty(
                     "index granularity (time interval, e.g. 1ns, 1us, 1ms, 1s, 1m, 1h, 1d): ",
                 )?;
                 match parse_time_index_granularity(&spec) {
@@ -297,7 +301,7 @@ async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
         }
         IndexTypeArg::Int64 | IndexTypeArg::UInt64 => {
             let index_granularity = loop {
-                let spec = prompt_non_empty(
+                let spec = prompt_trimmed_non_empty(
                     "index granularity (positive integer in index-value units): ",
                 )?;
                 match parse_integer_index_granularity(&spec, index_type) {
@@ -365,9 +369,11 @@ async fn append_shell_input(
 
 async fn append_first_segment(table_root: &Path, table: &mut TimeSeriesTable) -> CliResult<()> {
     loop {
-        let input = prompt_non_empty_line(
-            "first segment parquet path (optional prefix: --commit-metadata JSON): ",
-        )?;
+        let input =
+            prompt_line("first segment parquet path (optional prefix: --commit-metadata JSON): ")?;
+        if input.trim().is_empty() {
+            continue;
+        }
         match append_shell_input(table, table_root, &input).await {
             Ok(version) => {
                 println!("appended table version: {version}");
@@ -1111,7 +1117,7 @@ fn shell_blocking(
 ) -> CliResult<()> {
     let table_root = match table_root {
         Some(path) => path,
-        None => PathBuf::from(prompt_non_empty_line("table root path: ")?),
+        None => prompt_path("table root path: ")?,
     };
 
     if !table_log_exists(&table_root) {
