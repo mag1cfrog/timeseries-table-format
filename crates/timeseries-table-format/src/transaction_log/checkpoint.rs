@@ -276,7 +276,7 @@ pub(super) fn validate_checkpoint_state(state: &TableState) -> Result<()> {
 }
 
 /// Encode a materialized committed state to one Parquet file.
-pub fn encode_checkpoint(state: &TableState, output: impl Write + Send) -> Result<()> {
+pub(super) fn encode_checkpoint(state: &TableState, output: impl Write + Send) -> Result<()> {
     validate_checkpoint_state(state)?;
     let header = Header {
         version: state.version,
