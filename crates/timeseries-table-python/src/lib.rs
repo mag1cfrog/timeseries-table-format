@@ -1551,7 +1551,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
     }
 
     /// Result of one successfully committed append operation.
-    #[pyclass(frozen, get_all)]
+    #[derive(Clone)]
+    #[pyclass(frozen, get_all, skip_from_py_object)]
     struct AppendReport {
         /// Table version used as the optimistic commit base.
         starting_version: u64,
@@ -1587,6 +1588,21 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 max_bytes_per_row_group: report.max_bytes_per_row_group,
             }
         }
+    }
+
+    /// Outcome of an append that keeps rows already stored by the table.
+    #[pyclass(frozen, get_all)]
+    struct KeepExistingAppendReport {
+        /// Number of input rows whose keys were already present.
+        rows_skipped: u64,
+        /// Committed segment, or None when every input key was already present.
+        appended_segment: Option<AppendReport>,
+    }
+
+    #[derive(IntoPyObject)]
+    enum PythonAppendResult {
+        Strict(AppendReport),
+        KeepExisting(KeepExistingAppendReport),
     }
 
     /// Result of assigning selected payload columns by complete row keys.
@@ -2208,7 +2224,13 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// Set `commit_retries=0` for strict version checking against this handle.
         /// `commit_metadata` accepts a dict of string keys and values, up to 64 KiB
         /// of UTF-8 in total. It is recorded with the successful commit.
-        #[pyo3(signature = (source, *, compression=None, max_rows_per_row_group=None, max_bytes_per_row_group=None, commit_retries=None, commit_metadata=None))]
+        /// With `on_existing="reject"` (default), an overlapping key raises an error.
+        /// With `on_existing="keep_existing"`, skip keys already covered by their
+        /// entity and index interval, even if payloads differ. The index must be
+        /// non-null and input keys unique across batches. A full replay returns
+        /// a KeepExistingAppendReport with no appended segment or new version.
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (source, *, compression=None, max_rows_per_row_group=None, max_bytes_per_row_group=None, commit_retries=None, commit_metadata=None, on_existing="reject"))]
         fn append(
             &mut self,
             source: &Bound<'_, PyAny>,
@@ -2217,7 +2239,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             max_bytes_per_row_group: Option<isize>,
             commit_retries: Option<u32>,
             commit_metadata: Option<BTreeMap<String, String>>,
-        ) -> PyResult<AppendReport> {
+            on_existing: &str,
+        ) -> PyResult<PythonAppendResult> {
             let py = source.py();
             let table_root_for_err = self.table_root.clone();
             let entity_columns_for_err = self.inner.index_spec().entity_columns.clone();
@@ -2225,6 +2248,15 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 table_error_to_py_with_root(py, &table_root_for_err, &entity_columns_for_err, error)
             })?;
 
+            let keep_existing = match on_existing {
+                "reject" => false,
+                "keep_existing" => true,
+                _ => {
+                    return Err(PyValueError::new_err(format!(
+                        "invalid on_existing={on_existing:?}; expected 'reject' or 'keep_existing'"
+                    )));
+                }
+            };
             let compression = match compression.map(|value| value.trim().to_ascii_lowercase()) {
                 None => None,
                 Some(value) => Some(match value.as_str() {
@@ -2270,7 +2302,18 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             tokio_runner::run_blocking_map_err(
                 py,
                 rt.as_ref(),
-                async move { table.append(request).await.map(AppendReport::from) },
+                async move {
+                    if keep_existing {
+                        let report = table.append_keep_existing(request).await?;
+                        Ok(PythonAppendResult::KeepExisting(KeepExistingAppendReport {
+                            rows_skipped: report.rows_skipped,
+                            appended_segment: report.appended_segment.map(AppendReport::from),
+                        }))
+                    } else {
+                        let report = table.append(request).await?;
+                        Ok(PythonAppendResult::Strict(AppendReport::from(report)))
+                    }
+                },
                 move |py, err| {
                     table_error_to_py_with_root(
                         py,
@@ -3210,6 +3253,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         // Export classes
         m.add_class::<Session>()?;
         m.add_class::<AppendReport>()?;
+        m.add_class::<KeepExistingAppendReport>()?;
         m.add_class::<CommitHistoryEntry>()?;
         m.add_class::<UpdateRowsReport>()?;
         m.add_class::<OptimizeReport>()?;

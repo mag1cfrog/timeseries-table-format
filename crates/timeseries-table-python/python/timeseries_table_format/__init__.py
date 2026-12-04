@@ -8,6 +8,7 @@ from . import _native as _native
 from ._native import (
     __version__,
     AppendReport,
+    KeepExistingAppendReport,
     CommitHistoryEntry,
     UpdateRowsReport,
     ConflictError,
@@ -34,6 +35,7 @@ del _auto_enable_notebook_display
 __all__ = [
     "__version__",
     "AppendReport",
+    "KeepExistingAppendReport",
     "CommitHistoryEntry",
     "UpdateRowsReport",
     "TimeseriesTableError",

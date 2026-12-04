@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from datetime import datetime
 from types import ModuleType
-from typing import Literal, Protocol
+from typing import Literal, Protocol, overload
 
 import pyarrow
 
@@ -42,7 +42,7 @@ class IndexIntervalOverlapError(TimeseriesTableError):
 
 class DuplicateIndexIntervalError(TimeseriesTableError):
     segment_path: str
-    """Path to the generated Parquet segment that contains the duplicate."""
+    """Generated segment path, or "append input" for a duplicate found during filtering."""
     example_identity: dict[str, str | int] | None
     """One complete identity, or `None` for a table without entity columns."""
     example_index_interval: str
@@ -115,6 +115,18 @@ class AppendReport:
     @property
     def max_bytes_per_row_group(self) -> int:
         """Effective maximum estimated encoded bytes per output row group."""
+        ...
+
+class KeepExistingAppendReport:
+    """Outcome of append with on_existing="keep_existing"."""
+
+    @property
+    def rows_skipped(self) -> int:
+        """Number of input rows whose keys were already present."""
+        ...
+    @property
+    def appended_segment(self) -> AppendReport | None:
+        """Committed segment, or None when every input key was already present."""
         ...
 
 class UpdateRowsReport:
@@ -423,6 +435,7 @@ class TimeSeriesTable:
         """Open an existing time-series table at `table_root`."""
         ...
 
+    @overload
     def append(
         self,
         source: pyarrow.RecordBatch
@@ -435,6 +448,7 @@ class TimeSeriesTable:
         max_bytes_per_row_group: int | None = None,
         commit_retries: int | None = None,
         commit_metadata: dict[str, str] | None = None,
+        on_existing: Literal["reject"] = "reject",
     ) -> AppendReport:
         """Append Arrow data and return its commit report.
 
@@ -496,6 +510,29 @@ class TimeSeriesTable:
         TimeseriesTableError
             For other table, storage, transaction, or stream failures. The exception includes a
             `table_root` attribute.
+        """
+        ...
+
+    @overload
+    def append(
+        self,
+        source: pyarrow.RecordBatch
+        | pyarrow.Table
+        | pyarrow.RecordBatchReader
+        | _ArrowStreamExportable,
+        *,
+        compression: Literal["uncompressed", "snappy", "zstd"] | None = None,
+        max_rows_per_row_group: int | None = None,
+        max_bytes_per_row_group: int | None = None,
+        commit_retries: int | None = None,
+        commit_metadata: dict[str, str] | None = None,
+        on_existing: Literal["keep_existing"],
+    ) -> KeepExistingAppendReport:
+        """Skip keys already covered by their entity and index interval, even if payloads differ.
+
+        Writer settings and commit retries follow the same rules as strict append.
+        The index must be non-null and input keys unique across batches.
+        A full replay skips all rows and leaves the table version and history unchanged.
         """
         ...
 

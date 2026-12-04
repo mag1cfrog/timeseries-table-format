@@ -79,7 +79,10 @@ def test_append_runtime_signature_exposes_keyword_only_options():
         "max_bytes_per_row_group",
         "commit_retries",
         "commit_metadata",
+        "on_existing",
     ]
+    assert parameters["on_existing"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters["on_existing"].default == "reject"
     for name in [
         "compression",
         "max_rows_per_row_group",
@@ -117,6 +120,57 @@ def test_append_record_batch_returns_frozen_report_for_committed_segment(tmp_pat
 
     assert source.column("value").to_pylist() == [1.0, 2.0]
     _assert_default_rows(root)
+
+
+def test_keep_existing_stream_skips_covered_keys_and_appends_the_rest(tmp_path):
+    table, root = _create_table(tmp_path)
+    table.append(_batch(), on_existing="reject")
+    # 11 falls in the stored [10, 20) interval with a different payload.
+    incoming = _batch(11)
+    reader = pa.RecordBatchReader.from_batches(
+        incoming.schema, [incoming.slice(0, 1), incoming.slice(1, 1)]
+    )
+    report = table.append(
+        reader,
+        on_existing="keep_existing",
+        compression="snappy",
+        commit_metadata={"source": "retry"},
+    )
+    assert isinstance(report, ttf.KeepExistingAppendReport)
+    assert report.rows_skipped == 1
+    segment = report.appended_segment
+    assert isinstance(segment, ttf.AppendReport)
+    assert segment.row_count == 1
+    assert segment.committed_version == 3
+    assert segment.compression == "snappy"
+    assert table.history(limit=1)[0].commit_metadata == {"source": "retry"}
+
+    session = ttf.Session()
+    session.register_tstable("series", root)
+    rows = session.sql("SELECT ts, value FROM series ORDER BY ts")
+    assert rows.to_pydict() == {"ts": [0, 10, 21], "value": [1.0, 2.0, 2.0]}
+
+    files_before = _data_and_coverage_files(root)
+    replay = table.append(
+        incoming, on_existing="keep_existing", commit_metadata={"retry": "2"}
+    )
+    assert replay.rows_skipped == 2
+    assert replay.appended_segment is None
+    assert table.version() == 3
+    assert table.history(limit=1)[0].commit_metadata == {"source": "retry"}
+    assert _data_and_coverage_files(root) == files_before
+
+
+def test_keep_existing_duplicate_in_stream_preserves_typed_error(tmp_path):
+    table, root = _create_table(tmp_path)
+    batch = _batch()
+    table.append(batch)
+    reader = pa.RecordBatchReader.from_batches(batch.schema, [batch, batch])
+    with pytest.raises(ttf.DuplicateIndexIntervalError) as excinfo:
+        table.append(reader, on_existing="keep_existing")
+    assert excinfo.value.example_identity == {"symbol": "A"}
+    assert getattr(excinfo.value, "table_root", None) == root
+    assert table.version() == 2
 
 
 def test_commit_metadata_belongs_to_the_successful_append(tmp_path):
@@ -270,6 +324,8 @@ def test_append_byte_limit_splits_binary_batches_and_round_trips(tmp_path):
         ({"max_bytes_per_row_group": 0}, ValueError),
         ({"max_rows_per_row_group": -1}, ValueError),
         ({"max_bytes_per_row_group": -1}, ValueError),
+        ({"on_existing": "skip_identical"}, ValueError),
+        ({"on_existing": None}, TypeError),
         ({"commit_retries": -1}, OverflowError),
         ({"commit_retries": 2**32}, OverflowError),
         ({"commit_retries": 1.5}, TypeError),
