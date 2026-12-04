@@ -106,7 +106,7 @@ impl fmt::Display for IndexInterval {
     }
 }
 
-fn time_index_granularity_nanos(
+fn nonzero_width_nanos(
     index_granularity: &TimeIndexGranularity,
 ) -> Result<i128, IndexIntervalMappingError> {
     let width = index_granularity.width_nanos();
@@ -127,7 +127,7 @@ pub fn index_interval_id_from_epoch_secs(
 ) -> Result<IndexIntervalId, IndexIntervalMappingError> {
     timestamp_index_interval_id(
         i128::from(seconds) * NANOS_PER_SECOND,
-        time_index_granularity_nanos(index_granularity)?,
+        nonzero_width_nanos(index_granularity)?,
     )
 }
 
@@ -169,7 +169,7 @@ pub fn index_interval_id_for_value(
             IndexValue::Timestamp(value),
         ) => timestamp_index_interval_id(
             epoch_nanos(*value),
-            time_index_granularity_nanos(index_granularity)?,
+            nonzero_width_nanos(index_granularity)?,
         ),
         (IndexKind::Int64 { index_granularity }, IndexValue::Int64(value)) => {
             Ok(int64_index_interval_id(*value, index_granularity.get()))
@@ -233,10 +233,7 @@ pub fn index_interval_for_id(
     match kind {
         IndexKind::Timestamp {
             index_granularity, ..
-        } => timestamp_interval_for_id(
-            time_index_granularity_nanos(index_granularity)?,
-            index_interval_id,
-        ),
+        } => timestamp_interval_for_id(nonzero_width_nanos(index_granularity)?, index_interval_id),
         IndexKind::Int64 { index_granularity } => {
             let ordinal = i128::from((index_interval_id ^ SIGN_BIT) as i64);
             let width = i128::from(index_granularity.get());
