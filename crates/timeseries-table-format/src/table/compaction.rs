@@ -7,7 +7,10 @@ pub(crate) mod merge;
 use std::{collections::BTreeMap, num::NonZeroU64};
 
 use crate::{
-    metadata::{index::IndexValueError, segments::SegmentEntityLayout},
+    metadata::{
+        index::IndexValueError,
+        segments::{SegmentEntityLayout, sort_segment_meta_by_index},
+    },
     transaction_log::{SegmentMeta, TableState},
 };
 
@@ -35,6 +38,16 @@ pub fn plan_compaction(
     state: &TableState,
     target_file_size_bytes: Option<NonZeroU64>,
 ) -> Result<Vec<CompactionPlan<'_>>, IndexValueError> {
+    plan_compaction_with_split_outputs(state, [], target_file_size_bytes)
+}
+
+/// Plan over the snapshot plus staged single-entity outputs. The mixed source
+/// files can stay in the snapshot because they never qualify for compaction.
+pub(crate) fn plan_compaction_with_split_outputs<'a>(
+    state: &'a TableState,
+    split_outputs: impl IntoIterator<Item = &'a SegmentMeta>,
+    target_file_size_bytes: Option<NonZeroU64>,
+) -> Result<Vec<CompactionPlan<'a>>, IndexValueError> {
     let target = u128::from(target_file_size_bytes.map_or(1 << 30, NonZeroU64::get));
     // Use Apache Iceberg's 75% and 180% file rewrite thresholds. Splitting a file
     // just over 180% in half gives two files near 90% of target, both above the
@@ -43,7 +56,9 @@ pub fn plan_compaction(
     let small_below = (target * 3).div_ceil(4);
     let large_above = target * 9 / 5;
     let mut by_entity = BTreeMap::new();
-    for segment in state.segments_sorted_by_index()? {
+    let mut segments: Vec<_> = state.segments.values().chain(split_outputs).collect();
+    sort_segment_meta_by_index(&mut segments)?;
+    for segment in segments {
         if let SegmentEntityLayout::Single(identity) = &segment.entity_layout {
             by_entity
                 .entry(identity)
