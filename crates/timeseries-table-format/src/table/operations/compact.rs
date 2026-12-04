@@ -41,7 +41,7 @@ impl TimeSeriesTable {
         self.compact_snapshot(None).await.context(CompactSnafu)
     }
 
-    /// Compact using an estimated output size in compressed bytes.
+    /// Merge groups whose combined compressed input size fits the target.
     /// Publication and error semantics match [`Self::compact`].
     pub async fn compact_with_target_size(
         &mut self,
@@ -61,12 +61,12 @@ impl TimeSeriesTable {
         let starting_version = self.state.version;
         self.log.check_current_version(starting_version).await?;
         let plan = plan_compaction(&self.state, target)?;
-        let mut staged = stage_plan(self, &plan, target).await?;
+        let mut staged = stage_plan(self, &plan).await?;
         let mut removed = Vec::new();
         let mut outputs = Vec::new();
         for group in staged.groups {
             removed.extend(group.inputs.iter().map(|s| s.path.clone()));
-            outputs.extend(group.outputs);
+            outputs.push(group.output);
         }
         let mut report = CompactReport {
             starting_version,

@@ -42,59 +42,41 @@ fn paths<'a>(group: &CompactionGroup<'a>) -> Vec<&'a str> {
 }
 
 #[test]
-fn default_target_merges_and_splits_into_balanced_outputs() {
-    for (files, size, expected) in [
-        (1, 80 * MIB, None),
-        (8, 100 * MIB, Some(1)),
-        (24, 100 * MIB, Some(3)),
-        (1, 1075 * MIB, None),
-        (1, 2458 * MIB, Some(3)),
-        (2, 600 * MIB, Some(1)),
+fn default_target_packs_whole_files_up_to_one_gib() {
+    for (sizes, expected) in [
+        (vec![400, 500], vec![vec!["0", "1"]]),
+        (vec![700, 700], vec![]),
+        (vec![2048, 20, 30], vec![vec!["1", "2"]]),
+        (
+            vec![512, 512, 600, 400, 100],
+            vec![vec!["0", "1"], vec!["2", "3"]],
+        ),
     ] {
-        let state = snapshot((0..files).map(|i| segment(&i.to_string(), i, size)));
+        let state = snapshot(
+            sizes
+                .into_iter()
+                .enumerate()
+                .map(|(i, size)| segment(&i.to_string(), i as u32, size * MIB)),
+        );
         let plan = plan_compaction(&state, None).unwrap();
-        assert_eq!(plan.len(), usize::from(expected.is_some()));
-        if let Some(count) = expected {
-            assert_eq!(plan[0].inputs.len(), files as usize);
-            assert_eq!(plan[0].planned_output_count, count);
-            let bytes = u64::from(files) * size;
-            let outputs = snapshot((0..count).map(|i| {
-                let size = bytes / count + u64::from(i < bytes % count);
-                segment(&i.to_string(), i as u32, size)
-            }));
-            assert!(plan_compaction(&outputs, None).unwrap().is_empty());
-        }
+        assert_eq!(plan.iter().map(paths).collect::<Vec<_>>(), expected);
     }
 }
 
 #[test]
-fn exact_thresholds_and_unknown_sizes_separate_adjacent_runs() {
-    let mut unknown = segment("unknown", 4, 0);
+fn skips_unknown_and_target_sized_files() {
+    let mut unknown = segment("unknown", 2, 0);
     unknown.file_size = None;
     let state = snapshot([
-        segment("first", 0, 74),
-        segment("second", 1, 74),
-        segment("at-lower-limit", 2, 75),
-        segment("isolated", 3, 60),
+        segment("first", 0, 25),
+        segment("at-target", 1, 100),
         unknown,
-        segment("third", 5, 15),
-        segment("fourth", 6, 16),
-        segment("at-upper-limit", 7, 180),
-        segment("large", 8, 181),
-        segment("trailing", 9, 5),
+        segment("second", 3, 75),
     ]);
     let plan = plan_compaction(&state, NonZeroU64::new(100)).unwrap();
-    let groups: Vec<_> = plan
-        .iter()
-        .map(|g| (paths(g), g.planned_output_count))
-        .collect();
     assert_eq!(
-        groups,
-        [
-            (vec!["first", "second"], 1),
-            (vec!["third", "fourth"], 1),
-            (vec!["large"], 2),
-        ]
+        plan.iter().map(paths).collect::<Vec<_>>(),
+        [vec!["first", "second"]]
     );
 }
 
@@ -152,10 +134,8 @@ fn split_outputs_and_live_files_merge_together_in_index_order_per_entity() {
 
     let plan = plan_compaction_with_split_outputs(&state, &outputs, None).unwrap();
     assert_eq!(
-        plan.iter()
-            .map(|g| (paths(g), g.planned_output_count))
-            .collect::<Vec<_>>(),
-        [(vec!["a1", "live-a", "a2"], 1), (vec!["b1", "b2"], 1)]
+        plan.iter().map(paths).collect::<Vec<_>>(),
+        [vec!["a1", "live-a", "a2"], vec!["b1", "b2"]]
     );
 }
 
@@ -165,25 +145,16 @@ fn no_split_outputs_still_plans_compaction_of_live_files() {
     let plan = plan_compaction_with_split_outputs(&state, [], None).unwrap();
     assert_eq!(plan.len(), 1);
     assert_eq!(paths(&plan[0]), ["first", "second"]);
-    assert_eq!(plan[0].planned_output_count, 1);
 }
 
 #[test]
-fn byte_math_handles_large_totals_and_limits_splits_to_available_rows() {
+fn packs_files_at_the_maximum_target_without_overflow() {
     let state = snapshot((0..4).map(|i| segment(&i.to_string(), i, u64::MAX / 2)));
     let plan = plan_compaction(&state, Some(NonZeroU64::MAX)).unwrap();
-    assert_eq!(plan.len(), 1);
-    assert_eq!(plan[0].planned_output_count, 2);
-
-    let mut two = segment("two-rows", 1, u64::MAX);
-    two.row_count = 2;
-    let mut one = segment("one-row", 2, u64::MAX);
-    one.row_count = 1;
-    let state = snapshot([one, two]);
-    let plan = plan_compaction(&state, NonZeroU64::new(1)).unwrap();
-    assert_eq!(plan.len(), 1);
-    assert_eq!(paths(&plan[0]), ["two-rows"]);
-    assert_eq!(plan[0].planned_output_count, 2);
+    assert_eq!(
+        plan.iter().map(paths).collect::<Vec<_>>(),
+        [vec!["0", "1"], vec!["2", "3"]]
+    );
 }
 
 #[test]

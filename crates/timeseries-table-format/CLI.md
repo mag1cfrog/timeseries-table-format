@@ -164,9 +164,9 @@ Versions with no user metadata show `{}`. Older commits that lack an operation n
 
 ### `compact` - Compact single-entity segments
 
-`tstable compact --table ./data/my_table` combines small Parquet files for the same entity
-and splits large ones. It skips mixed-entity files. For a table without entity columns,
-the command reports `no_op: true`. The target is 1 GiB by default.
+`tstable compact --table ./data/my_table` combines small Parquet files for the same entity.
+Each merge writes one file. It skips mixed-entity files. For a table without entity columns, the command
+reports `no_op: true`. The target is 1 GiB of compressed input per group. Re-encoding can change the output size.
 This example requests 512 MiB.
 
 ```bash

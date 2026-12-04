@@ -170,12 +170,12 @@ enum Command {
         options: HistoryOptions,
     },
 
-    /// Merge small files and split large files within each entity
+    /// Merge small files within each entity
     Compact {
         #[arg(long)]
         table: PathBuf,
 
-        /// Target compressed Parquet file size in bytes (default 1 GiB)
+        /// Target combined input size in bytes (default 1 GiB)
         #[arg(long)]
         target_file_size_bytes: Option<NonZeroU64>,
     },

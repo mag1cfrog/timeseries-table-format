@@ -803,7 +803,7 @@ fn cli_create_help_uses_only_ordered_index_names() -> StdResult<(), Box<dyn std:
 }
 
 #[test]
-fn cli_compact_merges_and_splits_with_the_requested_target()
+fn cli_compact_merges_files_and_skips_files_over_target()
 -> StdResult<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let root = tmp.path().join("table");
@@ -838,17 +838,17 @@ fn cli_compact_merges_and_splits_with_the_requested_target()
     ])?;
     assert!(!invalid.status.success());
     assert!(String::from_utf8(invalid.stderr)?.contains("--target-file-size-bytes"));
-    let split = run_cli(&[
+    let small_target = run_cli(&[
         "compact",
         "--table",
         &table,
         "--target-file-size-bytes",
         "1",
     ])?;
-    assert_cli_success(&split);
+    assert_cli_success(&small_target);
     let reopened = open_table_blocking(&root)?;
-    assert_eq!(reopened.state().version, 5);
-    assert_eq!(reopened.state().segments.len(), 4);
+    assert_eq!(reopened.state().version, 4);
+    assert_eq!(reopened.state().segments.len(), 1);
     Ok(())
 }
 

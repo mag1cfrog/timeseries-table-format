@@ -18,7 +18,7 @@ def table(tmp_path):
     )
 
 
-def test_compact_reports_merge_no_op_and_split(table, tmp_path):
+def test_compact_reports_merge_and_no_op(table, tmp_path):
     root = str(tmp_path / "table")
     for tick in [0, 2]:
         table.append(
@@ -40,15 +40,11 @@ def test_compact_reports_merge_no_op_and_split(table, tmp_path):
     assert (exc.value.expected, exc.value.found, exc.value.table_root) == (3, 4, root)
     assert table.compact().no_op
     assert table.version() == 4
-    split = table.compact(target_file_size_bytes=1)
-    assert (split.source_segments_replaced, split.replacement_segments_written) == (
-        1,
-        4,
-    )
-    assert ttf.TimeSeriesTable.open(root).version() == split.committed_version == 5
+    assert table.compact(target_file_size_bytes=1).no_op
+    assert ttf.TimeSeriesTable.open(root).version() == 4
 
 
-def test_compact_skips_oversized_merge_without_blocking_other_entities(table, tmp_path):
+def test_compact_keeps_a_merge_that_expands_on_reencoding(table, tmp_path):
     rng = random.Random(42)
     for start in (0, 1000):
         dictionary = [rng.randbytes(1700) for _ in range(500)]
@@ -63,28 +59,20 @@ def test_compact_skips_oversized_merge_without_blocking_other_entities(table, tm
                 }
             ).to_reader()
         )
-        table.append(
-            pa.table(
-                {
-                    "tick": [start],
-                    "symbol": ["B"],
-                    "payload": [b"small"],
-                }
-            ).to_reader()
-        )
-
     # Each A input fits a Parquet dictionary. Their combined dictionary overflows.
-    report = table.compact(target_file_size_bytes=1_160_000)
+    root = tmp_path / "table"
+    target = sum(p.stat().st_size for p in (root / "data").rglob("*.parquet"))
+    report = table.compact(target_file_size_bytes=target)
     assert (report.source_segments_replaced, report.replacement_segments_written) == (
         2,
         1,
     )
-    root = tmp_path / "table"
     paths = set(root.rglob("*"))
-    assert len(list((root / "data/_staged/entity-rewrite").rglob("*.parquet"))) == 1
+    (output,) = (root / "data/_staged/entity-rewrite").rglob("*.parquet")
+    assert output.stat().st_size > target
     reopened = ttf.TimeSeriesTable.open(str(root))
     for _ in range(2):
-        retry = reopened.compact(target_file_size_bytes=1_160_000)
+        retry = reopened.compact(target_file_size_bytes=target)
         assert retry.no_op
         assert retry.committed_version == report.committed_version
         assert set(root.rglob("*")) == paths

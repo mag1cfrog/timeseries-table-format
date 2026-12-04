@@ -67,9 +67,9 @@ async fn planner_merge_preserves_payload_schema_coverage_and_live_snapshot() -> 
     let (table, expected) = fixture(temp.path()).await?;
     let plan = plan_compaction(table.state(), None)?;
     assert_eq!(plan.len(), 1);
-    let staged = stage_plan(&table, &plan, None).await?;
+    let staged = stage_plan(&table, &plan).await?;
     assert_eq!(staged.groups[0].inputs, plan[0].inputs);
-    let meta = &staged.groups[0].outputs[0];
+    let meta = &staged.groups[0].output;
     assert_eq!(meta.row_count, 4);
     assert_eq!(meta.entity_layout, plan[0].inputs[0].entity_layout);
     let sidecar = meta.coverage_path.as_ref().unwrap();
@@ -100,7 +100,7 @@ async fn failed_sidecar_write_cleans_only_attempt_outputs_and_can_retry() -> Tes
     let before = storage::list_files(location, Path::new(SEGMENT_COVERAGE_DIR)).await?;
     storage::inject_write_new_failure(temp.path().join(SEGMENT_COVERAGE_DIR), false);
     assert!(matches!(
-        stage_plan(&table, &plan, None).await,
+        stage_plan(&table, &plan).await,
         Err(CompactError::Sidecar { .. })
     ));
     assert_eq!(
@@ -112,13 +112,13 @@ async fn failed_sidecar_write_cleans_only_attempt_outputs_and_can_retry() -> Tes
             .await?
             .is_empty()
     );
-    let retry = stage_plan(&table, &plan, None).await?;
-    assert_eq!(retry.groups[0].outputs[0].row_count, 4);
+    let retry = stage_plan(&table, &plan).await?;
+    assert_eq!(retry.groups[0].output.row_count, 4);
     Ok(())
 }
 
 #[tokio::test]
-async fn rejects_duplicate_stale_and_invalid_counts_before_writing() -> TestResult {
+async fn rejects_duplicate_stale_and_single_inputs_before_writing() -> TestResult {
     let temp = TempDir::new()?;
     let (table, _) = fixture(temp.path()).await?;
     let plan = plan_compaction(table.state(), None)?;
@@ -128,19 +128,16 @@ async fn rejects_duplicate_stale_and_invalid_counts_before_writing() -> TestResu
     for group in [
         CompactionGroup {
             inputs: vec![inputs[0]; 2],
-            planned_output_count: 1,
         },
         CompactionGroup {
             inputs: vec![inputs[0], &stale],
-            planned_output_count: 1,
         },
         CompactionGroup {
-            inputs: inputs.clone(),
-            planned_output_count: 0,
+            inputs: vec![inputs[0]],
         },
     ] {
         assert!(matches!(
-            stage_plan(&table, &[group], None).await,
+            stage_plan(&table, &[group]).await,
             Err(CompactError::Invalid { .. })
         ));
     }
@@ -167,62 +164,7 @@ async fn append_series(
 }
 
 #[tokio::test]
-async fn planner_split_preserves_null_rows_and_one_key_per_output() -> TestResult {
-    let temp = TempDir::new()?;
-    let table_meta = make_table_meta_with_unit(LogicalTimestampUnit::Millis);
-    let mut table = TimeSeriesTable::create(TableLocation::local(temp.path()), table_meta).await?;
-    let times = vec![None, Some(0), Some(60_000), None, None, None];
-    append_series(&mut table, "A", times.clone()).await?;
-    append_series(&mut table, "B", vec![None, Some(0), None]).await?;
-    let target = std::num::NonZeroU64::new(1);
-    let plan = plan_compaction(table.state(), target)?;
-    assert_eq!(
-        plan.iter()
-            .map(|g| g.planned_output_count)
-            .collect::<Vec<_>>(),
-        [6, 3]
-    );
-    let staged = stage_plan(&table, &plan, target).await?;
-    // B has only one non-null index value and cannot form two valid segments.
-    assert_eq!(staged.groups.len(), 1);
-    let outputs = &staged.groups[0].outputs;
-    assert_eq!(
-        outputs.iter().map(|o| o.row_count).collect::<Vec<_>>(),
-        [2, 4]
-    );
-    let mut decoded = Vec::new();
-    for output in outputs {
-        let path = Path::new(&output.path);
-        let reader = storage::open_parquet_reader(table.location().as_ref(), path).await?;
-        let batches: Vec<_> = ParquetRecordBatchStreamBuilder::new(reader)
-            .await?
-            .build()?
-            .try_collect()
-            .await?;
-        for batch in batches {
-            decoded.extend(
-                batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .unwrap()
-                    .iter(),
-            );
-        }
-        let sidecar = output.coverage_path.as_ref().unwrap();
-        assert_eq!(
-            read_entity_coverage_sidecar(table.location(), Path::new(sidecar))
-                .await?
-                .cardinality(),
-            1
-        );
-    }
-    assert_eq!(decoded, times);
-    Ok(())
-}
-
-#[tokio::test]
-async fn stages_many_to_many_and_rolls_back_an_earlier_group_on_late_failure() -> TestResult {
+async fn stages_multiple_merges_and_rolls_back_earlier_groups_on_failure() -> TestResult {
     use std::num::NonZeroU64;
     let temp = TempDir::new()?;
     let mut table = TimeSeriesTable::create(
@@ -249,17 +191,14 @@ async fn stages_many_to_many_and_rolls_back_an_earlier_group_on_late_failure() -
         .unwrap();
     let target = NonZeroU64::new(max_size * 2);
     let plan = plan_compaction(table.state(), target)?;
-    assert_eq!(plan.len(), 2);
+    assert_eq!(plan.len(), 4);
     let before =
         storage::list_files(table.location().as_ref(), Path::new(SEGMENT_COVERAGE_DIR)).await?;
-    let staged = stage_plan(&table, &plan, target).await?;
-    for (group, planned) in staged.groups.iter().zip(&plan) {
-        assert_eq!(group.inputs.len(), 5);
-        assert_eq!(group.outputs.len() as u64, planned.planned_output_count);
-        assert!(group.outputs.len() > 1);
-        let sizes: Vec<_> = group.outputs.iter().map(|o| o.row_count).collect();
-        assert_eq!(sizes.iter().sum::<u64>(), 640);
-        assert!(sizes.iter().max().unwrap() - sizes.iter().min().unwrap() < 20);
+    let staged = stage_plan(&table, &plan).await?;
+    assert_eq!(staged.groups.len(), 4);
+    for group in &staged.groups {
+        assert_eq!(group.inputs.len(), 2);
+        assert_eq!(group.output.row_count, 256);
     }
     drop(staged);
     let source = temp.path().join(&plan[1].inputs[0].path);
@@ -270,7 +209,7 @@ async fn stages_many_to_many_and_rolls_back_an_earlier_group_on_late_failure() -
     let Err(CompactError::Cleanup {
         source: cause,
         failures,
-    }) = stage_plan(&table, &plan, target).await
+    }) = stage_plan(&table, &plan).await
     else {
         panic!("expected the staging failure and both cleanup failures");
     };
@@ -291,56 +230,6 @@ async fn stages_many_to_many_and_rolls_back_an_earlier_group_on_late_failure() -
         storage::list_files(table.location().as_ref(), Path::new(SEGMENT_COVERAGE_DIR)).await?
     );
     std::fs::write(source, contents)?;
-    assert_eq!(stage_plan(&table, &plan, target).await?.groups.len(), 2);
-    Ok(())
-}
-
-#[tokio::test]
-async fn split_uses_compressed_row_group_sizes_and_outputs_need_no_second_pass() -> TestResult {
-    let temp = TempDir::new()?;
-    let mut table = TimeSeriesTable::create(
-        TableLocation::local(temp.path()),
-        make_table_meta_with_unit(LogicalTimestampUnit::Millis),
-    )
-    .await?;
-    // Same row count, but the second row group's prices compress much less.
-    const HALF: usize = 8192;
-    let mut random = 42u64;
-    let prices = (0..2 * HALF).map(|i| {
-        if i < HALF {
-            return 1.0;
-        }
-        random ^= random << 13;
-        random ^= random >> 7;
-        random ^= random << 17;
-        random as f64
-    });
-    let batch = RecordBatch::try_new(
-        table.state().table_meta.arrow_schema_ref()?,
-        vec![
-            Arc::new(TimestampMillisecondArray::from_iter_values(
-                (0..2 * HALF).map(|i| i as i64 * 60_000),
-            )),
-            Arc::new(StringArray::from(vec!["A"; 2 * HALF])),
-            Arc::new(Float64Array::from_iter_values(prices)),
-        ],
-    )?;
-    table
-        .append(crate::AppendRequest::new(batch).max_rows_per_row_group(HALF))
-        .await?;
-    let source = table.state().segments.values().next().unwrap();
-    let target = std::num::NonZeroU64::new(source.file_size.unwrap().div_ceil(2));
-    let plan = plan_compaction(table.state(), target)?;
-    assert_eq!(plan[0].planned_output_count, 2);
-    let staged = stage_plan(&table, &plan, target).await?;
-    let outputs = &staged.groups[0].outputs;
-    assert_eq!(outputs.len(), 2);
-    assert!(outputs[0].row_count > HALF as u64);
-    let mut after = table.state().clone();
-    after.segments = outputs
-        .iter()
-        .map(|o| (o.path.clone(), o.clone()))
-        .collect();
-    assert!(plan_compaction(&after, target)?.is_empty());
+    assert_eq!(stage_plan(&table, &plan).await?.groups.len(), 4);
     Ok(())
 }

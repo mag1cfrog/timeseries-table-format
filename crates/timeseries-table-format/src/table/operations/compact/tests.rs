@@ -84,7 +84,7 @@ async fn optimize_compacts_an_already_single_entity_layout_in_one_commit() -> Te
 }
 
 #[tokio::test]
-async fn merge_and_split_publish_all_groups_and_keep_old_snapshots_readable() -> TestResult {
+async fn merges_publish_all_groups_and_keep_old_snapshots_readable() -> TestResult {
     let (_dir, mut table) = populated().await?;
     let old = table.clone();
     let expected = rows(&old).await?;
@@ -121,18 +121,8 @@ async fn merge_and_split_publish_all_groups_and_keep_old_snapshots_readable() ->
     );
     assert_eq!(before, artifacts(&table).await?);
     assert_eq!(table.log.load_current_version().await?, v + 1);
-    let split = table.compact_with_target_size(NonZeroU64::MIN).await?;
-    assert_eq!(
-        (
-            split.committed_version,
-            split.source_segments_replaced,
-            split.replacement_segments_written
-        ),
-        (v + 2, 2, 8)
-    );
-    let reopened = TimeSeriesTable::open(table.location().clone()).await?;
-    assert_eq!(reopened.state(), table.state());
-    assert_eq!(rows(&reopened).await?, expected);
+    assert_eq!(table.compact_with_target_size(NonZeroU64::MIN).await?, noop);
+    assert_eq!(artifacts(&table).await?, before);
     Ok(())
 }
 
