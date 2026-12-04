@@ -379,3 +379,72 @@ async fn checkpoint_and_log_check_reader_features_before_decoding_the_schema() -
     }
     Ok(())
 }
+
+#[test]
+fn reads_fixed_parquet_v1_checkpoint() -> TestResult {
+    // Written with PyArrow 23 using the v1 wire layout, independently of encode_checkpoint.
+    let file = fs::File::open(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/checkpoint_v1/0000000003.checkpoint.parquet"
+    ))?;
+    let index_kind = IndexKind::UInt64 {
+        index_granularity: NonZeroU64::MIN,
+    };
+    let columns = [
+        ("seq", LogicalDataType::UInt64),
+        ("symbol", LogicalDataType::Utf8),
+    ];
+    let mut table_meta = TableMeta::new_time_series_with_schema(
+        IndexSpec {
+            column: "seq".into(),
+            entity_columns: vec!["symbol".into()],
+            kind: index_kind.clone(),
+        },
+        LogicalSchema::new(
+            columns
+                .into_iter()
+                .map(|(name, data_type)| LogicalField {
+                    name: name.into(),
+                    data_type,
+                    nullable: false,
+                    metadata: Default::default(),
+                })
+                .collect(),
+        )?,
+    );
+    table_meta.created_at = "2025-02-03T04:05:06Z".parse()?;
+    table_meta.protocol_version = 7;
+
+    let a = SegmentMeta {
+        path: "data/a.parquet".into(),
+        format: FileFormat::Parquet,
+        entity_layout: SegmentEntityLayout::Single(EntityIdentity::try_new(vec!["XYZ".into()])?),
+        index_min: 10_u64.into(),
+        index_max: 11_u64.into(),
+        row_count: 2,
+        file_size: Some(4096),
+        coverage_path: Some("_coverage/segments/a.roar".into()),
+    };
+    let b = SegmentMeta {
+        path: "data/b.parquet".into(),
+        format: FileFormat::Parquet,
+        entity_layout: SegmentEntityLayout::Mixed,
+        index_min: u64::MAX.into(),
+        index_max: u64::MAX.into(),
+        row_count: 1,
+        file_size: None,
+        coverage_path: None,
+    };
+    let expected = TableState {
+        version: 3,
+        table_meta,
+        segments: HashMap::from([(a.path.clone(), a), (b.path.clone(), b)]),
+        table_coverage: Some(TableCoveragePointer {
+            index_kind,
+            coverage_path: "_coverage/table/v2.roar".into(),
+            version: 2,
+        }),
+    };
+    assert_eq!(decode_checkpoint(file, 3)?, expected);
+    Ok(())
+}
