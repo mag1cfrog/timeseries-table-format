@@ -61,7 +61,8 @@ fn invalid(reason: &'static str) -> CompactError {
     CompactError::Invalid { reason }
 }
 
-/// One group's live inputs and verified replacements awaiting publication.
+/// One group's inputs and verified replacements awaiting publication.
+/// Inputs can be live segments or files staged by the split phase of `optimize`.
 pub(crate) struct StagedCompactionGroup<'a> {
     pub(crate) inputs: &'a [&'a SegmentMeta],
     pub(crate) outputs: Vec<SegmentMeta>,
