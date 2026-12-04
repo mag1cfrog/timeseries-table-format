@@ -33,6 +33,7 @@ pub(crate) struct StorageFileMetadata {
 #[must_use = "hold the lock until publication and cleanup finish"]
 pub(crate) struct PublicationLock {
     _local_file: std::fs::File,
+    staging_path: PathBuf,
 }
 
 /// Guard that removes a file on drop unless disarmed.
@@ -517,11 +518,16 @@ pub(super) async fn create_rewrite_file(
     }
 }
 
-/// Create a private sibling for one atomic rename, even if an older writer left debris.
+/// Locked publications share one staging file per lock. Independent outputs need private names.
 pub(super) async fn create_temporary_file(
     location: &StorageLocation,
     destination: &Path,
+    lock: Option<&PublicationLock>,
 ) -> StorageResult<(PathBuf, std::fs::File)> {
+    if let Some(lock) = lock {
+        let file = create_new_file(location, &lock.staging_path).await?;
+        return Ok((lock.staging_path.clone(), file));
+    }
     loop {
         let path = destination.with_file_name(format!(".tsf-{}.tmp", uuid::Uuid::new_v4()));
         if path == destination {
@@ -560,13 +566,25 @@ pub(crate) async fn try_acquire_publication_lock(
                     path: path.display().to_string(),
                 })?;
             match file.try_lock() {
-                Ok(()) => Ok(Some(PublicationLock { _local_file: file })),
-                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-                Err(std::fs::TryLockError::Error(error)) => Err(StorageBackendError::from(error))
-                    .context(OtherIoSnafu {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(StorageBackendError::from(error)).context(OtherIoSnafu {
                         path: path.display().to_string(),
-                    }),
+                    });
+                }
             }
+            // Only the lock holder can have a live write in this reserved slot.
+            let staging_rel = rel_path.with_added_extension("pending.tmp");
+            match regular_file_metadata(location, &staging_rel).await {
+                Ok(_) => remove_file(location, &staging_rel).await?,
+                Err(StorageError::NotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
+            Ok(Some(PublicationLock {
+                _local_file: file,
+                staging_path: join_local(location, &staging_rel)?,
+            }))
         }
     }
 }
@@ -737,12 +755,13 @@ pub(crate) fn sync_file_parent(location: &StorageLocation, rel_path: &Path) -> S
 ///
 /// Returns `StorageError::OtherIo` when filesystem I/O fails; other internal
 /// helpers may add context to the returned error.
+#[cfg(test)]
 pub(crate) async fn write_atomic(
     location: &StorageLocation,
     rel_path: &Path,
     contents: &[u8],
 ) -> StorageResult<()> {
-    write_atomic_with_publication(location, rel_path, contents, || {}).await
+    write_atomic_with_publication(location, rel_path, contents, None, || {}).await
 }
 
 /// Replace a file and notify its owner before syncing the directory on Unix.
@@ -753,6 +772,7 @@ pub(crate) async fn write_atomic_with_publication(
     location: &StorageLocation,
     rel_path: &Path,
     contents: &[u8],
+    lock: Option<&PublicationLock>,
     on_published: impl FnOnce(),
 ) -> StorageResult<()> {
     match location {
@@ -770,7 +790,7 @@ pub(crate) async fn write_atomic_with_publication(
                     return Err(write_failure(&abs));
                 }
             }
-            let (tmp_path, file) = create_temporary_file(location, &abs).await?;
+            let (tmp_path, file) = create_temporary_file(location, &abs, lock).await?;
             let mut guard = FileCleanupGuard::new_armed(tmp_path.clone());
             {
                 let mut file = fs::File::from_std(file);

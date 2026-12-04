@@ -47,6 +47,10 @@ directory. Python reads the checkpoint automatically when opening the table, the
 any later commits through `_timeseries_log/CURRENT`. Keep the checkpoint files and the
 transaction log together when copying a table root.
 
+The commit writer and checkpoint writer each reserve a file named `WRITE_LOCK.pending.tmp`
+beside their respective `WRITE_LOCK`. If a writer stops before renaming its temporary file,
+the next writer to acquire that lock removes the leftover file.
+
 ## Protect the table root
 
 Do not manually edit or delete files inside a table root. Missing segment,

@@ -4,7 +4,6 @@
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
-#include <fnmatch.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -23,13 +22,8 @@ static void boundary(const char *stage, const char *path) {
     if (!selected || !root || !version || strcmp(selected, stage) != 0)
         return;
     char expected[PATH_MAX];
-    const char *name = strstr(stage, "log-") == stage ? version : "CURRENT";
-    if (strcmp(stage, "current-synced") == 0) {
-        const char *slash = strrchr(path, '/');
-        if (!slash || fnmatch(".tsf-*.tmp", slash + 1, 0) != 0)
-            return;
-        name = slash + 1;
-    }
+    const char *name = strstr(stage, "log-") == stage ? version :
+                       strcmp(stage, "current-synced") == 0 ? "WRITE_LOCK.pending.tmp" : "CURRENT";
     int length = snprintf(expected, sizeof(expected), "%s/_timeseries_log/%s", root, name);
     if (length < 0 || length >= (int)sizeof(expected) || strcmp(path, expected) != 0)
         return;

@@ -120,7 +120,7 @@ impl TransactionLogStore {
             None
         };
         let path = layout::checkpoint_rel_path(version);
-        let _publication_lock =
+        let lock =
             if latest == Some(version) || storage::regular_file_exists(location, &path).await? {
                 let bytes = storage::read_all_bytes(location, &path).await?;
                 let matches = spawn_blocking(move || {
@@ -139,7 +139,7 @@ impl TransactionLogStore {
             } else {
                 // The checkpoint lock covers the absence check and the atomic rename.
                 let output = LockedCheckpointOutput {
-                    sink: storage::open_output_sink(location, &path).await?,
+                    sink: storage::open_output_sink_with_lock(location, &path, Some(&lock)).await?,
                     lock,
                 };
                 spawn_blocking(move || output.write(state))
@@ -148,10 +148,12 @@ impl TransactionLogStore {
                     .context(checkpoint_error::ParquetSnafu { version })??
             };
         if latest != Some(version) {
-            storage::write_atomic(
+            storage::write_atomic_with_publication(
                 location,
                 &layout::latest_checkpoint_rel_path(),
                 format!("{version}\n").as_bytes(),
+                Some(&lock),
+                || {},
             )
             .await?;
         }

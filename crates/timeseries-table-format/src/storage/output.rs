@@ -11,8 +11,9 @@ use std::{
 use snafu::{IntoError, ResultExt};
 
 use crate::storage::{
-    FileCleanupGuard, OtherIoSnafu, StorageBackendError, StorageLocation, StorageResult,
-    create_new_file, create_rewrite_file, create_temporary_file, join_local, sync_parent_dir,
+    FileCleanupGuard, OtherIoSnafu, PublicationLock, StorageBackendError, StorageLocation,
+    StorageResult, create_new_file, create_rewrite_file, create_temporary_file, join_local,
+    sync_parent_dir,
 };
 
 #[cfg(test)]
@@ -104,9 +105,13 @@ struct LocalSink {
 }
 
 impl LocalSink {
-    async fn open(location: &StorageLocation, rel_path: &Path) -> StorageResult<Self> {
+    async fn open(
+        location: &StorageLocation,
+        rel_path: &Path,
+        lock: Option<&PublicationLock>,
+    ) -> StorageResult<Self> {
         let final_path = join_local(location, rel_path)?;
-        let (tmp_path, file) = create_temporary_file(location, &final_path).await?;
+        let (tmp_path, file) = create_temporary_file(location, &final_path, lock).await?;
         let writer = io::BufWriter::new(file);
         let guard = FileCleanupGuard::new_armed(tmp_path.clone());
 
@@ -303,9 +308,17 @@ pub async fn open_output_sink(
     location: &StorageLocation,
     rel_path: &Path,
 ) -> StorageResult<OutputSink> {
+    open_output_sink_with_lock(location, rel_path, None).await
+}
+
+pub(crate) async fn open_output_sink_with_lock(
+    location: &StorageLocation,
+    rel_path: &Path,
+    lock: Option<&PublicationLock>,
+) -> StorageResult<OutputSink> {
     match location {
         StorageLocation::Local(_) => {
-            let sink = LocalSink::open(location, rel_path).await?;
+            let sink = LocalSink::open(location, rel_path, lock).await?;
             Ok(OutputSink {
                 inner: OutputSinkInner::Local(sink),
             })

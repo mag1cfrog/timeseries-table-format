@@ -413,6 +413,15 @@ async fn publishing_preserves_existing_temporary_siblings() -> TestResult {
         std::os::unix::fs::symlink(&target, path)?;
     }
 
+    let reserved = tmp
+        .path()
+        .join(layout::checkpoint_rel_dir())
+        .join("WRITE_LOCK.pending.tmp");
+    std::os::unix::fs::symlink(&target, &reserved)?;
+    assert!(table.write_checkpoint().await.is_err());
+    assert_eq!(fs::read_link(&reserved)?, target);
+    fs::remove_file(reserved)?;
+
     assert_eq!(table.write_checkpoint().await?, 1);
     assert_eq!(fs::read(&target)?, b"keep");
     for path in siblings {
@@ -425,4 +434,109 @@ async fn publishing_preserves_existing_temporary_siblings() -> TestResult {
         table.state()
     );
     Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_reclaims_temporary_file_after_process_kill() -> TestResult {
+    use std::{env, os::unix::process::ExitStatusExt, path::PathBuf, process::Command};
+
+    const CHILD_TABLE: &str = "TSF_TEST_KILLED_PUBLISHER_TABLE";
+    if let Some(root) = env::var_os(CHILD_TABLE) {
+        let root = PathBuf::from(root);
+        return kill_publisher_at_staging_boundary(&root).await;
+    }
+
+    let temp = tempfile::tempdir()?;
+    for stage in ["current", "parquet", "latest"] {
+        let root = temp.path().join(stage);
+        let location = TableLocation::local(&root);
+        let table = TimeSeriesTable::create(location.clone(), sample_table_meta()).await?;
+        let store = TransactionLogStore::new(location.clone());
+        let child = Command::new(env::current_exe()?)
+            .arg("retry_reclaims_temporary_file_after_process_kill")
+            .env(CHILD_TABLE, &root)
+            .output()?;
+        assert_eq!(child.status.signal(), Some(libc::SIGKILL), "{child:?}");
+
+        let directory = root.join(if stage == "current" {
+            layout::log_rel_dir()
+        } else {
+            layout::checkpoint_rel_dir()
+        });
+        let debris = storage::temporary_files_in(&directory)?;
+        assert_eq!(debris.len(), 1, "{stage}");
+        assert_eq!(
+            TimeSeriesTable::open(location.clone()).await?.state(),
+            table.state()
+        );
+        let neighbor = directory.join(".tsf-aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.tmp");
+        fs::write(&neighbor, b"unrelated")?;
+        assert_eq!(
+            store
+                .commit_with_expected_version(
+                    1,
+                    vec![LogAction::AddSegment(sample_segment("new", 2))]
+                )
+                .await?,
+            2
+        );
+        if stage != "current" {
+            assert_eq!(table.write_checkpoint().await?, 2);
+        }
+        assert!(
+            !debris[0].exists(),
+            "{stage} retry left its temporary file behind"
+        );
+        assert_eq!(fs::read(neighbor)?, b"unrelated");
+        let reopened = TimeSeriesTable::open(location).await?;
+        assert_eq!(
+            reopened.state(),
+            &store.replay_full_history(|_, _| {}).await?.0
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn kill_publisher_at_staging_boundary(root: &std::path::Path) -> TestResult {
+    let table = TimeSeriesTable::open(TableLocation::local(root)).await?;
+    let store = TransactionLogStore::new(TableLocation::local(root));
+    let kill = || {
+        // SIGKILL terminates the whole test process without dropping its guards.
+        unsafe { libc::raise(libc::SIGKILL) };
+        unreachable!();
+    };
+    let stage = root.file_name().unwrap().to_str().unwrap();
+    if stage == "parquet" {
+        storage::on_first_output_write(root.join(layout::checkpoint_rel_path(1)), Box::new(kill));
+        table.write_checkpoint().await?;
+    } else {
+        let pointer = if stage == "current" {
+            layout::current_rel_path()
+        } else {
+            layout::latest_checkpoint_rel_path()
+        };
+        let mut pause = storage::pause_atomic_write_before_rename(root.join(pointer));
+        let publish = async {
+            if stage == "current" {
+                store
+                    .commit_with_expected_version(
+                        1,
+                        vec![LogAction::AddSegment(sample_segment("new", 2))],
+                    )
+                    .await?;
+            } else {
+                table.write_checkpoint().await?;
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        // Keep the suspended writer alive until SIGKILL.
+        tokio::pin!(publish);
+        tokio::select! {
+            result = &mut publish => result?,
+            () = pause.wait_until_paused() => kill(),
+        }
+    }
+    panic!("publisher finished before reaching the {stage} kill point");
 }

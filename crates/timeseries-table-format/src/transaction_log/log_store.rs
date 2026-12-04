@@ -373,7 +373,7 @@ impl TransactionLogStore {
         };
 
         let lock_rel = storage::layout::commit_lock_rel_path();
-        let _commit_lock =
+        let commit_lock =
             match storage::try_acquire_publication_lock(self.location.as_ref(), &lock_rel).await {
                 Ok(Some(lock)) => lock,
                 Ok(None) => {
@@ -457,6 +457,7 @@ impl TransactionLogStore {
             self.location.as_ref(),
             &current_rel,
             current_contents.as_bytes(),
+            Some(&commit_lock),
             || {
                 published = true;
                 commit_guard.disarm();
