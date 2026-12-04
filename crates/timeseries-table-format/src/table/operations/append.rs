@@ -357,7 +357,7 @@ impl AppendWriterOptions {
         Ok(self)
     }
 
-    fn writer_properties(self) -> WriterProperties {
+    pub(crate) fn writer_properties(self) -> WriterProperties {
         WriterProperties::builder()
             .set_compression(self.compression.into())
             .set_max_row_group_row_count(Some(self.max_rows_per_row_group))

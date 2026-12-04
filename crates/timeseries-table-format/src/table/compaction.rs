@@ -1,5 +1,11 @@
 //! Read-only compaction planning for live single-entity Parquet segments.
 
+#[allow(
+    dead_code,
+    reason = "the compaction publisher will consume staged merges"
+)]
+pub(crate) mod merge;
+
 use std::{collections::BTreeMap, num::NonZeroU64};
 
 use crate::{
