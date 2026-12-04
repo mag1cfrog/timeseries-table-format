@@ -1825,3 +1825,39 @@ async fn shell_honors_sigint_at_the_second_piped_prompt()
     drop(stdin);
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigint_stops_a_blocked_preview_after_export() -> StdResult<(), Box<dyn std::error::Error>>
+{
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::AsyncReadExt;
+
+    let temp = TempDir::new()?;
+    let table = create_table_with_segment(&temp, "trades")?;
+    let output = temp.path().join("report.csv");
+    let mut query = tokio::process::Command::new(cli_bin())
+        .arg("query")
+        .arg("--table")
+        .arg(table)
+        .args([
+            "--sql",
+            "SELECT repeat('x', 256) AS value FROM range(4096)",
+            "--max-rows",
+            "4096",
+            "--output",
+        ])
+        .arg(&output)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdout = query.stdout.take().ok_or("missing query stdout")?;
+    // The first preview byte is emitted only after publication. Keep the pipe open and undrained.
+    tokio::time::timeout(Duration::from_secs(30), stdout.read_u8()).await??;
+    assert_eq!(std::fs::read_to_string(output)?.lines().count(), 4097);
+    let pid = query.id().ok_or("query exited before preview")?;
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
+    let status = tokio::time::timeout(Duration::from_secs(3), query.wait()).await??;
+    assert_eq!(status.code(), Some(130));
+    Ok(())
+}

@@ -42,10 +42,7 @@ use crate::{
         InvalidTimeIndexGranularitySnafu, OpenTableSnafu, OptimizeTableSnafu, ReadHistorySnafu,
         ReadParquetSourceSnafu, StorageSnafu, VacuumTableSnafu, WriteHistorySnafu,
     },
-    query::{
-        QueryOpts, page_output, preview_message, print_query_result, render_preview,
-        write_query_summary,
-    },
+    query::{QueryOpts, print_query_result},
     shell::cmd_shell,
 };
 
@@ -617,24 +614,15 @@ async fn cmd_query_with_engine(
         eprintln!("Registered table as '{}' (quoted: {quoted})", name);
     }
 
-    let query = session.run_query(&sql, &opts);
-    let res = if opts.output.is_some() {
-        until_interrupted(query).await?
-    } else {
-        query.await?
+    let query = async {
+        let result = session.run_query(&sql, &opts).await?;
+        print_query_result(&result, &opts, pager).await
     };
-    if pager {
-        if let Some(rendered) = render_preview(&res, &opts) {
-            page_output(&rendered)?;
-        }
-        if let Some(message) = preview_message(&res, &opts) {
-            println!("{message}");
-        }
-        write_query_summary(&res, &opts, &mut std::io::stdout())?;
+    if opts.output.is_some() {
+        until_interrupted(query).await
     } else {
-        print_query_result(&res, &opts)?;
+        query.await
     }
-    Ok(())
 }
 
 async fn cmd_query(args: QueryArgs) -> CliResult<()> {
@@ -740,11 +728,11 @@ async fn run() -> CliResult<()> {
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
+        if matches!(e, CliError::Interrupted) {
+            // stderr may share the blocked preview pipe.
+            std::process::exit(130);
+        }
         eprintln!("{e}");
-        std::process::exit(if matches!(e, CliError::Interrupted) {
-            130
-        } else {
-            1
-        });
+        std::process::exit(1);
     }
 }

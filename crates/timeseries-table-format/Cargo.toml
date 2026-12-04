@@ -32,6 +32,7 @@ cli = [
     "dep:terminal_size",
     "dep:tracing-subscriber",
     "tokio/macros",
+    "tokio/io-std",
     "tokio/process",
     "tokio/signal",
     "tokio/rt-multi-thread",

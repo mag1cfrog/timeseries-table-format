@@ -620,7 +620,7 @@ mod tests {
         assert_eq!(res.total_rows, total as u64);
         assert_eq!(res.preview_rows.len(), 12);
 
-        print_query_result(&res, &opts)?;
+        print_query_result(&res, &opts, false).await?;
 
         Ok(())
     }

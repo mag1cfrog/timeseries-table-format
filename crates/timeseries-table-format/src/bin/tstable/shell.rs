@@ -25,10 +25,7 @@ use crate::{
     error::{CliError, CliResult, CreateTableSnafu, OpenTableSnafu},
     make_engine, open_table, parse_commit_metadata_prefix, parse_integer_index_granularity,
     parse_table_root, parse_time_index_granularity, print_commit_history,
-    query::{
-        OutputFormat, QueryOpts, default_table_name, page_output, preview_message,
-        print_query_result, quote_identifier, render_preview, write_query_summary,
-    },
+    query::{OutputFormat, QueryOpts, default_table_name, print_query_result, quote_identifier},
 };
 
 type BoxedEngine = Box<dyn Engine<Error = CliError>>;
@@ -988,17 +985,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 
         let res = match run_result {
             Ok(res) => {
-                if ctx.pager {
-                    if let Some(rendered) = render_preview(&res, &opts) {
-                        let _ = page_output(&rendered);
-                    }
-                    if let Some(message) = preview_message(&res, &opts) {
-                        println!("{message}");
-                    }
-                    let _ = write_query_summary(&res, &opts, &mut std::io::stdout());
-                } else {
-                    let _ = print_query_result(&res, &opts);
-                }
+                let _ = print_query_result(&res, &opts, ctx.pager).await;
                 Some(res)
             }
             Err(e) => {
@@ -1078,17 +1065,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 
         let res = match run_result {
             Ok(res) => {
-                if ctx.pager {
-                    if let Some(rendered) = render_preview(&res, &opts) {
-                        let _ = page_output(&rendered);
-                    }
-                    if let Some(message) = preview_message(&res, &opts) {
-                        println!("{message}");
-                    }
-                    let _ = write_query_summary(&res, &opts, &mut std::io::stdout());
-                } else {
-                    let _ = print_query_result(&res, &opts);
-                }
+                let _ = print_query_result(&res, &opts, ctx.pager).await;
                 Some(res)
             }
             Err(e) => {
