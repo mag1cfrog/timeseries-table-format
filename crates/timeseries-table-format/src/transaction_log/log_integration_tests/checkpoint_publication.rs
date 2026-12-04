@@ -274,3 +274,30 @@ async fn create_rejects_a_restored_checkpoint_before_writing_commit_one() -> Tes
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn published_checkpoint_compresses_every_column_with_zstd() -> TestResult {
+    use parquet::{basic::Compression, file::metadata::ParquetMetaDataReader};
+
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    store
+        .commit_with_expected_version(1, vec![LogAction::AddSegment(sample_segment("one", 1))])
+        .await?;
+    let version = table.write_checkpoint().await?;
+    let file = File::open(tmp.path().join(layout::checkpoint_rel_path(version)))?;
+    let footer = ParquetMetaDataReader::new().parse_and_finish(&file)?;
+    assert_eq!(footer.file_metadata().num_rows(), 1);
+    assert!(footer.num_row_groups() > 0);
+    for group in footer.row_groups() {
+        assert!(group.num_columns() > 0);
+        for column in group.columns() {
+            assert!(
+                matches!(column.compression(), Compression::ZSTD(_)),
+                "{}",
+                column.column_path()
+            );
+        }
+    }
+    Ok(())
+}
