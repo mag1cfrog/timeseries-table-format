@@ -1599,9 +1599,15 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         appended_segment: Option<AppendReport>,
     }
 
+    enum OnExisting {
+        Reject,
+        KeepExisting,
+        KeepNew,
+    }
+
     #[derive(IntoPyObject)]
     enum PythonAppendResult {
-        Strict(AppendReport),
+        Committed(AppendReport),
         KeepExisting(KeepExistingAppendReport),
     }
 
@@ -2229,6 +2235,9 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// entity and index interval, even if payloads differ. The index must be
         /// non-null and input keys unique across batches. A full replay returns
         /// a KeepExistingAppendReport with no appended segment or new version.
+        /// With `on_existing="keep_new"`, incoming rows replace stored rows with the
+        /// same entity and index interval. Input keys must be unique across batches
+        /// and the index non-null. Returns an AppendReport for the incoming segment.
         #[allow(clippy::too_many_arguments)]
         #[pyo3(signature = (source, *, compression=None, max_rows_per_row_group=None, max_bytes_per_row_group=None, commit_retries=None, commit_metadata=None, on_existing="reject"))]
         fn append(
@@ -2248,12 +2257,13 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 table_error_to_py_with_root(py, &table_root_for_err, &entity_columns_for_err, error)
             })?;
 
-            let keep_existing = match on_existing {
-                "reject" => false,
-                "keep_existing" => true,
+            let on_existing = match on_existing {
+                "reject" => OnExisting::Reject,
+                "keep_existing" => OnExisting::KeepExisting,
+                "keep_new" => OnExisting::KeepNew,
                 _ => {
                     return Err(PyValueError::new_err(format!(
-                        "invalid on_existing={on_existing:?}; expected 'reject' or 'keep_existing'"
+                        "invalid on_existing={on_existing:?}; expected 'reject', 'keep_existing', or 'keep_new'"
                     )));
                 }
             };
@@ -2303,16 +2313,22 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 py,
                 rt.as_ref(),
                 async move {
-                    if keep_existing {
-                        let report = table.append_keep_existing(request).await?;
-                        Ok(PythonAppendResult::KeepExisting(KeepExistingAppendReport {
-                            rows_skipped: report.rows_skipped,
-                            appended_segment: report.appended_segment.map(AppendReport::from),
-                        }))
-                    } else {
-                        let report = table.append(request).await?;
-                        Ok(PythonAppendResult::Strict(AppendReport::from(report)))
-                    }
+                    let report = match on_existing {
+                        OnExisting::Reject => table.append(request).await?,
+                        OnExisting::KeepNew => table.append_keep_new(request).await?,
+                        OnExisting::KeepExisting => {
+                            let report = table.append_keep_existing(request).await?;
+                            return Ok(PythonAppendResult::KeepExisting(
+                                KeepExistingAppendReport {
+                                    rows_skipped: report.rows_skipped,
+                                    appended_segment: report
+                                        .appended_segment
+                                        .map(AppendReport::from),
+                                },
+                            ));
+                        }
+                    };
+                    Ok(PythonAppendResult::Committed(AppendReport::from(report)))
                 },
                 move |py, err| {
                     table_error_to_py_with_root(

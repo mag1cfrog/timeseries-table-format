@@ -161,13 +161,51 @@ def test_keep_existing_stream_skips_covered_keys_and_appends_the_rest(tmp_path):
     assert _data_and_coverage_files(root) == files_before
 
 
-def test_keep_existing_duplicate_in_stream_preserves_typed_error(tmp_path):
+@pytest.mark.parametrize(
+    ("start", "expected_rows"),
+    [
+        pytest.param(1, {"ts": [1, 11], "value": [1.0, 2.0]}, id="full-overlap"),
+        pytest.param(
+            11, {"ts": [0, 11, 21], "value": [1.0, 1.0, 2.0]}, id="partial-overlap"
+        ),
+    ],
+)
+def test_keep_new_replaces_rows_in_matching_intervals(tmp_path, start, expected_rows):
+    table, root = _create_table(tmp_path)
+    table.append(_batch())
+    incoming = _batch(start)
+    reader = pa.RecordBatchReader.from_batches(
+        incoming.schema, [incoming.slice(0, 1), incoming.slice(1, 1)]
+    )
+
+    report = table.append(
+        reader,
+        on_existing="keep_new",
+        compression="snappy",
+        commit_metadata={"source": "retry"},
+    )
+
+    assert isinstance(report, ttf.AppendReport)
+    assert report.row_count == 2
+    assert report.committed_version == table.version() == 3
+    assert report.compression == "snappy"
+    assert table.history(limit=1)[0].commit_metadata == {"source": "retry"}
+    session = ttf.Session()
+    session.register_tstable("series", root)
+    assert (
+        session.sql("SELECT ts, value FROM series ORDER BY ts").to_pydict()
+        == expected_rows
+    )
+
+
+@pytest.mark.parametrize("on_existing", ["keep_existing", "keep_new"])
+def test_duplicate_in_stream_preserves_typed_error(tmp_path, on_existing):
     table, root = _create_table(tmp_path)
     batch = _batch()
     table.append(batch)
     reader = pa.RecordBatchReader.from_batches(batch.schema, [batch, batch])
     with pytest.raises(ttf.DuplicateIndexIntervalError) as excinfo:
-        table.append(reader, on_existing="keep_existing")
+        table.append(reader, on_existing=on_existing)
     assert excinfo.value.example_identity == {"symbol": "A"}
     assert getattr(excinfo.value, "table_root", None) == root
     assert table.version() == 2

@@ -448,7 +448,7 @@ class TimeSeriesTable:
         max_bytes_per_row_group: int | None = None,
         commit_retries: int | None = None,
         commit_metadata: dict[str, str] | None = None,
-        on_existing: Literal["reject"] = "reject",
+        on_existing: Literal["reject", "keep_new"] = "reject",
     ) -> AppendReport:
         """Append Arrow data and return its commit report.
 
@@ -465,14 +465,18 @@ class TimeSeriesTable:
         max_bytes_per_row_group:
             Maximum estimated encoded bytes per output Parquet row group. `None` uses 128 MiB.
         commit_retries:
-            Maximum additional commit attempts across compatible, non-overlapping concurrent
-            appends. `None` uses three retries. Zero requires the version held by this handle.
-            The value must be between zero and 2**32 - 1.
+            Maximum additional commit attempts across compatible concurrent appends. `None` uses
+            three retries. Zero requires the version held by this handle. The value must be
+            between zero and 2**32 - 1.
         commit_metadata:
             String keys and values to record with the successful commit, for example
             `{"source": "alpaca", "feed": "sip"}`. Their combined UTF-8 size may be at
             most 64 KiB. Omit this argument or pass an empty dict to leave the commit
             unannotated.
+        on_existing:
+            "reject" raises an error for an existing key. "keep_new" replaces stored rows
+            with the same entity and index interval and appends new keys in the same commit.
+            "keep_new" requires a non-null index and unique input keys across all batches.
 
         Returns
         -------
@@ -488,8 +492,9 @@ class TimeSeriesTable:
         apply only to this append.
         Successful retries include intervening appends in this handle and report the successful
         base in `starting_version`. Each append keeps its own `commit_metadata` across retries.
-        Changes to table metadata or schema, rewrites, overlaps, active publishers and uncertain
-        outcomes stop retrying. Input is consumed once and is not recomputed;
+        Changes to table metadata or schema, rewrites, active publishers and uncertain outcomes
+        stop retrying. On retry, "reject" fails on overlapping keys and "keep_new" checks the
+        latest snapshot for rows to replace. Input is consumed once and is not recomputed;
         use `commit_retries=0` when it depends on values read from this snapshot.
 
         Raises
@@ -502,7 +507,7 @@ class TimeSeriesTable:
         OverflowError
             If `commit_retries` is negative or exceeds 2**32 - 1.
         IndexIntervalOverlapError
-            If incoming coverage overlaps committed coverage for the same entity.
+            If on_existing is "reject" and incoming coverage overlaps stored keys.
         DuplicateIndexIntervalError
             If two incoming rows for one entity occupy the same index interval.
         SchemaMismatchError
