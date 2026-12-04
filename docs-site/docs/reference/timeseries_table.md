@@ -210,7 +210,8 @@ row-group count comes from the completed Parquet footer.
 ## CompactReport
 
 `table.compact()` combines small Parquet files for the same entity and splits large ones.
-It skips mixed-entity segments. The default target is 1 GiB. To request 512 MiB, call
+It skips mixed-entity segments. If the table has no entity columns, the report has
+`no_op=True`. The default target is 1 GiB. To request 512 MiB, call
 `table.compact(target_file_size_bytes=512 * 1024**2)`.
 
 The immutable report records the starting and committed versions and how many segments
