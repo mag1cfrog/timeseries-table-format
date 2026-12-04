@@ -1,7 +1,7 @@
 //! Snapshot-bound preparation for keyed updates. No data or log publication.
 //!
 //! Source rows and projected target keys are externally sorted by an injective
-//! typed encoding, joined, then sorted by segment/physical row. Encoding order
+//! typed encoding, joined, then sorted by segment/visible row. Encoding order
 //! is private and has no relationship to index coverage or chronological order.
 //! Two-way merges bound fan-in even for arbitrarily many runs or a hot key.
 //! Values use Arrow's existing reversible row codec with one snapshot schema.
@@ -269,11 +269,11 @@ fn violation(kind: KeyViolation, input_rows_seen: u64, example_key: UpdateKey) -
 
 /// Values contain keys in configured order (index last), then destinations in
 /// caller-selected order. Each batch has one row, exact canonical types and
-/// nullability. Addresses are ordered by segment path, then physical row number.
+/// nullability. Addresses are ordered by segment path, then visible row index.
 /// The exact key must be rechecked against that source row before replacement.
 pub(crate) struct MatchedUpdate {
     pub(crate) segment_index: usize,
-    pub(crate) row: u64,
+    pub(crate) visible_row_index: u64,
     pub(crate) key: UpdateKey,
     pub(crate) values: RecordBatch,
 }
@@ -369,7 +369,7 @@ impl PreparedUpdates {
         self.remaining_rows -= 1;
         Ok(Some(MatchedUpdate {
             segment_index,
-            row: record.row,
+            visible_row_index: record.row,
             key,
             values,
         }))

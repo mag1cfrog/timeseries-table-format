@@ -264,7 +264,7 @@ async fn shuffled_updates_bind_exact_rows_across_segments_and_leave_table_unchan
     while let Some(update) = prepared.next()? {
         actual.push((
             update.segment_index,
-            update.row,
+            update.visible_row_index,
             update.key,
             update
                 .values
@@ -425,7 +425,7 @@ async fn composite_entities_reordered_columns_and_widening() -> TestResult {
     .await?;
     assert_eq!(prepared.destination_indices, [4, 3]);
     let a = prepared.next()?.ok_or("missing row")?;
-    assert_eq!(a.row, 0);
+    assert_eq!(a.visible_row_index, 0);
     assert_eq!(
         a.key.0[0],
         ("slot".into(), Some(KeyValue::UInt64(u64::MAX)))
@@ -444,7 +444,7 @@ async fn composite_entities_reordered_columns_and_widening() -> TestResult {
             .value(0),
         11
     );
-    assert_eq!(prepared.next()?.ok_or("missing row")?.row, 1);
+    assert_eq!(prepared.next()?.ok_or("missing row")?.visible_row_index, 1);
     assert!(prepared.next()?.is_none());
     fixture.no_scratch()?;
     Ok(())
@@ -981,7 +981,10 @@ async fn sliced_list_and_map_replacements_preserve_nulls_empty_values_and_offset
     assert_eq!(prepared.matched_rows, 3);
     for row in 1..4 {
         let update = prepared.next()?.ok_or("missing nested replacement")?;
-        assert_eq!((update.segment_index, update.row), (0, row as u64));
+        assert_eq!(
+            (update.segment_index, update.visible_row_index),
+            (0, row as u64)
+        );
         let expected = target.slice(row, 1).project(&[0, 2, 1])?;
         assert_eq!(update.key, key_at(&expected, 1, 0)?);
         assert_eq!(update.values, expected);
@@ -1322,7 +1325,7 @@ async fn compact_value_codec_preserves_scalar_bits_and_canonical_types() -> Test
     .await?;
     for row in 0..target.num_rows() {
         let actual = prepared.next()?.ok_or("missing scalar row")?;
-        assert_eq!(actual.row, row as u64);
+        assert_eq!(actual.visible_row_index, row as u64);
         assert_eq!(actual.values.schema(), target.schema());
         assert_eq!(
             actual

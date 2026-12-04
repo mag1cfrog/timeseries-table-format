@@ -524,15 +524,16 @@ async fn rewrite_segment(
         let mut pieces = Vec::new();
         let mut start = 0;
         while next.as_ref().is_some_and(|update| {
-            update.segment_index == segment_index && update.row < row + batch.num_rows() as u64
+            update.segment_index == segment_index
+                && update.visible_row_index < row + batch.num_rows() as u64
         }) {
             let update = next
                 .take()
                 .ok_or_else(|| invalid("missing prepared update"))?;
-            if update.row < row + start as u64 {
+            if update.visible_row_index < row + start as u64 {
                 return Err(invalid("duplicate or regressing prepared row"));
             }
-            let offset = (update.row - row) as usize;
+            let offset = (update.visible_row_index - row) as usize;
             if key_at(&key_batch, key_positions.len(), offset)? != update.key {
                 return Err(invalid("prepared key does not match source row"));
             }
