@@ -75,7 +75,7 @@ pub use crate::metadata::{
     protocol::TableProtocolError,
     table::{TableKind, TableMeta, TableMetaDelta},
 };
-pub use actions::{Commit, LogAction};
+pub use actions::{Commit, CommitHistoryEntry, LogAction};
 pub use log_store::TransactionLogStore;
 pub use segments::{FileFormat, SegmentEntityLayout, SegmentError, SegmentMeta};
 pub use table_state::TableState;
@@ -156,6 +156,17 @@ pub enum CommitError {
         source: serde_json::Error,
         /// Backtrace captured at the transaction-log boundary.
         backtrace: Backtrace,
+    },
+
+    /// The supplied provenance exceeds the per-commit byte limit.
+    #[snafu(display(
+        "Commit metadata contains {size_bytes} bytes of keys and values (limit {limit_bytes})"
+    ))]
+    CommitMetadataTooLarge {
+        /// Combined UTF-8 byte length of the keys and values.
+        size_bytes: usize,
+        /// Maximum combined byte length accepted by the writer.
+        limit_bytes: usize,
     },
 
     /// A commit payload could not be encoded within the log reader's JSON limits.
@@ -241,7 +252,7 @@ pub enum CommitError {
         expected: u64,
         /// Version stored in the payload.
         found: u64,
-        /// Backtrace captured while rebuilding table state.
+        /// Backtrace captured while loading the commit.
         backtrace: Backtrace,
     },
 
@@ -453,6 +464,8 @@ mod tests {
             version: 1,
             base_version: 0,
             timestamp: ts1,
+            operation: None,
+            commit_metadata: Default::default(),
             actions: vec![
                 LogAction::UpdateTableMeta(table_meta),
                 LogAction::AddSegment(seg_meta),
@@ -620,6 +633,8 @@ mod tests {
             version: 1,
             base_version: 0,
             timestamp: ts,
+            operation: None,
+            commit_metadata: Default::default(),
             actions: vec![],
         };
 

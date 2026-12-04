@@ -922,6 +922,49 @@ async fn default_append_retries_without_consuming_its_source_again() -> TestResu
 }
 
 #[tokio::test]
+async fn retried_append_publishes_only_its_own_commit_metadata() -> TestResult {
+    let temp = TempDir::new()?;
+    let location = TableLocation::local(temp.path());
+    let mut stale = TimeSeriesTable::create(location.clone(), timestamp_only_meta()).await?;
+    let mut winner = TimeSeriesTable::open(location).await?;
+    let source = |name: &str| BTreeMap::from([("source".to_owned(), name.to_owned())]);
+
+    let first = AppendRequest::new(timestamp_only_batch(1)?).commit_metadata(source("first"));
+    let winner_version = winner.append(first).await?.committed_version;
+    let second = AppendRequest::new(timestamp_only_batch_starting_at_minute_offset(10, 1)?)
+        .commit_metadata(source("second"));
+    let retried = stale.append(AppendRequest::new(second)).await?;
+    assert_eq!(retried.starting_version, winner_version);
+    assert_eq!(
+        stale.log.load_commit(winner_version).await?.commit_metadata,
+        source("first")
+    );
+    assert_eq!(
+        stale
+            .log
+            .load_commit(retried.committed_version)
+            .await?
+            .commit_metadata,
+        source("second")
+    );
+
+    let third = AppendRequest::new(timestamp_only_batch_starting_at_minute_offset(20, 1)?)
+        .commit_metadata(source("inner"));
+    let cleared = stale
+        .append(AppendRequest::new(third).commit_metadata(BTreeMap::new()))
+        .await?;
+    assert!(
+        stale
+            .log
+            .load_commit(cleared.committed_version)
+            .await?
+            .commit_metadata
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn append_request_retry_overrides_are_inherited_and_can_disable_rebase() -> TestResult {
     for (inner, outer) in [
         (None, None),

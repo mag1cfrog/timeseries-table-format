@@ -130,9 +130,12 @@ impl TimeSeriesTable {
             }
 
             let new_version = log
-                .commit_with_expected_version(
+                .publish_commit(
                     0,
+                    "create",
                     vec![LogAction::UpdateTableMeta(table_meta.clone())],
+                    Default::default(),
+                    || {},
                 )
                 .await
                 .map_err(CreateTableError::from)?;

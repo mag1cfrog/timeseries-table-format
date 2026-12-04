@@ -80,7 +80,7 @@ Log actions:
 `append` and `AppendWriter::commit` retry confirmed version conflicts up to three times
 by default, with bounded backoff using Tokio's timer. Retries reuse the completed Parquet
 file, metadata, and segment coverage. They require an established canonical schema,
-unchanged metadata and protocol, and intervening commits that only append segments and
+unchanged table metadata and protocol, and intervening commits that only append segments and
 update coverage. Actual overlap, active publishers, cleanup failures, and uncertain
 publication outcomes stop retrying. Success updates the handle to include intervening
 appends; `AppendReport::starting_version` identifies the successful commit base.

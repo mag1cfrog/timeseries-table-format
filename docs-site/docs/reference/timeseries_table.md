@@ -19,8 +19,7 @@ columns remain ordinary SQL columns for filtering and grouping.
 
 ## Append Arrow data
 
-`TimeSeriesTable.append(source, *, compression=None, max_rows_per_row_group=None,
-max_bytes_per_row_group=None)` accepts these sources:
+[`TimeSeriesTable.append`](#timeseries_table_format.TimeSeriesTable.append) accepts the following Arrow sources.
 
 | Source | Behavior |
 |---|---|
@@ -34,7 +33,9 @@ writer settings. Use `table.append(source).committed_version` when only the new 
 needed. The method does not accept file paths, pandas or NumPy objects, mappings, row iterables, or
 arbitrary iterables of batches. Convert those inputs to one of the supported Arrow forms explicitly.
 
-The keyword-only settings control the physical layout of the new table-owned Parquet segment:
+Use `commit_metadata` to record string key-value pairs with this append and
+`commit_retries` to set the retry budget for version conflicts.
+The following settings control the physical layout of the new table-owned Parquet segment.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -181,6 +182,16 @@ An old registration rejects newly planned scans when it detects a schema change.
 [Table protocol compatibility](../concepts/table_protocol.md) for unsupported-client rejection.
 
 ::: timeseries_table_format.TimeSeriesTable
+    options:
+      members: true
+      show_source: false
+
+## CommitHistoryEntry
+
+[`TimeSeriesTable.history`](#timeseries_table_format.TimeSeriesTable.history) returns one entry per
+published table version, newest first.
+
+::: timeseries_table_format.CommitHistoryEntry
     options:
       members: true
       show_source: false

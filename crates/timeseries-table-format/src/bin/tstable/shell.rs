@@ -1,11 +1,12 @@
 use std::{
+    collections::BTreeMap,
     io::{self, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use chrono::Local;
-use clap::ValueEnum;
+use clap::{Parser, ValueEnum};
 use rustyline::{DefaultEditor, error::ReadlineError};
 use snafu::ResultExt;
 use terminal_size::terminal_size;
@@ -20,10 +21,11 @@ use timeseries_table_format::{
 use tokio::runtime::Handle;
 
 use crate::{
-    BackendArg, IndexTypeArg, append_parquet_file,
+    BackendArg, HistoryOptions, IndexTypeArg, append_parquet_file,
     engine::{Engine, QuerySession},
     error::{CliError, CliResult, CreateTableSnafu, OpenTableSnafu, StorageSnafu},
-    make_engine, open_table, parse_integer_index_granularity, parse_time_index_granularity,
+    make_engine, open_table, parse_commit_metadata_prefix, parse_integer_index_granularity,
+    parse_time_index_granularity, print_commit_history,
     query::{
         OutputFormat, QueryOpts, default_table_name, page_output, preview_message,
         print_query_result, quote_identifier, render_preview, write_query_summary,
@@ -63,6 +65,15 @@ struct ShellContext {
     last_status: Option<StatusInfo>,
 }
 
+impl ShellContext {
+    async fn refresh_query_session_if_changed(&mut self, table_changed: bool) -> CliResult<()> {
+        if table_changed {
+            self.session = self.engine.prepare_session_from_table(&self.table).await?;
+        }
+        Ok(())
+    }
+}
+
 struct StatusInfo {
     label: String,
     elapsed: Option<Duration>,
@@ -73,7 +84,8 @@ fn print_help() {
     println!(
         r#"commands:
   refresh
-  append <parquet_path>
+  append [--commit-metadata JSON] <parquet_path>
+  history [--limit N]
   query [--max-rows N] [--format csv|jsonl] [--output PATH] [--timing] [--explain] [--] <sql>
   explain [--max-rows N] [--format csv|jsonl] [--output PATH] [--timing] [--] <sql>
   \timing           toggle per-command elapsed time
@@ -325,19 +337,37 @@ async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
     Ok(())
 }
 
+async fn append_shell_input(
+    table: &mut TimeSeriesTable,
+    table_root: &Path,
+    input: &str,
+) -> CliResult<u64> {
+    let input = input.trim();
+    let (path, metadata) = match input.split_once(char::is_whitespace) {
+        Some(("--commit-metadata", rest)) => {
+            let (metadata, path) = parse_commit_metadata_prefix(rest)
+                .map_err(|reason| CliError::InvalidShellAppend { reason })?;
+            if !path.starts_with(char::is_whitespace) || path.trim().is_empty() {
+                return Err(CliError::InvalidShellAppend {
+                    reason: "expected a Parquet path after the commit metadata".into(),
+                });
+            }
+            (path.trim_start(), metadata)
+        }
+        _ => (input, BTreeMap::new()),
+    };
+    table.refresh().await.context(OpenTableSnafu {
+        table: table_root.display().to_string(),
+    })?;
+    append_parquet_file(table, table_root, Path::new(path), metadata).await
+}
+
 async fn append_first_segment(table_root: &Path, table: &mut TimeSeriesTable) -> CliResult<()> {
     loop {
-        let parquet_path = prompt_non_empty("first segment parquet path: ")?;
-        let parquet_path = PathBuf::from(parquet_path);
-
-        if let Err(e) = table.refresh().await.context(OpenTableSnafu {
-            table: table_root.display().to_string(),
-        }) {
-            println!("{e}");
-            continue;
-        }
-
-        match append_parquet_file(table, table_root, &parquet_path).await {
+        let input = prompt_non_empty(
+            "first segment parquet path (optional prefix: --commit-metadata JSON): ",
+        )?;
+        match append_shell_input(table, table_root, &input).await {
             Ok(version) => {
                 println!("appended table version: {version}");
                 break;
@@ -802,6 +832,36 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
         });
     }
 
+    if trimmed.split_whitespace().next() == Some("history") {
+        match HistoryOptions::try_parse_from(trimmed.split_whitespace()) {
+            Ok(options) => {
+                let start = Instant::now();
+                let result = match ctx.table.refresh().await.context(OpenTableSnafu {
+                    table: ctx.table_root.display().to_string(),
+                }) {
+                    Ok(changed) => {
+                        ctx.refresh_query_session_if_changed(changed).await?;
+                        print_commit_history(&ctx.table, &ctx.table_root, options.limit).await
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    println!("{error}");
+                }
+                let elapsed = start.elapsed();
+                set_status(ctx, "history", Some(elapsed));
+                if ctx.timing {
+                    eprintln!("history elapsed_ms: {}", elapsed.as_millis());
+                }
+            }
+            Err(error) => print!("{error}"),
+        }
+        return Ok(CommandResult {
+            action: CommandAction::Continue,
+            query_result: None,
+        });
+    }
+
     if trimmed == "refresh" {
         let start = Instant::now();
         let changed = ctx.table.refresh().await.map_err(|e| CliError::OpenTable {
@@ -821,10 +881,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
                     println!("refreshed: {changed}");
                 }
 
-                // Rebuild query session only when the table actually changed.
-                if changed {
-                    ctx.session = ctx.engine.prepare_session_from_table(&ctx.table).await?;
-                }
+                ctx.refresh_query_session_if_changed(changed).await?;
             }
             Err(e) => println!("{e}"),
         }
@@ -838,19 +895,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 
     if let Some(rest) = trimmed.strip_prefix("append ") {
         let start = Instant::now();
-        // 1) refresh first
-        if let Err(e) = ctx.table.refresh().await.context(OpenTableSnafu {
-            table: ctx.table_root.display().to_string(),
-        }) {
-            println!("{e}");
-            return Ok(CommandResult {
-                action: CommandAction::Continue,
-                query_result: None,
-            });
-        }
-
-        let parquet_path = PathBuf::from(rest.trim());
-        match append_parquet_file(&mut ctx.table, &ctx.table_root, &parquet_path).await {
+        match append_shell_input(&mut ctx.table, &ctx.table_root, rest).await {
             Ok(version) => {
                 if ctx.timing {
                     println!(
@@ -899,9 +944,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
         let refresh_start = Instant::now();
         let refreshed = match ctx.table.refresh().await {
             Ok(changed) => {
-                if changed {
-                    ctx.session = ctx.engine.prepare_session_from_table(&ctx.table).await?;
-                }
+                ctx.refresh_query_session_if_changed(changed).await?;
                 changed
             }
 
@@ -988,9 +1031,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
         let refresh_start = Instant::now();
         let refreshed = match ctx.table.refresh().await {
             Ok(changed) => {
-                if changed {
-                    ctx.session = ctx.engine.prepare_session_from_table(&ctx.table).await?;
-                }
+                ctx.refresh_query_session_if_changed(changed).await?;
                 changed
             }
             Err(e) => {
@@ -1300,7 +1341,13 @@ mod tests {
 
         let rel = "data/segment.parquet";
         test_common::write_parquet_rows(&tmp.path().join(rel), rows)?;
-        append_parquet_file(&mut table, tmp.path(), &tmp.path().join(rel)).await?;
+        append_parquet_file(
+            &mut table,
+            tmp.path(),
+            &tmp.path().join(rel),
+            Default::default(),
+        )
+        .await?;
 
         Ok(tmp)
     }
@@ -1321,6 +1368,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_updates_status_with_timing_off() -> TestResult<()> {
+        let tmp = build_table_with_rows(1).await?;
+        let (mut ctx, _) = build_context(tmp.path().to_path_buf(), BackendArg::DataFusion).await?;
+        process_command(&mut ctx, "history --limit 0").await?;
+        let status = ctx.last_status.expect("last command status");
+        assert_eq!(status.label, "history");
+        assert!(status.elapsed.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn shell_query_auto_refreshes_after_external_append() -> TestResult<()> {
         let tmp = build_table_with_rows(4).await?;
         let (mut ctx, table_name) =
@@ -1336,7 +1394,13 @@ mod tests {
         test_common::write_parquet_rows_with_base(&tmp.path().join(rel), 3, 1_700_000_100_000)?;
         let location = TableLocation::local(tmp.path());
         let mut other = TimeSeriesTable::open(location).await?;
-        append_parquet_file(&mut other, tmp.path(), &tmp.path().join(rel)).await?;
+        append_parquet_file(
+            &mut other,
+            tmp.path(),
+            &tmp.path().join(rel),
+            Default::default(),
+        )
+        .await?;
 
         let res = process_command(&mut ctx, &query_sql(&table_name))
             .await?
@@ -1381,7 +1445,13 @@ mod tests {
         test_common::write_parquet_rows_with_base(&tmp.path().join(rel), 3, 1_700_000_100_000)?;
         let location = TableLocation::local(tmp.path());
         let mut other = TimeSeriesTable::open(location.clone()).await?;
-        append_parquet_file(&mut other, tmp.path(), &tmp.path().join(rel)).await?;
+        append_parquet_file(
+            &mut other,
+            tmp.path(),
+            &tmp.path().join(rel),
+            Default::default(),
+        )
+        .await?;
 
         let current_version = other.current_version().await?;
         assert!(current_version > ctx.table.state().version);
@@ -1412,6 +1482,36 @@ mod tests {
         process_command(&mut ctx, "refresh").await?;
         assert_eq!(rebuild_table_state_count(), 0);
 
+        Ok(())
+    }
+
+    #[cfg(feature = "test-counters")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn shell_history_reuses_snapshot_until_an_external_append() -> TestResult<()> {
+        use timeseries_table_format::transaction_log::table_state::{
+            rebuild_table_state_count, reset_rebuild_table_state_count,
+        };
+        let tmp = build_table_with_rows(1).await?;
+        let (mut ctx, table_name) =
+            build_context(tmp.path().to_path_buf(), BackendArg::DataFusion).await?;
+
+        let path = tmp.path().join("next.parquet");
+        test_common::write_parquet_rows_with_base(&path, 2, 1_700_000_100_000)?;
+        let mut writer = TimeSeriesTable::open(TableLocation::local(tmp.path())).await?;
+        let version = append_parquet_file(&mut writer, tmp.path(), &path, BTreeMap::new()).await?;
+
+        reset_rebuild_table_state_count();
+        process_command(&mut ctx, "history --limit 1").await?;
+        assert_eq!(ctx.table.state().version, version);
+        assert_eq!(rebuild_table_state_count(), 1);
+        process_command(&mut ctx, "history --limit 1").await?;
+        let rows = process_command(&mut ctx, &query_sql(&table_name))
+            .await?
+            .query_result
+            .expect("query result")
+            .total_rows;
+        assert_eq!(rows, 3);
+        assert_eq!(rebuild_table_state_count(), 1);
         Ok(())
     }
 

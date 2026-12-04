@@ -4,7 +4,7 @@ use snafu::{ResultExt, Snafu};
 
 use crate::{
     table::{TableError, TimeSeriesTable},
-    transaction_log::{CommitError, IndexSpec, TableKind, TableState},
+    transaction_log::{CommitError, CommitHistoryEntry, IndexSpec, TableKind, TableState},
 };
 
 /// Errors owned by table state reads and refreshes.
@@ -36,6 +36,39 @@ fn time_series_index_from_state(state: &TableState) -> Result<IndexSpec, TableSt
 }
 
 impl TimeSeriesTable {
+    /// Return published versions in this handle's snapshot, newest first.
+    ///
+    /// Read at most `limit` commit files, or all versions when `limit` is `None`.
+    /// Reads the commit log without opening data or coverage files. Call [`Self::refresh`]
+    /// to include newer commits from another handle.
+    ///
+    /// # Errors
+    /// Returns [`TableError::StateAccess`] if a commit cannot be read or decoded.
+    pub async fn history(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<Vec<CommitHistoryEntry>, TableError> {
+        let mut entries = Vec::new();
+        for version in (1..=self.state.version)
+            .rev()
+            .take(limit.unwrap_or(usize::MAX))
+        {
+            let commit = self
+                .log
+                .load_commit(version)
+                .await
+                .map_err(TableStateAccessError::from)
+                .context(crate::table::error::StateAccessSnafu)?;
+            entries.push(CommitHistoryEntry {
+                version: commit.version,
+                timestamp: commit.timestamp,
+                operation: commit.operation,
+                commit_metadata: commit.commit_metadata,
+            });
+        }
+        Ok(entries)
+    }
+
     /// Load the current log version without mutating the in-memory state.
     pub async fn current_version(&self) -> Result<u64, TableError> {
         self.log

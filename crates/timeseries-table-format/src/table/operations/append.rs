@@ -16,7 +16,7 @@ pub use writer::AppendWriter;
 
 use error::AppendError;
 
-use std::{marker::PhantomData, path::Path, time::Instant};
+use std::{collections::BTreeMap, marker::PhantomData, path::Path, time::Instant};
 
 use arrow::{
     array::{RecordBatch as ArrowRecordBatch, RecordBatchIterator, RecordBatchReader},
@@ -380,6 +380,7 @@ struct FinishedAppendSegment {
     data_guard: storage::FileCleanupGuard,
     settings: AppendWriterOptions,
     prepared: Option<PreparedAppendSegment>,
+    commit_metadata: BTreeMap<String, String>,
 }
 
 struct PreparedAppendSegment {
@@ -391,24 +392,6 @@ struct PreparedAppendSegment {
 }
 
 impl FinishedAppendSegment {
-    async fn publish(
-        &mut self,
-        table: &mut TimeSeriesTable,
-        next_version: u64,
-        telemetry: &mut AppendTelemetry,
-    ) -> Result<AppendReport, AppendError> {
-        table
-            .publish_generated_parquet_segment(
-                &self.relative_path,
-                next_version,
-                &mut self.data_guard,
-                telemetry,
-                self.settings,
-                &mut self.prepared,
-            )
-            .await
-    }
-
     async fn rollback(
         mut self,
         table: &TimeSeriesTable,
@@ -504,6 +487,7 @@ impl PendingAppendSegment {
     async fn finish(
         self,
         table: &TimeSeriesTable,
+        commit_metadata: BTreeMap<String, String>,
         telemetry: &mut AppendTelemetry,
     ) -> Result<FinishedAppendSegment, AppendError> {
         let Self {
@@ -532,6 +516,7 @@ impl PendingAppendSegment {
             data_guard,
             settings,
             prepared: None,
+            commit_metadata,
         })
     }
 }
@@ -593,6 +578,12 @@ pub trait IntoRecordBatchReader<SourceKind = RecordBatchReaderSourceKind> {
         None
     }
 
+    /// Take the user metadata for this append's commit.
+    #[doc(hidden)]
+    fn take_commit_metadata(&mut self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
     /// Convert this source without collecting its batches.
     fn into_record_batch_reader(self) -> Result<Self::Reader, AppendError>;
 }
@@ -614,6 +605,7 @@ pub struct AppendRequest<S> {
     max_rows_per_row_group: Option<usize>,
     max_bytes_per_row_group: Option<usize>,
     commit_retries: Option<u32>,
+    commit_metadata: Option<BTreeMap<String, String>>,
 }
 
 impl<S> AppendRequest<S> {
@@ -628,6 +620,7 @@ impl<S> AppendRequest<S> {
             max_rows_per_row_group: None,
             max_bytes_per_row_group: None,
             commit_retries: None,
+            commit_metadata: None,
         }
     }
 
@@ -655,6 +648,15 @@ impl<S> AppendRequest<S> {
     /// source is inspected or consumed.
     pub fn max_bytes_per_row_group(mut self, max_bytes_per_row_group: usize) -> Self {
         self.max_bytes_per_row_group = Some(max_bytes_per_row_group);
+        self
+    }
+
+    /// Attach string key-value metadata to the commit that publishes this append.
+    ///
+    /// The combined UTF-8 size of the keys and values may be at most 64 KiB.
+    /// An explicit map replaces any metadata carried by the source.
+    pub fn commit_metadata(mut self, metadata: BTreeMap<String, String>) -> Self {
+        self.commit_metadata = Some(metadata);
         self
     }
 
@@ -698,6 +700,12 @@ where
     fn effective_commit_retries(&self) -> Option<u32> {
         self.commit_retries
             .or_else(|| self.source.effective_commit_retries())
+    }
+
+    fn take_commit_metadata(&mut self) -> BTreeMap<String, String> {
+        self.commit_metadata
+            .take()
+            .unwrap_or_else(|| self.source.take_commit_metadata())
     }
 
     fn into_record_batch_reader(self) -> Result<Self::Reader, AppendError> {
@@ -825,13 +833,12 @@ impl TimeSeriesTable {
 
     async fn publish_generated_parquet_segment(
         &mut self,
-        relative_path: &str,
+        segment: &mut FinishedAppendSegment,
         next_version: u64,
-        owned_data_guard: &mut storage::FileCleanupGuard,
         telemetry: &mut AppendTelemetry,
-        writer_settings: AppendWriterOptions,
-        prepared: &mut Option<PreparedAppendSegment>,
     ) -> Result<AppendReport, AppendError> {
+        let relative_path = segment.relative_path.as_str();
+        let writer_settings = segment.settings;
         let rel_path = Path::new(relative_path);
         let expected_version = self.state.version;
 
@@ -840,7 +847,7 @@ impl TimeSeriesTable {
         ensure_existing_segments_have_coverage(&self.state)?;
 
         // 1) Segment meta + schema.
-        let prepared = match prepared {
+        let prepared = match &mut segment.prepared {
             Some(prepared) => prepared,
             slot => {
                 let (meta, report) =
@@ -1091,11 +1098,17 @@ impl TimeSeriesTable {
         telemetry.start_phase("transaction_commit");
         let new_version = match self
             .log
-            .commit_with_path_preservation(expected_version, actions, || {
-                owned_data_guard.disarm();
-                segment_sidecar_guard.disarm();
-                snapshot_sidecar_guard.disarm();
-            })
+            .publish_commit(
+                expected_version,
+                "append",
+                actions,
+                segment.commit_metadata.clone(),
+                || {
+                    segment.data_guard.disarm();
+                    segment_sidecar_guard.disarm();
+                    snapshot_sidecar_guard.disarm();
+                },
+            )
             .await
         {
             Ok(version) => version,
@@ -1300,7 +1313,7 @@ impl TimeSeriesTable {
             outcome = tracing::field::Empty
         )
     )]
-    pub async fn append<S, SourceKind>(&mut self, source: S) -> Result<AppendReport, TableError>
+    pub async fn append<S, SourceKind>(&mut self, mut source: S) -> Result<AppendReport, TableError>
     where
         S: IntoRecordBatchReader<SourceKind>,
     {
@@ -1308,6 +1321,9 @@ impl TimeSeriesTable {
         let preparation = (|| {
             self.ensure_write_compatible().map_err(AppendError::from)?;
 
+            let commit_metadata = source.take_commit_metadata();
+            crate::transaction_log::log_store::validate_commit_metadata_size(&commit_metadata)
+                .map_err(AppendError::from)?;
             let writer_settings = AppendWriterOptions::from_source(&source).validate()?;
             let span = tracing::Span::current();
             span.record("compression", writer_settings.compression.as_str());
@@ -1327,9 +1343,10 @@ impl TimeSeriesTable {
                 source.into_record_batch_reader()?,
                 writer_settings,
                 commit_retries,
+                commit_metadata,
             ))
         })();
-        let (reader, options, commit_retries) = match preparation {
+        let (reader, options, commit_retries, commit_metadata) = match preparation {
             Ok(prepared) => prepared,
             Err(error) => {
                 telemetry.record_failure(&error);
@@ -1346,7 +1363,7 @@ impl TimeSeriesTable {
                 tokio::task::yield_now().await;
             }
             writer
-                .commit_inner(commit_retries)
+                .commit_inner(commit_retries, commit_metadata)
                 .await?
                 .ok_or(AppendError::EmptyInput)
         }
@@ -1453,7 +1470,7 @@ mod tests {
 
         segment.write(&second)?;
         let report = segment
-            .commit_with_retry(&mut table, 2, 0, &mut telemetry)
+            .commit_with_retry(&mut table, 2, 0, BTreeMap::new(), &mut telemetry)
             .await?;
         assert_eq!(report.starting_version, 1);
         assert_eq!(report.committed_version, 2);
@@ -2536,6 +2553,32 @@ mod tests {
             assert_eq!(reopened.state().version, 2);
             assert_eq!(reopened.state().segments.len(), 1);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_commit_metadata_is_rejected_before_reading_append_input() -> TestResult {
+        let temp = TempDir::new()?;
+        let mut table =
+            TimeSeriesTable::create(TableLocation::local(temp.path()), make_basic_table_meta())
+                .await?;
+        let batch = time_series_batch(vec![0], vec!["A"], vec![1.0])?;
+        let (reader, observations) = InstrumentedReader::new(batch.schema(), vec![Ok(batch)]);
+        let metadata = BTreeMap::from([("k".into(), "v".repeat(64 * 1024))]);
+        let request = AppendRequest::new(reader).commit_metadata(metadata);
+        assert!(matches!(
+            table.append(request).await,
+            Err(TableError::Append {
+                source: AppendError::Commit {
+                    source: CommitError::CommitMetadataTooLarge { .. }
+                }
+            })
+        ));
+        assert_eq!(observations.schema_calls.get(), 0);
+        assert_eq!(observations.next_calls.get(), 0);
+        assert_eq!(table.log.load_current_version().await?, 1);
+        assert!(data_files(temp.path())?.is_empty());
+        assert!(coverage_files(temp.path())?.is_empty());
         Ok(())
     }
 
@@ -5865,21 +5908,18 @@ mod tests {
         )?;
         data_guard.arm();
         let mut telemetry = AppendTelemetry::new(false);
+        let mut segment = FinishedAppendSegment {
+            relative_path: segment_path.into(),
+            data_guard,
+            settings: AppendWriterSettings::default(),
+            prepared: None,
+            commit_metadata: BTreeMap::new(),
+        };
         let source = table
-            .publish_generated_parquet_segment(
-                segment_path,
-                2,
-                &mut data_guard,
-                &mut telemetry,
-                AppendWriterSettings::default(),
-                &mut None,
-            )
+            .publish_generated_parquet_segment(&mut segment, 2, &mut telemetry)
             .await
             .expect_err("corrupt generated Parquet must fail metadata loading");
-        let source = table
-            .rollback_created_artifacts(&[segment_path.to_string()], source)
-            .await;
-        data_guard.disarm();
+        let source = segment.rollback(&table, source, &mut telemetry).await;
         let error = crate::table::error::AppendSnafu.into_error(source);
 
         assert!(matches!(

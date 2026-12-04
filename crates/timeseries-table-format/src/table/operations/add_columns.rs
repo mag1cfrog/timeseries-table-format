@@ -72,9 +72,12 @@ impl TimeSeriesTable {
             let next = self.state.table_meta.with_added_columns(columns)?;
             let version = self
                 .log
-                .commit_with_expected_version(
+                .publish_commit(
                     self.state.version,
+                    "add_columns",
                     vec![LogAction::UpdateTableMeta(next.clone())],
+                    Default::default(),
+                    || {},
                 )
                 .await?;
             self.state.table_meta = next;

@@ -514,7 +514,13 @@ impl TimeSeriesTable {
 
             let new_version = match self
                 .log
-                .commit_with_expected_version(starting_version, actions)
+                .publish_commit(
+                    starting_version,
+                    "optimize",
+                    actions,
+                    Default::default(),
+                    || {},
+                )
                 .await
             {
                 Ok(version) => version,

@@ -117,13 +117,15 @@ specification determines the column and type; append accepts no override.
 ```bash
 tstable append \
   --table ./data/my_table \
-  --parquet ./incoming/new_data.parquet
+  --parquet ./incoming/new_data.parquet \
+  --commit-metadata '{"source":"alpaca","feed":"sip"}'
 ```
 
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--table` | Yes | Path to an existing table |
 | `--parquet` | Yes | Path to the Parquet file to append |
+| `--commit-metadata` | | JSON object with string values, stored with this append. Keys and values together can use up to 64 KiB of UTF-8. |
 | `--timing` | | Print elapsed time |
 
 **Notes:**
@@ -140,6 +142,23 @@ tstable append \
 - Different complete identities may use the same interval; a table without entity columns has one
   table-wide implicit identity
 - Schema must be compatible with existing data (if any)
+
+---
+
+### `history` - Read commit history
+
+```bash
+tstable history --table ./data/my_table
+```
+
+Each line is one JSON object, newest version first. Pass `--limit 10` for the ten most recent versions, or omit the flag for all versions. For example, after the append above:
+
+```jsonl
+{"version":2,"timestamp":"2026-10-02T12:00:00Z","operation":"append","commit_metadata":{"feed":"sip","source":"alpaca"}}
+{"version":1,"timestamp":"2026-10-02T11:59:00Z","operation":"create","commit_metadata":{}}
+```
+
+Versions with no user metadata show `{}`. Older commits that lack an operation name show `null` for `operation`.
 
 ---
 
@@ -333,7 +352,8 @@ index column, index type, index granularity, optional timestamp timezone, and en
 | `query <sql>` | Run a SQL query |
 | `query --max-rows 100 <sql>` | Query with options |
 | `explain <sql>` | Show query execution plan |
-| `append <parquet_path>` | Append a new segment |
+| `append [--commit-metadata JSON] <parquet_path>` | Append a segment, optionally recording provenance |
+| `history [--limit N]` | Show the latest N table commits, or all commits if omitted |
 | `refresh` | Reload table state from disk |
 | `\timing` | Toggle elapsed time display |
 | `\pager` | Toggle pager output |
@@ -342,6 +362,13 @@ index column, index type, index granularity, optional timestamp timezone, and en
 | `clear` | Clear screen |
 | `help` | Show all commands |
 | `exit` | Exit the shell |
+
+In the interactive shell, enter the JSON object directly. The rest of the line is the Parquet path, which can contain spaces.
+
+```text
+append --commit-metadata {"source": "daily import"} ./incoming/stock bars.parquet
+history
+```
 
 **Query flags in shell:**
 ```

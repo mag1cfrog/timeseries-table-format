@@ -9,7 +9,7 @@ mod tokio_runner;
 #[pyo3::pymodule]
 mod _native {
 
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{c_char, c_void};
     use std::sync::{Arc, Mutex};
 
@@ -52,6 +52,7 @@ mod _native {
             VacuumArtifactReason as CoreVacuumArtifactReason, VacuumError as CoreVacuumError,
             VacuumMode as CoreVacuumMode, VacuumReport as CoreVacuumReport,
         },
+        transaction_log::log_store::validate_commit_metadata_size,
     };
 
     use crate::error_map::{datafusion_error_to_py, storage_error_to_py};
@@ -1540,6 +1541,15 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         }
     }
 
+    /// Provenance for one published table version.
+    #[pyclass(frozen, get_all)]
+    struct CommitHistoryEntry {
+        version: u64,
+        timestamp: DateTime<Utc>,
+        operation: Option<String>,
+        commit_metadata: BTreeMap<String, String>,
+    }
+
     /// Result of one successfully committed append operation.
     #[pyclass(frozen, get_all)]
     struct AppendReport {
@@ -2087,6 +2097,43 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             self.inner.state().version
         }
 
+        /// Return this handle's commit history, newest version first.
+        ///
+        /// Each entry has a version, UTC timestamp, operation name (None for older
+        /// commits), and commit_metadata. Reopen the table to see another writer's
+        /// later commits. Vacuum retains the commit log.
+        /// Pass limit=N to read at most N entries. Omit it for the full history.
+        #[pyo3(signature = (limit=None))]
+        fn history(
+            &self,
+            py: Python<'_>,
+            limit: Option<usize>,
+        ) -> PyResult<Vec<CommitHistoryEntry>> {
+            let rt = tokio_runner::global_runtime()?;
+            let entries = tokio_runner::run_blocking_map_err(
+                py,
+                rt.as_ref(),
+                self.inner.history(limit),
+                |py, error| {
+                    table_error_to_py_with_root(
+                        py,
+                        &self.table_root,
+                        &self.inner.index_spec().entity_columns,
+                        error,
+                    )
+                },
+            )?;
+            Ok(entries
+                .into_iter()
+                .map(|entry| CommitHistoryEntry {
+                    version: entry.version,
+                    timestamp: entry.timestamp,
+                    operation: entry.operation,
+                    commit_metadata: entry.commit_metadata,
+                })
+                .collect())
+        }
+
         /// Return the index specification as a Python dict.
         ///
         /// Returns
@@ -2159,16 +2206,19 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// The stream is consumed lazily while the GIL is released.
         /// Compatible concurrent appends are retried up to three times by default.
         /// Set `commit_retries=0` for strict version checking against this handle.
-        #[pyo3(signature = (source, *, compression=None, max_rows_per_row_group=None, max_bytes_per_row_group=None, commit_retries=None))]
+        /// `commit_metadata` accepts a dict of string keys and values, up to 64 KiB
+        /// of UTF-8 in total. It is recorded with the successful commit.
+        #[pyo3(signature = (source, *, compression=None, max_rows_per_row_group=None, max_bytes_per_row_group=None, commit_retries=None, commit_metadata=None))]
         fn append(
             &mut self,
-            py: Python<'_>,
             source: &Bound<'_, PyAny>,
             compression: Option<&str>,
             max_rows_per_row_group: Option<isize>,
             max_bytes_per_row_group: Option<isize>,
             commit_retries: Option<u32>,
+            commit_metadata: Option<BTreeMap<String, String>>,
         ) -> PyResult<AppendReport> {
+            let py = source.py();
             let table_root_for_err = self.table_root.clone();
             let entity_columns_for_err = self.inner.index_spec().entity_columns.clone();
             self.inner.ensure_append_supported().map_err(|error| {
@@ -2193,8 +2243,15 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             let max_bytes_per_row_group =
                 positive_append_limit("max_bytes_per_row_group", max_bytes_per_row_group)?;
 
+            if let Some(metadata) = &commit_metadata {
+                validate_commit_metadata_size(metadata)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            }
             let reader = record_batch_reader_from_python(source)?;
             let mut request = AppendRequest::new(reader);
+            if let Some(metadata) = commit_metadata {
+                request = request.commit_metadata(metadata);
+            }
             if let Some(compression) = compression {
                 request = request.compression(compression);
             }
@@ -3153,6 +3210,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         // Export classes
         m.add_class::<Session>()?;
         m.add_class::<AppendReport>()?;
+        m.add_class::<CommitHistoryEntry>()?;
         m.add_class::<UpdateRowsReport>()?;
         m.add_class::<OptimizeReport>()?;
         m.add_class::<VacuumArtifact>()?;

@@ -13,7 +13,7 @@ async fn finish_segment(table: &TimeSeriesTable) -> Result<FinishedAppendSegment
     .await?;
     pending.write(&batch)?;
     drop(batch);
-    pending.finish(table, &mut telemetry).await
+    pending.finish(table, BTreeMap::new(), &mut telemetry).await
 }
 
 #[tokio::test]
@@ -33,7 +33,9 @@ async fn finished_segment_reuses_its_file_after_a_definite_conflict() -> TestRes
     let mut telemetry = AppendTelemetry::new(false);
 
     assert!(matches!(
-        finished.publish(&mut stale, 2, &mut telemetry).await,
+        stale
+            .publish_generated_parquet_segment(&mut finished, 2, &mut telemetry)
+            .await,
         Err(AppendError::Commit {
             source: CommitError::Conflict {
                 expected: 1,
@@ -48,7 +50,9 @@ async fn finished_segment_reuses_its_file_after_a_definite_conflict() -> TestRes
     assert_eq!(data_files(temp.path())?.len(), 2);
 
     let mut candidate = TimeSeriesTable::open(location.clone()).await?;
-    let report = finished.publish(&mut candidate, 3, &mut telemetry).await?;
+    let report = candidate
+        .publish_generated_parquet_segment(&mut finished, 3, &mut telemetry)
+        .await?;
     assert_eq!(report.starting_version, 2);
     assert_eq!(report.committed_version, 3);
     assert_eq!(report.segment_path, path);
@@ -100,8 +104,12 @@ async fn dropping_or_cancelling_a_retained_segment_only_removes_its_file() -> Te
             .join(winner.state().segments.keys().next().ok_or("winner")?);
         let winner_bytes = std::fs::read(&winner_path)?;
         assert!(matches!(
-            finished
-                .publish(&mut stale, 2, &mut AppendTelemetry::new(false))
+            stale
+                .publish_generated_parquet_segment(
+                    &mut finished,
+                    2,
+                    &mut AppendTelemetry::new(false)
+                )
                 .await,
             Err(AppendError::Commit {
                 source: CommitError::Conflict { .. }
@@ -149,8 +157,8 @@ async fn cancelling_publication_after_a_conflict_preserves_the_winners_artifacts
         .filter(|path| !path.ends_with(&finished.relative_path))
         .collect::<Vec<_>>();
     assert!(matches!(
-        finished
-            .publish(&mut stale, 2, &mut AppendTelemetry::new(false))
+        stale
+            .publish_generated_parquet_segment(&mut finished, 2, &mut AppendTelemetry::new(false))
             .await,
         Err(AppendError::Commit {
             source: CommitError::Conflict { .. }
@@ -160,8 +168,8 @@ async fn cancelling_publication_after_a_conflict_preserves_the_winners_artifacts
     let mut pause =
         storage::pause_atomic_write_before_rename(temp.path().join(layout::current_rel_path()));
     let mut publication = Box::pin(async move {
-        finished
-            .publish(&mut candidate, 3, &mut AppendTelemetry::new(false))
+        candidate
+            .publish_generated_parquet_segment(&mut finished, 3, &mut AppendTelemetry::new(false))
             .await
     });
     tokio::select! {

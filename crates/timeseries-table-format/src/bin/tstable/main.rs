@@ -6,7 +6,9 @@ mod observability;
 mod query;
 mod shell;
 
+use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::{self, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,6 +23,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use parquet::{arrow::arrow_reader::ParquetRecordBatchReaderBuilder, errors::ParquetError};
 use snafu::ResultExt;
 use timeseries_table_format::{
+    AppendRequest,
     metadata::{
         index::{IndexKind, IndexSpec, TimeIndexGranularity},
         table::TableMeta,
@@ -30,13 +33,14 @@ use timeseries_table_format::{
         OptimizeReport, TimeSeriesTable, VacuumArtifactReason, VacuumError, VacuumMode,
         VacuumReport,
     },
+    transaction_log::log_store::validate_commit_metadata_size,
 };
 
 use crate::{
     error::{
         AppendSegmentSnafu, CliError, CliResult, CreateTableSnafu,
-        InvalidTimeIndexGranularitySnafu, OpenTableSnafu, OptimizeTableSnafu,
-        ReadParquetSourceSnafu, StorageSnafu, VacuumTableSnafu,
+        InvalidTimeIndexGranularitySnafu, OpenTableSnafu, OptimizeTableSnafu, ReadHistorySnafu,
+        ReadParquetSourceSnafu, StorageSnafu, VacuumTableSnafu, WriteHistorySnafu,
     },
     query::{
         QueryOpts, page_output, preview_message, print_query_result, render_preview,
@@ -105,6 +109,13 @@ fn make_engine(
     }
 }
 
+#[derive(Debug, Parser)]
+struct HistoryOptions {
+    /// Maximum number of recent commits to return (default: all)
+    #[arg(long, value_name = "N")]
+    limit: Option<usize>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Create an empty time-series table (schema adopted from first append)
@@ -141,9 +152,22 @@ enum Command {
         #[arg(long)]
         parquet: PathBuf,
 
+        /// Provenance for this commit, as a JSON object with string values
+        #[arg(long, value_name = "JSON", value_parser = parse_commit_metadata)]
+        commit_metadata: Option<BTreeMap<String, String>>,
+
         /// Print elapsed time for the append
         #[arg(long, default_value_t = false)]
         timing: bool,
+    },
+
+    /// Print one JSON object per committed table version, newest first
+    History {
+        #[arg(long)]
+        table: PathBuf,
+
+        #[command(flatten)]
+        options: HistoryOptions,
     },
 
     /// Rewrite mixed-entity segments into single-entity segments
@@ -340,10 +364,29 @@ fn open_parquet_reader(parquet: &Path) -> CliResult<impl RecordBatchReader> {
     ))
 }
 
+fn parse_commit_metadata(input: &str) -> Result<BTreeMap<String, String>, String> {
+    let (metadata, rest) = parse_commit_metadata_prefix(input)?;
+    if !rest.trim().is_empty() {
+        return Err("unexpected text after the commit metadata JSON object".into());
+    }
+    Ok(metadata)
+}
+
+fn parse_commit_metadata_prefix(input: &str) -> Result<(BTreeMap<String, String>, &str), String> {
+    let mut values = serde_json::Deserializer::from_str(input).into_iter();
+    let metadata = values
+        .next()
+        .ok_or("expected a commit metadata JSON object")?
+        .map_err(|e| format!("expected a JSON object with string values: {e}"))?;
+    validate_commit_metadata_size(&metadata).map_err(|e| e.to_string())?;
+    Ok((metadata, &input[values.byte_offset()..]))
+}
+
 async fn append_parquet_file(
     table: &mut TimeSeriesTable,
     table_root: &Path,
     parquet: &Path,
+    commit_metadata: BTreeMap<String, String>,
 ) -> CliResult<u64> {
     table
         .ensure_append_supported()
@@ -353,7 +396,7 @@ async fn append_parquet_file(
         })?;
     let reader = open_parquet_reader(parquet)?;
     table
-        .append(reader)
+        .append(AppendRequest::new(reader).commit_metadata(commit_metadata))
         .await
         .map(|report| report.committed_version)
         .context(AppendSegmentSnafu {
@@ -362,11 +405,16 @@ async fn append_parquet_file(
         })
 }
 
-async fn cmd_append(table: &Path, parquet: &Path, timing: bool) -> CliResult<()> {
+async fn cmd_append(
+    table: &Path,
+    parquet: &Path,
+    commit_metadata: BTreeMap<String, String>,
+    timing: bool,
+) -> CliResult<()> {
     let start = Instant::now();
     let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
     let mut t = open_table(location, table).await?;
-    let version = append_parquet_file(&mut t, table, parquet).await?;
+    let version = append_parquet_file(&mut t, table, parquet, commit_metadata).await?;
 
     if timing {
         println!(
@@ -377,6 +425,30 @@ async fn cmd_append(table: &Path, parquet: &Path, timing: bool) -> CliResult<()>
         println!("Appended table version: {version}");
     }
     Ok(())
+}
+
+async fn cmd_history(table: &Path, limit: Option<usize>) -> CliResult<()> {
+    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let handle = open_table(location, table).await?;
+    print_commit_history(&handle, table, limit).await
+}
+
+async fn print_commit_history(
+    table: &TimeSeriesTable,
+    table_root: &Path,
+    limit: Option<usize>,
+) -> CliResult<()> {
+    let entries = table.history(limit).await.context(ReadHistorySnafu {
+        table: table_root.display().to_string(),
+    })?;
+    let mut output = io::stdout().lock();
+    for entry in entries {
+        serde_json::to_writer(&mut output, &entry)
+            .map_err(io::Error::from)
+            .context(WriteHistorySnafu)?;
+        output.write_all(b"\n").context(WriteHistorySnafu)?;
+    }
+    output.flush().context(WriteHistorySnafu)
 }
 
 fn print_optimize_report(report: &OptimizeReport) {
@@ -540,8 +612,19 @@ async fn run() -> CliResult<()> {
         Command::Append {
             table,
             parquet,
+            commit_metadata,
             timing,
-        } => cmd_append(&table, &parquet, timing).await,
+        } => {
+            cmd_append(
+                &table,
+                &parquet,
+                commit_metadata.unwrap_or_default(),
+                timing,
+            )
+            .await
+        }
+
+        Command::History { table, options } => cmd_history(&table, options.limit).await,
 
         Command::Optimize { table } => cmd_optimize(&table).await,
 
