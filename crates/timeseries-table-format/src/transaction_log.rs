@@ -75,7 +75,7 @@ pub use crate::metadata::{
     protocol::TableProtocolError,
     table::{TableKind, TableMeta, TableMetaDelta},
 };
-pub use actions::{Commit, LogAction};
+pub use actions::{Commit, CommitHistoryEntry, LogAction};
 pub use log_store::TransactionLogStore;
 pub use segments::{FileFormat, SegmentEntityLayout, SegmentError, SegmentMeta};
 pub use table_state::TableState;
@@ -464,6 +464,7 @@ mod tests {
             version: 1,
             base_version: 0,
             timestamp: ts1,
+            operation: None,
             commit_metadata: Default::default(),
             actions: vec![
                 LogAction::UpdateTableMeta(table_meta),
@@ -632,6 +633,7 @@ mod tests {
             version: 1,
             base_version: 0,
             timestamp: ts,
+            operation: None,
             commit_metadata: Default::default(),
             actions: vec![],
         };

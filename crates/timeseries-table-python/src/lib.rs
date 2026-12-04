@@ -1541,6 +1541,15 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         }
     }
 
+    /// Provenance for one published table version.
+    #[pyclass(frozen, get_all)]
+    struct CommitHistoryEntry {
+        version: u64,
+        timestamp: DateTime<Utc>,
+        operation: Option<String>,
+        commit_metadata: BTreeMap<String, String>,
+    }
+
     /// Result of one successfully committed append operation.
     #[pyclass(frozen, get_all)]
     struct AppendReport {
@@ -2086,6 +2095,43 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// Return the current table version.
         fn version(&self) -> u64 {
             self.inner.state().version
+        }
+
+        /// Return this handle's commit history, newest version first.
+        ///
+        /// Each entry has a version, UTC timestamp, operation name (None for older
+        /// commits), and commit_metadata. Reopen the table to see another writer's
+        /// later commits. Vacuum retains the commit log.
+        /// Pass limit=N to read at most N entries. Omit it for the full history.
+        #[pyo3(signature = (limit=None))]
+        fn history(
+            &self,
+            py: Python<'_>,
+            limit: Option<usize>,
+        ) -> PyResult<Vec<CommitHistoryEntry>> {
+            let rt = tokio_runner::global_runtime()?;
+            let entries = tokio_runner::run_blocking_map_err(
+                py,
+                rt.as_ref(),
+                self.inner.history(limit),
+                |py, error| {
+                    table_error_to_py_with_root(
+                        py,
+                        &self.table_root,
+                        &self.inner.index_spec().entity_columns,
+                        error,
+                    )
+                },
+            )?;
+            Ok(entries
+                .into_iter()
+                .map(|entry| CommitHistoryEntry {
+                    version: entry.version,
+                    timestamp: entry.timestamp,
+                    operation: entry.operation,
+                    commit_metadata: entry.commit_metadata,
+                })
+                .collect())
         }
 
         /// Return the index specification as a Python dict.
@@ -3164,6 +3210,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         // Export classes
         m.add_class::<Session>()?;
         m.add_class::<AppendReport>()?;
+        m.add_class::<CommitHistoryEntry>()?;
         m.add_class::<UpdateRowsReport>()?;
         m.add_class::<OptimizeReport>()?;
         m.add_class::<VacuumArtifact>()?;

@@ -54,6 +54,10 @@ pub struct Commit {
     /// Commit creation timestamp, stored as RFC3339 UTC.
     pub timestamp: DateTime<Utc>,
 
+    /// Operation name supplied by the writer, absent from older commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+
     /// User-supplied provenance for this version. Missing in older logs and empty by default.
     /// Writers accept up to 64 KiB of UTF-8 key and value bytes combined.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -61,4 +65,17 @@ pub struct Commit {
 
     /// Ordered list of actions that describe how table state changes in this commit.
     pub actions: Vec<LogAction>,
+}
+
+/// Provenance of one published version, without its segment and coverage actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommitHistoryEntry {
+    /// Published transaction log version.
+    pub version: u64,
+    /// UTC commit creation time.
+    pub timestamp: DateTime<Utc>,
+    /// Writer-recorded operation, or None for a commit without an operation name.
+    pub operation: Option<String>,
+    /// User-supplied keys and values for this version only.
+    pub commit_metadata: BTreeMap<String, String>,
 }

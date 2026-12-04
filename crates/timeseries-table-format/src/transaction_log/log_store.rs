@@ -200,13 +200,20 @@ impl TransactionLogStore {
             });
         }
 
-        let commit =
+        let commit: Commit =
             serde_json::from_value(value).map_err(|source| CommitError::CommitDeserialization {
                 version,
                 source,
                 backtrace: Backtrace::capture(),
             })?;
 
+        if commit.version != version {
+            return Err(CommitError::CommitVersionMismatch {
+                expected: version,
+                found: commit.version,
+                backtrace: Backtrace::capture(),
+            });
+        }
         Ok((commit, unknown_actions))
     }
 
@@ -243,6 +250,16 @@ impl TransactionLogStore {
         Ok(version)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn commit_with_expected_version(
+        &self,
+        expected: u64,
+        actions: Vec<LogAction>,
+    ) -> Result<u64, CommitError> {
+        self.publish_commit(expected, "test", actions, BTreeMap::new(), || {})
+            .await
+    }
+
     /// Commit a new version with an optimistic concurrency guard.
     ///
     /// ## Concurrency semantics
@@ -273,15 +290,7 @@ impl TransactionLogStore {
     ///    create `_timeseries_log/<zero-padded>.json` using
     ///    "create only if not exists" semantics (atomic guard).
     /// 7. Update `_timeseries_log/CURRENT` with the new version (e.g. `"1\n"`).
-    pub(crate) async fn commit_with_expected_version(
-        &self,
-        expected: u64,
-        actions: Vec<LogAction>,
-    ) -> Result<u64, CommitError> {
-        self.commit_with_path_preservation(expected, actions, BTreeMap::new(), || {})
-            .await
-    }
-
+    ///
     /// Commit while preserving newly created paths that may be referenced.
     ///
     /// `preserve_referenced_paths` runs before post-outcome tracing when the
@@ -301,9 +310,10 @@ impl TransactionLogStore {
             outcome = tracing::field::Empty
         )
     )]
-    pub(crate) async fn commit_with_path_preservation<F>(
+    pub(crate) async fn publish_commit<F>(
         &self,
         expected: u64,
+        operation: &str,
         actions: Vec<LogAction>,
         commit_metadata: BTreeMap<String, String>,
         preserve_referenced_paths: F,
@@ -338,6 +348,7 @@ impl TransactionLogStore {
             version,
             base_version: expected,
             timestamp: Utc::now(),
+            operation: Some(operation.to_owned()),
             commit_metadata,
             actions,
         };
@@ -760,11 +771,11 @@ mod tests {
             crate::table::test_util::make_basic_table_meta(),
         )];
         let version = store
-            .commit_with_path_preservation(0, actions.clone(), metadata.clone(), || {})
+            .publish_commit(0, "test", actions.clone(), metadata.clone(), || {})
             .await?;
         let stale_metadata = BTreeMap::from([("source".to_owned(), "vendor-b".to_owned())]);
         let stale = store
-            .commit_with_path_preservation(0, vec![], stale_metadata, || {})
+            .publish_commit(0, "test", vec![], stale_metadata, || {})
             .await;
         assert!(matches!(
             stale,
@@ -791,7 +802,7 @@ mod tests {
         let value = "é".repeat((MAX_COMMIT_METADATA_BYTES - key.len()) / 2);
         let oversized = BTreeMap::from([(key.to_owned(), format!("{value}x"))]);
         let result = store
-            .commit_with_path_preservation(0, vec![], oversized, || {})
+            .publish_commit(0, "test", vec![], oversized, || {})
             .await;
         assert!(matches!(result, Err(CommitError::CommitMetadataTooLarge {
             size_bytes, limit_bytes: MAX_COMMIT_METADATA_BYTES
@@ -801,7 +812,7 @@ mod tests {
 
         let at_limit = BTreeMap::from([(key.to_owned(), value)]);
         let version = store
-            .commit_with_path_preservation(0, vec![], at_limit.clone(), || {})
+            .publish_commit(0, "test", vec![], at_limit.clone(), || {})
             .await?;
         assert_eq!(store.load_commit(version).await?.commit_metadata, at_limit);
         Ok(())
@@ -970,6 +981,7 @@ mod tests {
             version: 1,
             base_version: 0,
             timestamp: Utc::now(),
+            operation: None,
             commit_metadata: Default::default(),
             actions: vec![LogAction::RemoveSegment {
                 path: "never-published.parquet".into(),
@@ -1107,7 +1119,7 @@ mod tests {
         storage::inject_parent_sync_failure(tmp.path().join(layout::current_rel_path()));
         let preserved = std::cell::Cell::new(false);
         let error = store
-            .commit_with_path_preservation(0, vec![], BTreeMap::new(), || preserved.set(true))
+            .publish_commit(0, "test", vec![], BTreeMap::new(), || preserved.set(true))
             .await
             .expect_err("directory sync must fail after CURRENT is visible");
         assert!(matches!(error, CommitError::PublicationUncertain { .. }));

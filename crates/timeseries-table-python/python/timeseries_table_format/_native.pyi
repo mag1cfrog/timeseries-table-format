@@ -51,6 +51,24 @@ class DuplicateIndexIntervalError(TimeseriesTableError):
 class SchemaMismatchError(TimeseriesTableError): ...
 class DataFusionError(TimeseriesTableError): ...
 
+class CommitHistoryEntry:
+    """Provenance for one published table version."""
+
+    @property
+    def version(self) -> int: ...
+    @property
+    def timestamp(self) -> datetime:
+        """UTC commit creation time."""
+        ...
+    @property
+    def operation(self) -> str | None:
+        """Writer-recorded operation name, or None if absent from the log."""
+        ...
+    @property
+    def commit_metadata(self) -> dict[str, str]:
+        """User metadata supplied for this version. Defaults to an empty dict."""
+        ...
+
 class AppendReport:
     """Result of one successfully committed append operation."""
 
@@ -576,6 +594,15 @@ class TimeSeriesTable:
 
     def version(self) -> int:
         """Return the current table version."""
+        ...
+
+    def history(self, limit: int | None = None) -> list[CommitHistoryEntry]:
+        """Return this handle's published commits, newest first.
+
+        Reopen the table to include later commits by other writers. Vacuum retains
+        these entries. A nonnegative limit caps the number of commits read.
+        The default, None, returns the full history.
+        """
         ...
 
     def index_spec(self) -> dict[str, object]:

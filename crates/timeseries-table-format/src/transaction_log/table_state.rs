@@ -133,15 +133,6 @@ impl TransactionLogStore {
         for v in 1..=current_version {
             let commit = self.load_commit(v).await?;
 
-            // Defensive: file name version should match payload
-            if commit.version != v {
-                return Err(CommitError::CommitVersionMismatch {
-                    expected: v,
-                    found: commit.version,
-                    backtrace: snafu::Backtrace::capture(),
-                });
-            }
-
             let mut commit_has_subsecond_coverage = false;
             for action in commit.actions {
                 observe(v, &action);

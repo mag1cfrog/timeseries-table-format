@@ -1098,8 +1098,9 @@ impl TimeSeriesTable {
         telemetry.start_phase("transaction_commit");
         let new_version = match self
             .log
-            .commit_with_path_preservation(
+            .publish_commit(
                 expected_version,
+                "append",
                 actions,
                 segment.commit_metadata.clone(),
                 || {
