@@ -1134,6 +1134,42 @@ fn open_shell(
     handle.block_on(build_context(table_root, backend))
 }
 
+fn append_session_history(
+    rl: &mut DefaultEditor,
+    path: &Path,
+    added: usize,
+) -> rustyline::Result<()> {
+    use rustyline::history::{FileHistory, History};
+
+    if added == 0 {
+        return Ok(());
+    }
+    // Rustyline's append falls back to truncate-before-lock for a missing
+    // file or a full buffer of new entries. Keep both paths non-destructive.
+    let mut options = std::fs::File::options();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?;
+    if added < rustyline::Config::default().max_history_size() {
+        return rl.append_history(path);
+    }
+
+    let mut history = FileHistory::new();
+    let mut entries = rl.history().iter();
+    if let Some(first) = entries.next() {
+        history.add(first)?;
+        history.append(path)?;
+    }
+    for entry in entries {
+        history.add(entry)?;
+    }
+    history.append(path)
+}
+
 async fn run_shell(
     mut ctx: ShellContext,
     table_name: String,
@@ -1147,8 +1183,15 @@ async fn run_shell(
         path: None,
     })?;
 
-    // history best-effort
-    if let Err(e) = rl.load_history(&history_path) {
+    // Rustyline waits for history file locks synchronously.
+    let path = history_path.clone();
+    let (mut rl, loaded) = tokio::task::spawn_blocking(move || {
+        let loaded = rl.load_history(&path);
+        (rl, loaded)
+    })
+    .await
+    .map_err(shell_thread_error)?;
+    if let Err(e) = loaded {
         write_output(
             stderr(),
             &format!(
@@ -1168,6 +1211,7 @@ async fn run_shell(
     )
     .await?;
 
+    let mut added = 0;
     loop {
         if let Some(line) = format_status_line(&ctx) {
             write_output(stdout(), &format!("{line}\n")).await?;
@@ -1213,7 +1257,9 @@ async fn run_shell(
         }
 
         // Save to history best-effort
-        let _ = rl.add_history_entry(trimmed);
+        if rl.add_history_entry(trimmed).unwrap_or(false) {
+            added += 1;
+        }
 
         let result = process_command(&mut ctx, trimmed).await?;
         if matches!(result.action, CommandAction::Break) {
@@ -1221,7 +1267,11 @@ async fn run_shell(
         }
     }
 
-    if let Err(e) = rl.save_history(&history_path) {
+    let path = history_path.clone();
+    let saved = tokio::task::spawn_blocking(move || append_session_history(&mut rl, &path, added))
+        .await
+        .map_err(shell_thread_error)?;
+    if let Err(e) = saved {
         write_output(
             stderr(),
             &format!(

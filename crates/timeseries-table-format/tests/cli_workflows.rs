@@ -1949,3 +1949,83 @@ async fn sigint_stops_shell_builtin_with_blocked_output()
     assert_eq!(status.code(), Some(130));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigint_stops_shell_while_the_history_file_is_locked()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    use std::{fs, process::Stdio, time::Duration};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let temp = TempDir::new()?;
+    let table = create_table_with_segment(&temp, "trades")?;
+    let path = temp.path().join("history");
+    let original = b"#V2\nhelp\n";
+    fs::write(&path, original)?;
+    for loading in [true, false] {
+        let lock = fs::File::options().read(true).write(true).open(&path)?;
+        if loading {
+            lock.lock()?;
+        } else {
+            // Shared access allows startup to complete, then blocks the writer.
+            lock.lock_shared()?;
+        }
+        let mut shell = tokio::process::Command::new(cli_bin())
+            .arg("shell")
+            .arg("--table")
+            .arg(&table)
+            .arg("--history")
+            .arg(&path)
+            .env("TERM", "dumb")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        if !loading {
+            let mut stdout = BufReader::new(shell.stdout.take().ok_or("missing shell stdout")?);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut banner = Vec::new();
+                while !banner.ends_with(b">> ") {
+                    banner.push(stdout.read_u8().await?);
+                }
+                Ok::<_, io::Error>(())
+            })
+            .await??;
+            // Fill the editor history as well as exercising the normal exit command.
+            let mut commands = String::new();
+            for i in 0..rustyline::Config::default().max_history_size() {
+                commands.push_str(&format!("alias a{i}\n"));
+            }
+            commands.push_str("exit\n");
+            tokio::spawn(async move { tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await });
+            shell
+                .stdin
+                .as_mut()
+                .ok_or("missing shell stdin")?
+                .write_all(commands.as_bytes())
+                .await?;
+        }
+        let pid = shell
+            .id()
+            .ok_or("shell exited before the history operation")?;
+        let fds = format!("/proc/{pid}/fd");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if fs::read_dir(&fds)?
+                    .flatten()
+                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|p| p == path))
+                {
+                    return Ok::<_, io::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
+        let status = tokio::time::timeout(Duration::from_secs(3), shell.wait()).await??;
+        assert_eq!(status.code(), Some(130));
+        assert_eq!(fs::read(&path)?, original);
+    }
+    Ok(())
+}
