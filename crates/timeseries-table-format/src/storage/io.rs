@@ -570,27 +570,27 @@ pub(crate) async fn open_parquet_reader(
     }
 }
 
+pub(super) fn path_or_current_dir(path: &Path) -> &Path {
+    if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    }
+}
+
 pub(super) async fn create_parent_dir(location: &StorageLocation, abs: &Path) -> StorageResult<()> {
     if let Some(parent) = abs.parent() {
         let StorageLocation::Local(root) = location;
-        let root = std::path::absolute(if root.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            root
-        })
-        .map_err(StorageBackendError::from)
-        .context(OtherIoSnafu {
-            path: root.display().to_string(),
-        })?;
-        let parent = std::path::absolute(if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        })
-        .map_err(StorageBackendError::from)
-        .context(OtherIoSnafu {
-            path: parent.display().to_string(),
-        })?;
+        let root = std::path::absolute(path_or_current_dir(root))
+            .map_err(StorageBackendError::from)
+            .context(OtherIoSnafu {
+                path: root.display().to_string(),
+            })?;
+        let parent = std::path::absolute(path_or_current_dir(parent))
+            .map_err(StorageBackendError::from)
+            .context(OtherIoSnafu {
+                path: parent.display().to_string(),
+            })?;
         if !parent.starts_with(&root) {
             return Err(StorageError::InvalidRelativePath {
                 path: abs.display().to_string(),
@@ -658,11 +658,7 @@ pub(super) fn sync_parent_dir(path: &Path) -> StorageResult<()> {
         let Some(parent) = path.parent() else {
             return Ok(());
         };
-        let parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
+        let parent = path_or_current_dir(parent);
         std::fs::File::open(parent)
             .and_then(|directory| directory.sync_all())
             .map_err(StorageBackendError::from)

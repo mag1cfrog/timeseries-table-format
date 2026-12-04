@@ -50,7 +50,7 @@ impl TableLocation {
         runtime: &RuntimeEnv,
     ) -> datafusion::error::Result<(ObjectStoreUrl, ObjectStorePath)> {
         let StorageLocation::Local(root) = self.storage();
-        let root = std::path::absolute(root)?;
+        let root = std::path::absolute(super::path_or_current_dir(root))?;
         if let Ok(prefix) = ObjectStorePath::from_absolute_path(&root) {
             return Ok((ObjectStoreUrl::local_filesystem(), prefix));
         }
