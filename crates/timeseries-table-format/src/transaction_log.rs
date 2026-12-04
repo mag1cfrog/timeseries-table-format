@@ -97,6 +97,10 @@ use crate::{
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 pub enum CommitError {
+    /// A restored checkpoint pointer still occupies a table root without commits.
+    #[snafu(display("Cannot create a table in a root with an existing checkpoint LATEST pointer"))]
+    ExistingCheckpointPointer,
+
     /// LATEST does not identify a positive committed table version.
     #[snafu(display("Invalid checkpoint LATEST {contents:?} for committed version {current}"))]
     InvalidCheckpointPointer {

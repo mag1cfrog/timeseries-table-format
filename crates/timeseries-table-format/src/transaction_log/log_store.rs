@@ -392,6 +392,16 @@ impl TransactionLogStore {
             };
         self.check_current_version(expected).await?;
 
+        if expected == 0 {
+            // Creating version 1 must not adopt a previous table's checkpoint on reopen.
+            let latest = storage::layout::latest_checkpoint_rel_path();
+            match storage::regular_file_metadata(self.location.as_ref(), &latest).await {
+                Ok(_) => return Err(CommitError::ExistingCheckpointPointer),
+                Err(StorageError::NotFound { .. }) => {}
+                Err(source) => return Err(CommitError::Storage { source }),
+            }
+        }
+
         // No live cooperating writer can own this log while we hold the lock.
         // Do not adopt its contents: CURRENT alone determines committed state.
         let commit_rel = Self::commit_rel_path(version);

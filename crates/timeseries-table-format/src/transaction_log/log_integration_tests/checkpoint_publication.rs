@@ -223,3 +223,35 @@ async fn checkpoint_requires_a_durable_current_before_publishing() -> TestResult
     assert_eq!(table.write_checkpoint().await?, 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn create_rejects_a_restored_checkpoint_before_writing_commit_one() -> TestResult {
+    let (original, old_log) = create_test_log_store();
+    let old = TimeSeriesTable::create(old_log.location().clone(), sample_table_meta()).await?;
+    old.write_checkpoint().await?;
+    let (restored, new_log) = create_test_log_store();
+    fs::rename(
+        original.path().join("_checkpoints"),
+        restored.path().join("_checkpoints"),
+    )?;
+
+    let mut new_index = sample_time_index_spec();
+    new_index.column = "new_timestamp".into();
+    let new_meta = TableMeta::new_time_series(new_index);
+    let result = TimeSeriesTable::create(new_log.location().clone(), new_meta).await;
+    assert!(matches!(
+        result,
+        Err(TableError::Create {
+            source: crate::CreateTableError::Commit {
+                source: CommitError::ExistingCheckpointPointer
+            }
+        })
+    ));
+    assert!(!restored.path().join(layout::commit_rel_path(1)).exists());
+    assert!(!restored.path().join(layout::current_rel_path()).exists());
+    assert_eq!(
+        fs::read_to_string(restored.path().join(layout::latest_checkpoint_rel_path()))?,
+        "1\n"
+    );
+    Ok(())
+}
