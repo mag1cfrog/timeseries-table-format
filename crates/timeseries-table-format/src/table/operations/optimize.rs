@@ -20,7 +20,7 @@ use crate::{
         index::IndexValueError, protocol::TableProtocolError,
         schema_compat::SchemaCompatibilityError, segments::SegmentEntityLayout,
     },
-    storage::{StorageError, ensure_canonical_relative_storage_path, remove_file_if_exists},
+    storage::{StorageError, ensure_canonical_relative_storage_path},
     table::{
         TableError, TimeSeriesTable,
         compaction::{
@@ -377,6 +377,23 @@ async fn validate_staged_splits(
     Ok(())
 }
 
+fn rollback_optimization(
+    split_files: &mut SplitFileGuards,
+    compaction_files: &mut CompactionFiles,
+    source: OptimizeError,
+) -> OptimizeError {
+    let mut cleanup_errors = compaction_files.cleanup();
+    cleanup_errors.extend(cleanup_split_files(split_files));
+    if cleanup_errors.is_empty() {
+        source
+    } else {
+        OptimizeError::Rollback {
+            source: Box::new(source),
+            cleanup_errors,
+        }
+    }
+}
+
 impl TimeSeriesTable {
     async fn stage_optimization_compaction(
         &self,
@@ -419,32 +436,11 @@ impl TimeSeriesTable {
         }
         for (path, guard) in split_files {
             if consumed.contains(path.as_str()) {
-                remove_file_if_exists(self.location().as_ref(), Path::new(path))
-                    .await
-                    .map_err(CompactError::from)?;
-                guard.disarm();
+                guard.remove_staged_file().map_err(CompactError::from)?;
             }
         }
         added.extend(compacted);
         Ok(added)
-    }
-
-    async fn rollback_optimization(
-        &self,
-        split_files: &mut SplitFileGuards,
-        compaction_files: &mut CompactionFiles,
-        source: OptimizeError,
-    ) -> OptimizeError {
-        let mut cleanup_errors = compaction_files.cleanup(self.location()).await;
-        cleanup_errors.extend(cleanup_split_files(self.location(), split_files).await);
-        if cleanup_errors.is_empty() {
-            source
-        } else {
-            OptimizeError::Rollback {
-                source: Box::new(source),
-                cleanup_errors,
-            }
-        }
     }
 
     /// Split mixed-entity segments and compact single-entity files with a 1 GiB
@@ -601,9 +597,11 @@ impl TimeSeriesTable {
             Err(OptimizeError::Commit { source }) if source.may_have_committed() => {
                 Err(OptimizeError::Commit { source })
             }
-            Err(error) => Err(self
-                .rollback_optimization(&mut split_files, &mut compaction_files, error)
-                .await),
+            Err(error) => Err(rollback_optimization(
+                &mut split_files,
+                &mut compaction_files,
+                error,
+            )),
             ok => ok,
         };
 
@@ -1590,13 +1588,11 @@ mod tests {
             crate::storage::inject_cleanup_failure(absolute);
         }
 
-        let error = table
-            .rollback_optimization(
-                &mut split_files,
-                &mut CompactionFiles::default(),
-                invalid_plan("primary failure"),
-            )
-            .await;
+        let error = rollback_optimization(
+            &mut split_files,
+            &mut CompactionFiles::default(),
+            invalid_plan("primary failure"),
+        );
         let message = error.to_string();
 
         assert!(matches!(
@@ -1664,6 +1660,20 @@ mod tests {
                 no_op: false,
             }
         );
+        let attempt_dirs = std::fs::read_dir(temp.path().join(layout::ENTITY_REWRITE_DATA_DIR))
+            .expect("rewrite attempts");
+        for entry in attempt_dirs {
+            assert!(
+                entry
+                    .expect("attempt")
+                    .path()
+                    .read_dir()
+                    .expect("outputs")
+                    .next()
+                    .is_some(),
+                "fully consumed split directories must be removed"
+            );
+        }
         let after = optimization_objects(temp.path()).expect("optimization objects");
         assert_eq!(
             after.difference(&before).count(),

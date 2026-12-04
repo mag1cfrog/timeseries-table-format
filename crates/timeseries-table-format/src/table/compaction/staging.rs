@@ -39,24 +39,21 @@ use crate::{
 
 /// Files owned by this attempt, including outputs still being written or verified.
 #[derive(Default)]
-pub(crate) struct CompactionFiles(Vec<(String, FileCleanupGuard)>);
+pub(crate) struct CompactionFiles(Vec<FileCleanupGuard>);
 
 impl CompactionFiles {
     pub(crate) fn preserve(&mut self) {
-        for (_, guard) in &mut self.0 {
+        for guard in &mut self.0 {
             guard.disarm();
         }
     }
 
-    pub(crate) async fn cleanup(&mut self, location: &TableLocation) -> Vec<storage::StorageError> {
-        let mut failures = Vec::new();
-        for (path, guard) in self.0.iter_mut().rev() {
-            match storage::remove_file_if_exists(location.as_ref(), Path::new(path)).await {
-                Ok(()) => guard.disarm(),
-                Err(error) => failures.push(error),
-            }
-        }
-        failures
+    pub(crate) fn cleanup(&mut self) -> Vec<storage::StorageError> {
+        self.0
+            .iter_mut()
+            .rev()
+            .filter_map(|guard| guard.remove_staged_file().err())
+            .collect()
     }
 }
 
@@ -102,7 +99,7 @@ pub(crate) async fn stage_plan_with_split_outputs<'a>(
     {
         Ok(groups) => Ok(StagedCompaction { groups, files }),
         Err(source) => {
-            let failures = files.cleanup(table.location()).await;
+            let failures = files.cleanup();
             Err(source.with_cleanup_failures(failures))
         }
     }
@@ -156,7 +153,7 @@ async fn stage_groups<'a>(
             })
         {
             let mut discarded = CompactionFiles(files.0.split_off(first_file));
-            let failures = discarded.cleanup(table.location()).await;
+            let failures = discarded.cleanup();
             if !failures.is_empty() {
                 return Err(invalid("failed to discard oversized merge outputs")
                     .with_cleanup_failures(failures));
@@ -404,8 +401,8 @@ impl PendingOutput {
     ) -> Result<Self, CompactError> {
         let path = format!("{ENTITY_REWRITE_DATA_DIR}/{attempt}/{ordinal:010}.parquet");
         let (sink, guard) =
-            storage::open_new_output_sink_with_guard(location.as_ref(), Path::new(&path)).await?;
-        files.0.push((path.clone(), guard));
+            storage::open_new_rewrite_output(location.as_ref(), Path::new(&path)).await?;
+        files.0.push(guard);
         let writer = ArrowWriter::try_new(
             sink,
             schema.clone(),
@@ -447,12 +444,12 @@ impl PendingOutput {
         {
             if error.storage_cleanup_failed() {
                 sidecar_guard.arm();
-                files.0.push((sidecar, sidecar_guard));
+                files.0.push(sidecar_guard);
             }
             return Err(error.into());
         }
         sidecar_guard.arm();
-        files.0.push((sidecar.clone(), sidecar_guard));
+        files.0.push(sidecar_guard);
         if read_entity_coverage_sidecar(location, Path::new(&sidecar)).await? != coverage {
             return Err(CompactError::Invalid {
                 reason: "staged sidecar differs from replacement coverage",

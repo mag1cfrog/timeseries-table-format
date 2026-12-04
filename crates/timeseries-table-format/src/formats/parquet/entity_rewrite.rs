@@ -46,7 +46,7 @@ use crate::{
     storage::{
         FileCleanupGuard, OutputSink, StorageError, TableLocation,
         ensure_canonical_relative_storage_path, layout::ENTITY_REWRITE_DATA_DIR,
-        open_new_output_sink_with_guard, open_parquet_reader, remove_file_if_exists,
+        open_new_rewrite_output, open_parquet_reader,
     },
     transaction_log::segments::SegmentError,
 };
@@ -267,16 +267,10 @@ fn validate_rewrite_path(path: &str, description: &'static str) -> Result<(), En
 
 pub(crate) type SplitFileGuards = Vec<(String, FileCleanupGuard)>;
 
-pub(crate) async fn cleanup_split_files(
-    location: &TableLocation,
-    files: &mut SplitFileGuards,
-) -> Vec<StorageError> {
+pub(crate) fn cleanup_split_files(files: &mut SplitFileGuards) -> Vec<StorageError> {
     let mut errors = Vec::new();
-    while let Some((path, mut guard)) = files.pop() {
-        if !guard.is_armed() {
-            continue;
-        }
-        if let Err(error) = remove_file_if_exists(location.as_ref(), Path::new(&path)).await {
+    while let Some((_, mut guard)) = files.pop() {
+        if let Err(error) = guard.remove_staged_file() {
             errors.push(error);
         }
         // Explicit rollback reports unlink failures to the caller.
@@ -332,7 +326,7 @@ async fn stage_identity_data(
             backtrace: Backtrace::capture(),
         })?;
 
-    let (sink, guard) = open_new_output_sink_with_guard(location.as_ref(), Path::new(output_path))
+    let (sink, guard) = open_new_rewrite_output(location.as_ref(), Path::new(output_path))
         .await
         .map_err(|source| EntityRewriteError::Storage { source })?;
     created_paths.push((output_path.to_string(), guard));
@@ -741,7 +735,7 @@ async fn rewrite_with_attempt_id(
     {
         Ok(rewrite) => Ok((rewrite, created_paths)),
         Err(source) => {
-            let cleanup_errors = cleanup_split_files(location, &mut created_paths).await;
+            let cleanup_errors = cleanup_split_files(&mut created_paths);
             if cleanup_errors.is_empty() {
                 Err(source)
             } else {

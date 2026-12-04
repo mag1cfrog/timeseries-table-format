@@ -243,14 +243,14 @@ pub(crate) async fn open_new_output_sink(
     }
 }
 
-/// Transfer cleanup of an exclusively created output to its staging operation.
-pub(crate) async fn open_new_output_sink_with_guard(
+/// Open an exclusive output inside a private rewrite attempt directory.
+pub(crate) async fn open_new_rewrite_output(
     location: &StorageLocation,
     rel_path: &Path,
 ) -> StorageResult<(OutputSink, FileCleanupGuard)> {
     let mut sink = open_new_output_sink(location, rel_path).await?;
     let OutputSinkInner::Local(local) = &mut sink.inner;
-    let guard = FileCleanupGuard::new_armed(local.path.clone());
+    let guard = FileCleanupGuard::for_rewrite_output(local.path.clone());
     local.guard.disarm();
     Ok((sink, guard))
 }

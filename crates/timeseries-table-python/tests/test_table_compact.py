@@ -79,14 +79,14 @@ def test_compact_skips_oversized_merge_without_blocking_other_entities(table, tm
         1,
     )
     root = tmp_path / "table"
-    files = {p for p in root.rglob("*") if p.is_file()}
+    paths = set(root.rglob("*"))
     assert len(list((root / "data/_staged/entity-rewrite").rglob("*.parquet"))) == 1
     reopened = ttf.TimeSeriesTable.open(str(root))
     for _ in range(2):
         retry = reopened.compact(target_file_size_bytes=1_160_000)
         assert retry.no_op
         assert retry.committed_version == report.committed_version
-        assert {p for p in root.rglob("*") if p.is_file()} == files
+        assert set(root.rglob("*")) == paths
 
 
 @pytest.mark.parametrize(

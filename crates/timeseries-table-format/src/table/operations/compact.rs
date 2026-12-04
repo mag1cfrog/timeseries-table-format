@@ -101,7 +101,7 @@ impl TimeSeriesTable {
             Ok(version) => version,
             Err(source) if source.may_have_committed() => return Err(source.into()),
             Err(source) => {
-                let failures = staged.files.cleanup(self.location()).await;
+                let failures = staged.files.cleanup();
                 return Err(CompactError::from(source).with_cleanup_failures(failures));
             }
         };
