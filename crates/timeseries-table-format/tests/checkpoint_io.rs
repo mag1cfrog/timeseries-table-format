@@ -17,7 +17,7 @@ fn bytes_read() -> Result<u64, Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
-async fn open_and_retry_skip_unreferenced_checkpoint_bytes()
+async fn open_and_retry_bound_checkpoint_and_pointer_reads()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let location = TableLocation::local(root.path());
@@ -44,7 +44,7 @@ async fn open_and_retry_skip_unreferenced_checkpoint_bytes()
     drop(file);
 
     let before = bytes_read()?;
-    let reopened = TimeSeriesTable::open(location).await?;
+    let reopened = TimeSeriesTable::open(location.clone()).await?;
     assert_eq!(reopened.state(), table.state());
     assert_eq!(reopened.write_checkpoint().await?, 1);
     let read = bytes_read()? - before;
@@ -52,5 +52,33 @@ async fn open_and_retry_skip_unreferenced_checkpoint_bytes()
         read < GAP,
         "open and retry read {read} bytes across a {GAP}-byte gap"
     );
+
+    let latest = root.path().join("_timeseries_log/checkpoints/LATEST");
+    let mut pointer = fs::OpenOptions::new().write(true).open(latest)?;
+    // A valid version at the start must not hide an oversized remainder.
+    pointer.write_all(b"1 ")?;
+    pointer.set_len(GAP)?;
+    let before = bytes_read()?;
+    let open_error = TimeSeriesTable::open(location)
+        .await
+        .err()
+        .ok_or("opened oversized LATEST")?;
+    let retry_error = table
+        .write_checkpoint()
+        .await
+        .expect_err("published over oversized LATEST");
+    let read = bytes_read()? - before;
+    assert!(
+        read < 64 * 1024,
+        "read {read} bytes to reject oversized LATEST"
+    );
+    for error in [open_error, retry_error] {
+        let message = error.to_string();
+        assert!(message.contains("LATEST"));
+        assert!(
+            message.len() < 1024,
+            "oversized pointer leaked into the diagnostic"
+        );
+    }
     Ok(())
 }

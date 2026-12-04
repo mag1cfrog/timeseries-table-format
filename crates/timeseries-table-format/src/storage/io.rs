@@ -870,12 +870,12 @@ pub(crate) async fn open_regular_file(
     }
 }
 
-async fn read_local_regular_file(path: PathBuf) -> io::Result<Vec<u8>> {
+async fn read_local_regular_file(path: PathBuf, limit: u64) -> io::Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
-        let mut file = open_local_regular_file(&path)?;
+        let file = open_local_regular_file(&path)?;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        file.take(limit).read_to_end(&mut bytes)?;
         Ok(bytes)
     })
     .await?
@@ -891,13 +891,29 @@ pub(crate) async fn read_to_string(
     location: &StorageLocation,
     rel_path: &Path,
 ) -> StorageResult<String> {
+    read_bounded_string(location, rel_path, u64::MAX).await
+}
+
+/// Reject oversized text after reading at most one byte beyond the limit.
+pub(crate) async fn read_bounded_string(
+    location: &StorageLocation,
+    rel_path: &Path,
+    max_bytes: u64,
+) -> StorageResult<String> {
     match location {
         StorageLocation::Local(_) => {
             let abs = join_local(location, rel_path)?;
 
-            match read_local_regular_file(abs.clone())
+            match read_local_regular_file(abs.clone(), max_bytes.saturating_add(1))
                 .await
                 .and_then(|bytes| {
+                    if bytes.len() as u64 > max_bytes {
+                        let prefix = String::from_utf8_lossy(&bytes[..bytes.len() - 1]);
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("file exceeds {max_bytes} bytes (prefix {prefix:?})"),
+                        ));
+                    }
                     String::from_utf8(bytes).map_err(|error| {
                         io::Error::new(io::ErrorKind::InvalidData, error.utf8_error())
                     })
@@ -992,7 +1008,7 @@ pub(crate) async fn read_all_bytes(
             let abs = join_local(location, rel_path)?;
             let path_str = rel_path.display().to_string();
 
-            match read_local_regular_file(abs).await {
+            match read_local_regular_file(abs, u64::MAX).await {
                 Ok(bytes) => Ok(bytes),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     Err(StorageBackendError::from(e)).context(NotFoundSnafu { path: path_str })

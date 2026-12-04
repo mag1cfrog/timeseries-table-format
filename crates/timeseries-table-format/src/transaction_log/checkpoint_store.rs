@@ -163,7 +163,10 @@ impl TransactionLogStore {
         let location = self.location().as_ref();
         let latest = layout::latest_checkpoint_rel_path();
         if storage::regular_file_exists(location, &latest).await? {
-            return storage::read_to_string(location, &latest).await.map(Some);
+            // A decimal u64 uses at most 20 digits. Leave room for surrounding whitespace.
+            return storage::read_bounded_string(location, &latest, 64)
+                .await
+                .map(Some);
         }
         Ok(None)
     }
