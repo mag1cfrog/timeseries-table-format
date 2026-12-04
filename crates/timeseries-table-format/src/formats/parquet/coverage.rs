@@ -416,6 +416,15 @@ pub async fn compute_segment_coverage(
     rel_path: &Path,
     index: &IndexSpec,
 ) -> Result<Coverage, SegmentCoverageError> {
+    compute_selected_global_coverage(location, rel_path, index, None).await
+}
+
+pub(crate) async fn compute_selected_global_coverage(
+    location: &TableLocation,
+    rel_path: &Path,
+    index: &IndexSpec,
+    selection: Option<parquet::arrow::arrow_reader::RowSelection>,
+) -> Result<Coverage, SegmentCoverageError> {
     let path = rel_path.display().to_string();
     let mut file = open_parquet_reader(location.as_ref(), rel_path)
         .await
@@ -432,9 +441,22 @@ pub async fn compute_segment_coverage(
         })?;
     validate_parquet_index(&path, metadata.parquet_schema(), index)
         .map_err(|source| SegmentCoverageError::OrderedIndexColumn { source })?;
-    drop(file);
-
     let mask = ProjectionMask::columns(metadata.parquet_schema(), [index.column.as_str()]);
+    if let Some(selection) = selection {
+        let reader = ParquetRecordBatchStreamBuilder::new_with_metadata(file, metadata)
+            .with_projection(mask)
+            .with_row_selection(selection)
+            .build()
+            .map_err(|source| SegmentCoverageError::ParquetRead {
+                path: path.clone(),
+                source,
+                backtrace: Backtrace::capture(),
+            })?;
+        return Ok(Coverage::from_treemap(
+            compute_coverage_bitmap_from_stream(reader, &path, index).await?,
+        ));
+    }
+    drop(file);
     let row_groups = metadata.metadata().num_row_groups();
     let (max_tasks, row_groups_per_task) = resolve_rg_settings(row_groups);
     let row_groups = (0..row_groups).collect::<Vec<_>>();

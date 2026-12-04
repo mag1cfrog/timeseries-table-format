@@ -285,7 +285,7 @@ pub async fn compute_segment_entity_coverage(
     compute_selected_entity_coverage(location, rel_path, index, None).await
 }
 
-pub(super) async fn compute_selected_entity_coverage(
+pub(crate) async fn compute_selected_entity_coverage(
     location: &TableLocation,
     rel_path: &Path,
     index: &IndexSpec,

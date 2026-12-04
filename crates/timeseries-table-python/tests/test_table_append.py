@@ -922,3 +922,133 @@ def test_append_releases_gil_while_consuming_slow_native_stream(tmp_path):
     assert table.version() == 2
     assert baseline > 0
     assert during_append >= max(1, int(baseline * 0.2))
+
+
+def _coverage_path(root, version, action):
+    commit = json.loads((root / "_timeseries_log" / f"{version:010}.json").read_bytes())
+    return root / next(
+        a[action]["coverage_path"] for a in commit["actions"] if action in a
+    )
+
+
+@pytest.mark.parametrize("entity_columns", [[], ["symbol"]])
+def test_keep_new_rejects_swapped_segment_coverage(tmp_path, entity_columns):
+    table = ttf.TimeSeriesTable.create(
+        table_root=str(tmp_path),
+        index_column="ts",
+        index_type="int64",
+        index_granularity=1,
+        entity_columns=entity_columns,
+    )
+    even = pa.table({"ts": [0, 2], "symbol": ["A", "A"]})
+    odd = pa.table({"ts": [1, 3], "symbol": ["A", "A"]})
+    table.append(even)
+    table.append(odd)
+    a = _coverage_path(tmp_path, 2, "AddSegment")
+    b = _coverage_path(tmp_path, 3, "AddSegment")
+    original = a.read_bytes()
+    a.write_bytes(b.read_bytes())
+    b.write_bytes(original)
+    files = _data_and_coverage_files(tmp_path)
+    with pytest.raises(ttf.TimeseriesTableError, match="content ID mismatch"):
+        table.append(even, on_existing="keep_new")
+    assert table.version() == ttf.TimeSeriesTable.open(str(tmp_path)).version() == 3
+    assert _data_and_coverage_files(tmp_path) == files
+    session = ttf.Session()
+    session.register_tstable("prices", str(tmp_path))
+    assert session.sql("SELECT ts FROM prices ORDER BY ts").column(0).to_pylist() == [
+        0,
+        1,
+        2,
+        3,
+    ]
+
+
+@pytest.mark.parametrize("entity_columns", [[], ["symbol"]])
+def test_keep_existing_recovers_from_wrong_snapshot(tmp_path, entity_columns):
+    def create(root):
+        return ttf.TimeSeriesTable.create(
+            table_root=str(root),
+            index_column="ts",
+            index_type="int64",
+            index_granularity=1,
+            entity_columns=entity_columns,
+        )
+
+    root = tmp_path / "prices"
+    table = create(root)
+    table.append(pa.table({"ts": [0], "symbol": ["A"]}))
+    new = pa.table({"ts": [9], "symbol": ["A"]})
+    backup = tmp_path / "backup"
+    create(backup).append(new)
+    _coverage_path(root, 2, "UpdateTableCoverage").write_bytes(
+        _coverage_path(backup, 2, "UpdateTableCoverage").read_bytes()
+    )
+    report = table.append(new, on_existing="keep_existing")
+    assert report.rows_skipped == 0
+    segment = report.appended_segment
+    assert segment is not None and segment.row_count == 1
+    assert table.version() == 3
+    session = ttf.Session()
+    session.register_tstable("prices", str(root))
+    assert session.sql("SELECT ts FROM prices ORDER BY ts").column(0).to_pylist() == [
+        0,
+        9,
+    ]
+
+
+@pytest.mark.parametrize("entity_columns", [[], ["symbol"]])
+def test_legacy_coverage_without_content_ids_uses_visible_parquet_keys(
+    tmp_path, entity_columns
+):
+    table = ttf.TimeSeriesTable.create(
+        table_root=str(tmp_path),
+        index_column="ts",
+        index_type="int64",
+        index_granularity=1,
+        entity_columns=entity_columns,
+    )
+    batch = pa.table({"ts": [0, 1], "symbol": ["A", "A"]})
+    table.append(batch)
+    table.append(batch.slice(0, 1), on_existing="keep_new")
+
+    # Restore a snapshot with legacy file names. Put a valid but unrelated bitmap
+    # at each unversioned coverage path, including the partially replaced segment's.
+    commit_path = tmp_path / "_timeseries_log" / "0000000003.json"
+    commit = json.loads(commit_path.read_bytes())
+    backup = tmp_path / "backup"
+    other = ttf.TimeSeriesTable.create(
+        table_root=str(backup),
+        index_column="ts",
+        index_type="int64",
+        index_granularity=1,
+        entity_columns=entity_columns,
+    )
+    new = pa.table({"ts": [9], "symbol": ["A"]})
+    other.append(new)
+    for action in commit["actions"]:
+        if "UpdateTableCoverage" in action:
+            kind = "UpdateTableCoverage"
+        elif "AddSegment" in action and "deletion_vector" in action["AddSegment"]:
+            kind = "AddSegment"
+        else:
+            continue
+        path = Path(action[kind]["coverage_path"]).with_name("legacy.roar")
+        (tmp_path / path).write_bytes(_coverage_path(backup, 2, kind).read_bytes())
+        action[kind]["coverage_path"] = path.as_posix()
+    commit_path.write_text(json.dumps(commit))
+    table = ttf.TimeSeriesTable.open(str(tmp_path))
+    report = table.append(new, on_existing="keep_existing")
+    assert report.rows_skipped == 0
+    segment = report.appended_segment
+    assert segment is not None and segment.row_count == 1
+    # The legacy segment contains physical keys 0 and 1, but only 1 is visible.
+    # Counting both would make the replacements disagree with table coverage.
+    table.append(batch, on_existing="keep_new")
+    session = ttf.Session()
+    session.register_tstable("prices", str(tmp_path))
+    assert session.sql("SELECT ts FROM prices ORDER BY ts").column(0).to_pylist() == [
+        0,
+        1,
+        9,
+    ]

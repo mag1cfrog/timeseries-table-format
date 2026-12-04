@@ -43,6 +43,28 @@ use crate::coverage::serde::coverage_to_bytes;
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 pub enum CoverageSidecarError {
+    /// The sidecar bytes do not match the content ID in the committed path.
+    #[snafu(display("Coverage content ID mismatch at {path}"))]
+    ContentIdMismatch {
+        /// Table-relative sidecar path.
+        path: String,
+    },
+
+    /// The legacy table snapshot has no content ID and must be rebuilt from segments.
+    #[snafu(display("Coverage snapshot {path} has no content ID"))]
+    UnverifiedSnapshot {
+        /// Table-relative snapshot path.
+        path: String,
+    },
+
+    /// Could not derive coverage from a legacy segment's visible Parquet keys.
+    #[snafu(context(false), display("Reading legacy segment coverage: {source}"))]
+    LegacySegmentCoverage {
+        /// Parquet inspection or key validation failure.
+        #[snafu(source(from(crate::formats::parquet::SegmentCoverageError, Box::new)))]
+        source: Box<crate::formats::parquet::SegmentCoverageError>,
+    },
+
     /// A deletion vector does not agree with the snapshot that references it.
     #[snafu(display("Invalid deletion vector {path}: {reason}"))]
     InvalidDeletionVector {

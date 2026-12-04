@@ -2,6 +2,11 @@
 
 use super::{AppendError, Coverage, EntityCoverage, SegmentMeta, TimeSeriesTable};
 use crate::{
+    coverage::index_interval::index_interval_id_for_value, metadata::segments::SegmentEntityLayout,
+    table::operations::coverage::CoverageRecoveryError,
+    table::operations::coverage::CoverageSource,
+};
+use crate::{
     coverage::{
         EntityIdentity,
         io::CoverageSidecarError,
@@ -17,11 +22,6 @@ use crate::{
     },
     metadata::segments::DeletionVector,
     storage::open_parquet_reader,
-};
-use crate::{
-    coverage::{index_interval::index_interval_id_for_value, io::read_coverage_sidecar},
-    metadata::segments::SegmentEntityLayout,
-    table::operations::coverage::CoverageRecoveryError,
 };
 use futures::TryStreamExt;
 use parquet::arrow::{ProjectionMask, async_reader::ParquetRecordBatchStreamBuilder};
@@ -87,14 +87,15 @@ impl TimeSeriesTable {
             };
             let matched_rows = match coverage {
                 IncomingCoverage::Global(keys) => {
-                    let old_keys = read_coverage_sidecar(self.location(), Path::new(path))
+                    let old_keys = self
+                        .read_global_coverage(Path::new(path), CoverageSource::Segment(old))
                         .await
                         .map_err(read_error)?;
                     u128::from(keys.intersection_cardinality(&old_keys))
                 }
                 IncomingCoverage::ByEntity(keys) => {
                     let old_keys = self
-                        .read_and_validate_entity_coverage_sidecar(Path::new(path))
+                        .read_entity_coverage(Path::new(path), CoverageSource::Segment(old))
                         .await
                         .map_err(read_error)?;
                     keys.intersection_cardinality(&old_keys)

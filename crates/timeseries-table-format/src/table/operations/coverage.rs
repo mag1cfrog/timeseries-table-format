@@ -8,6 +8,8 @@
 //!   pointer is missing or unreadable (strict vs recovery modes).
 
 mod error;
+mod sidecar;
+pub(super) use sidecar::CoverageSource;
 
 pub use error::CoverageQueryError;
 
@@ -16,10 +18,7 @@ use std::{collections::BTreeMap, path::Path};
 use snafu::{Backtrace, OptionExt, ResultExt};
 
 use crate::{
-    coverage::{
-        Coverage, EntityCoverage, EntityIdentity, EntityValue,
-        io::{CoverageSidecarError, read_coverage_sidecar, read_entity_coverage_sidecar},
-    },
+    coverage::{Coverage, EntityCoverage, EntityIdentity, EntityValue, io::CoverageSidecarError},
     metadata::schema_compat::{ensure_entity_identity_matches_schema, require_table_schema},
     table::{AppendError, TableError, TimeSeriesTable, error::CoverageQuerySnafu},
 };
@@ -146,15 +145,6 @@ impl TimeSeriesTable {
         Ok(identity)
     }
 
-    pub(super) async fn read_and_validate_entity_coverage_sidecar(
-        &self,
-        path: &Path,
-    ) -> Result<EntityCoverage, CoverageSidecarError> {
-        let coverage = read_entity_coverage_sidecar(self.location(), path).await?;
-        ensure_entity_coverage_identity_schema(&coverage, self)?;
-        Ok(coverage)
-    }
-
     /// Rebuild table coverage by reading each segment's coverage sidecar.
     ///
     /// This is used as a fallback when the table snapshot coverage is missing or
@@ -171,7 +161,8 @@ impl TimeSeriesTable {
                 .as_ref()
                 .ok_or_else(|| E::missing_segment_coverage_path(seg.path.clone()))?;
 
-            let cov = read_coverage_sidecar(self.location(), Path::new(path))
+            let cov = self
+                .read_global_coverage(Path::new(path), CoverageSource::Segment(seg))
                 .await
                 .map_err(|source| {
                     E::segment_coverage_read_failed(seg.path.clone(), path.clone(), source)
@@ -197,7 +188,7 @@ impl TimeSeriesTable {
                 .ok_or_else(|| E::missing_segment_coverage_path(seg.path.clone()))?;
 
             let coverage = self
-                .read_and_validate_entity_coverage_sidecar(Path::new(path))
+                .read_entity_coverage(Path::new(path), CoverageSource::Segment(seg))
                 .await
                 .map_err(|source| {
                     E::segment_coverage_read_failed(seg.path.clone(), path.clone(), source)
@@ -219,7 +210,8 @@ impl TimeSeriesTable {
                 }
                 query_error::MissingTableCoveragePointerSnafu.fail()
             }
-            Some(ptr) => read_coverage_sidecar(self.location(), Path::new(&ptr.coverage_path))
+            Some(ptr) => self
+                .read_global_coverage(Path::new(&ptr.coverage_path), CoverageSource::Snapshot)
                 .await
                 .context(query_error::CoverageSnapshotReadSnafu {
                     coverage_path: ptr.coverage_path.clone(),
@@ -259,7 +251,10 @@ impl TimeSeriesTable {
                 self.recover_global_coverage_from_segments::<E>().await
             }
             Some(ptr) => {
-                match read_coverage_sidecar(self.location(), Path::new(&ptr.coverage_path)).await {
+                match self
+                    .read_global_coverage(Path::new(&ptr.coverage_path), CoverageSource::Snapshot)
+                    .await
+                {
                     Ok(cov) => Ok(cov),
                     Err(snapshot_err) => {
                         tracing::warn!(
@@ -304,7 +299,7 @@ impl TimeSeriesTable {
             }
             Some(ptr) => {
                 match self
-                    .read_and_validate_entity_coverage_sidecar(Path::new(&ptr.coverage_path))
+                    .read_entity_coverage(Path::new(&ptr.coverage_path), CoverageSource::Snapshot)
                     .await
                 {
                     Ok(coverage) => Ok(coverage),
@@ -887,7 +882,13 @@ mod tests {
             }),
         )
         .await?;
-        let coverage_path = "_coverage/table/query-test.roar";
+        let id = crate::coverage::layout::table_coverage_id_v2(
+            table.index_spec(),
+            &coverage_to_bytes(&coverage)?,
+        );
+        let snapshot_path =
+            crate::coverage::layout::table_snapshot_key(table.state().version, &id)?;
+        let coverage_path = snapshot_path.as_str();
         write_coverage_sidecar_atomic(table.location(), Path::new(coverage_path), &coverage)
             .await?;
         let version = table.state().version;
@@ -947,7 +948,7 @@ mod tests {
         });
 
         let snapshot_error = table
-            .read_and_validate_entity_coverage_sidecar(Path::new(snapshot_path))
+            .read_entity_coverage(Path::new(snapshot_path), CoverageSource::Snapshot)
             .await
             .expect_err("snapshot identity arity must match the table");
         assert!(matches!(

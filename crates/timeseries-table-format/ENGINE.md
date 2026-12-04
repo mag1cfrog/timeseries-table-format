@@ -109,8 +109,11 @@ Failed or cancelled commits do not expose a partially refreshed handle.
 - **Overlap checks** use the complete entity identity and index interval. Tables without
   entity columns use the index interval alone.
 - **Snapshots**: table coverage snapshots union segment coverage while preserving entity identity.
-- **Recovery**: if the snapshot sidecar is missing/corrupt, it is rebuilt from
-  segment coverage sidecars when possible.
+- **Coverage integrity and recovery**: before using a bitmap for overlap decisions,
+  the reader checks its bytes against the content ID in the log's sidecar path.
+  If the table snapshot is missing or fails validation, the reader rebuilds coverage
+  from the live segments. A segment bitmap with a mismatched ID fails the operation.
+  For legacy paths without an ID, the reader derives coverage from visible Parquet keys.
 - **Read-side metrics**: coverage ratio, missing runs, max gap length, and
   "last fully covered window" are computed against the current snapshot.
 
