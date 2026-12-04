@@ -58,6 +58,13 @@ pub enum AppendError {
     #[snafu(display("Cannot append an empty Arrow input"))]
     EmptyInput,
 
+    /// An input row has no key to match against existing coverage.
+    #[snafu(display("append_keep_existing requires a non-null ordered index in column {column}"))]
+    NullKeepExistingIndex {
+        /// Registered ordered-index column.
+        column: String,
+    },
+
     /// An ambiguous or cancelled commit closed this writer.
     #[snafu(display("Append writer is closed; end it and refresh or reopen the table"))]
     WriterClosed,

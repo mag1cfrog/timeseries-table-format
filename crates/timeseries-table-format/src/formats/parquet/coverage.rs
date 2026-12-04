@@ -233,7 +233,7 @@ pub(super) fn timestamp_value(
         })
 }
 
-pub(super) fn map_and_insert_index_interval_id(
+pub(crate) fn map_and_insert_index_interval_id(
     bitmap: &mut RoaringTreemap,
     path: &str,
     index: &IndexSpec,
@@ -248,7 +248,7 @@ pub(super) fn map_and_insert_index_interval_id(
     Ok((index_interval_id, bitmap.insert(index_interval_id)))
 }
 
-pub(super) fn duplicate_index_interval_error(
+pub(crate) fn duplicate_index_interval_error(
     path: &str,
     index: &IndexSpec,
     identity: Option<&EntityIdentity>,

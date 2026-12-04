@@ -1,7 +1,7 @@
 use super::{
     AppendError, AppendReport, AppendTelemetry, AppendWriterOptions, ArrowInputSnafu,
-    ArrowRecordBatch, BatchSchemaAlignment, DEFAULT_COMMIT_RETRIES, PendingAppendSegment,
-    SchemaRef, TableError, TimeSeriesTable, checked_next_version,
+    ArrowRecordBatch, BatchSchemaAlignment, DEFAULT_COMMIT_RETRIES, KeepExistingFilter,
+    PendingAppendSegment, SchemaRef, TableError, TimeSeriesTable, checked_next_version,
 };
 use snafu::ResultExt;
 use std::{collections::BTreeMap, sync::Arc};
@@ -92,7 +92,7 @@ impl<'a> AppendWriter<'a> {
     /// rows again to retry. A writer closed by an ambiguous or cancelled commit
     /// rejects further writes with [`AppendError::WriterClosed`].
     pub async fn write(&mut self, batch: &ArrowRecordBatch) -> Result<(), TableError> {
-        let result = self.write_inner(batch).await;
+        let result = self.write_inner(batch, None).await.map(|_| ());
         self.telemetry.record_result(&result);
         if result.is_err() {
             self.reset_telemetry();
@@ -103,7 +103,8 @@ impl<'a> AppendWriter<'a> {
     pub(super) async fn write_inner(
         &mut self,
         batch: &ArrowRecordBatch,
-    ) -> Result<(), AppendError> {
+        filter: Option<&mut KeepExistingFilter>,
+    ) -> Result<u64, AppendError> {
         self.ensure_open()?;
         self.telemetry.record_batch(batch);
         let result = async {
@@ -114,8 +115,14 @@ impl<'a> AppendWriter<'a> {
                 self.needs_schema_alignment = false;
             }
             let batch = self.alignment.align_batch(batch).context(ArrowInputSnafu)?;
+            let input_rows = batch.num_rows();
+            let batch = match filter {
+                Some(filter) => filter.retain_uncovered(batch, self.table.index_spec())?,
+                None => batch,
+            };
+            let skipped = (input_rows - batch.num_rows()) as u64;
             if batch.num_rows() == 0 {
-                return Ok(());
+                return Ok(skipped);
             }
             if self.pending.is_none() {
                 self.pending = Some(
@@ -131,11 +138,11 @@ impl<'a> AppendWriter<'a> {
             if let Some(segment) = &mut self.pending {
                 segment.write(&batch)?;
             }
-            Ok(())
+            Ok(skipped)
         }
         .await;
         match result {
-            Ok(()) => Ok(()),
+            Ok(skipped) => Ok(skipped),
             Err(error) => Err(self.discard(error).await),
         }
     }

@@ -35,7 +35,7 @@ use super::{
     schema::validate_parquet_index,
 };
 
-pub(super) enum EntityArray<'a> {
+pub(crate) enum EntityArray<'a> {
     Utf8(&'a StringArray),
     LargeUtf8(&'a LargeStringArray),
     Int32(&'a Int32Array),
@@ -55,7 +55,7 @@ impl EntityArray<'_> {
     }
 }
 
-enum OrderedIndexArray<'a> {
+pub(crate) enum OrderedIndexArray<'a> {
     TimestampSecond(&'a TimestampSecondArray),
     TimestampMillisecond(&'a TimestampMillisecondArray),
     TimestampMicrosecond(&'a TimestampMicrosecondArray),
@@ -65,7 +65,7 @@ enum OrderedIndexArray<'a> {
 }
 
 impl OrderedIndexArray<'_> {
-    fn value(
+    pub(crate) fn value(
         &self,
         row: usize,
         path: &str,
@@ -104,7 +104,7 @@ impl OrderedIndexArray<'_> {
     }
 }
 
-pub(super) fn entity_arrays<'a>(
+pub(crate) fn entity_arrays<'a>(
     batch: &'a arrow::record_batch::RecordBatch,
     path: &str,
     entity_columns: &[String],
@@ -156,7 +156,7 @@ pub(super) fn entity_arrays<'a>(
         .collect()
 }
 
-pub(super) fn entity_identity_at(
+pub(crate) fn entity_identity_at(
     arrays: &[EntityArray<'_>],
     row: usize,
     path: &str,
@@ -169,7 +169,7 @@ pub(super) fn entity_identity_at(
     )
 }
 
-fn ordered_index_array<'a>(
+pub(crate) fn ordered_index_array<'a>(
     batch: &'a arrow::record_batch::RecordBatch,
     path: &str,
     index: &IndexSpec,

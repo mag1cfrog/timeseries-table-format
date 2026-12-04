@@ -9,9 +9,12 @@
 //!   Keep new append-time invariants here so the flow remains centralized.
 
 pub(super) mod error;
+mod keep_existing;
 mod retry;
 mod writer;
 
+pub use keep_existing::KeepExistingAppendReport;
+use keep_existing::KeepExistingFilter;
 pub use writer::AppendWriter;
 
 use error::AppendError;
@@ -64,6 +67,11 @@ use self::error::{
     ParquetWriteSnafu,
 };
 use crate::batch_schema::{BatchSchemaAlignment, MissingColumnPolicy};
+
+enum ExistingRows {
+    Reject,
+    KeepExisting,
+}
 
 fn classify_entity_layout(
     segment_path: &str,
@@ -1289,6 +1297,44 @@ impl TimeSeriesTable {
     /// [`AppendRequest::commit_retries`] to zero. Retrying preserves the input;
     /// use zero if it was computed from values read from this snapshot.
     /// Retry backoff requires the current Tokio runtime's timer to be enabled.
+    pub async fn append<S, SourceKind>(&mut self, source: S) -> Result<AppendReport, TableError>
+    where
+        S: IntoRecordBatchReader<SourceKind>,
+    {
+        self.append_from_reader(source, ExistingRows::Reject)
+            .await?
+            .appended_segment
+            .ok_or(AppendError::EmptyInput)
+            .context(crate::table::error::AppendSnafu)
+    }
+
+    /// Append rows whose entity and ordered-index interval are absent from this snapshot.
+    ///
+    /// A covered key keeps its stored values, even if the input payload differs.
+    /// The input must have a non-null ordered index and unique keys across all
+    /// batches. A full replay returns the skipped count without publishing a commit.
+    /// An empty source is still an error. As with [`Self::append`], a conflicting
+    /// concurrent write may require refreshing the handle and replaying the input.
+    pub async fn append_keep_existing<S, SourceKind>(
+        &mut self,
+        source: S,
+    ) -> Result<KeepExistingAppendReport, TableError>
+    where
+        S: IntoRecordBatchReader<SourceKind>,
+    {
+        let report = self
+            .append_from_reader(source, ExistingRows::KeepExisting)
+            .await?;
+        if report.appended_segment.is_none() {
+            self.log
+                .check_current_version(self.state.version)
+                .await
+                .map_err(AppendError::from)
+                .context(crate::table::error::AppendSnafu)?;
+        }
+        Ok(report)
+    }
+
     #[tracing::instrument(
         name = "table.append",
         target = "timeseries_table_format::table::append",
@@ -1313,7 +1359,11 @@ impl TimeSeriesTable {
             outcome = tracing::field::Empty
         )
     )]
-    pub async fn append<S, SourceKind>(&mut self, mut source: S) -> Result<AppendReport, TableError>
+    async fn append_from_reader<S, SourceKind>(
+        &mut self,
+        mut source: S,
+        existing_rows: ExistingRows,
+    ) -> Result<KeepExistingAppendReport, TableError>
     where
         S: IntoRecordBatchReader<SourceKind>,
     {
@@ -1353,19 +1403,33 @@ impl TimeSeriesTable {
                 return Err(error).context(crate::table::error::AppendSnafu);
             }
         };
+        let mut filter = match existing_rows {
+            ExistingRows::KeepExisting => Some(
+                KeepExistingFilter::load(self)
+                    .await
+                    .context(crate::table::error::AppendSnafu)?,
+            ),
+            ExistingRows::Reject => None,
+        };
         let mut writer = AppendWriter::new(self, reader.schema(), options, telemetry)
             .context(crate::table::error::AppendSnafu)?;
-        let append_result: Result<AppendReport, AppendError> = async {
+        let append_result: Result<KeepExistingAppendReport, AppendError> = async {
+            let mut rows_skipped = 0;
             for batch in reader {
                 let batch = batch.context(ArrowInputSnafu)?;
-                writer.write_inner(&batch).await?;
+                rows_skipped += writer.write_inner(&batch, filter.as_mut()).await?;
                 drop(batch);
                 tokio::task::yield_now().await;
             }
-            writer
-                .commit_inner(commit_retries, commit_metadata)
-                .await?
-                .ok_or(AppendError::EmptyInput)
+            drop(filter);
+            let appended_segment = writer.commit_inner(commit_retries, commit_metadata).await?;
+            if appended_segment.is_none() && rows_skipped == 0 {
+                return Err(AppendError::EmptyInput);
+            }
+            Ok(KeepExistingAppendReport {
+                appended_segment,
+                rows_skipped,
+            })
         }
         .await;
         let append_result = match append_result {
@@ -1380,6 +1444,7 @@ impl TimeSeriesTable {
 #[cfg(test)]
 mod tests {
     mod finished_segment;
+    mod keep_existing;
     mod retry;
     mod writer;
 

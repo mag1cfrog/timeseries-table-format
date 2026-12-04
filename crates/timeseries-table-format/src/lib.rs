@@ -63,11 +63,11 @@ pub use metadata::table::TableMeta;
 pub use storage::TableLocation;
 pub use table::{
     AddColumnsError, AppendError, AppendReport, AppendWriter, AppendWriterOptions,
-    CoverageQueryError, CreateTableError, OpenTableError, OptimizeError, OptimizeReport, ScanError,
-    TableError, TableStateAccessError, TimeSeriesTable, UpdateKey, UpdateKeyValue,
-    UpdateKeyViolation, UpdatePreparationError, UpdateRewriteError, UpdateRowsError,
-    UpdateRowsReport, VacuumArtifact, VacuumArtifactDisposition, VacuumArtifactReason, VacuumError,
-    VacuumMode, VacuumReport,
+    CoverageQueryError, CreateTableError, KeepExistingAppendReport, OpenTableError, OptimizeError,
+    OptimizeReport, ScanError, TableError, TableStateAccessError, TimeSeriesTable, UpdateKey,
+    UpdateKeyValue, UpdateKeyViolation, UpdatePreparationError, UpdateRewriteError,
+    UpdateRowsError, UpdateRowsReport, VacuumArtifact, VacuumArtifactDisposition,
+    VacuumArtifactReason, VacuumError, VacuumMode, VacuumReport,
     append::{AppendRequest, IntoRecordBatchReader, ParquetCompression},
 };
 

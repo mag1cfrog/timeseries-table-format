@@ -120,7 +120,7 @@ impl TransactionLogStore {
         }
     }
 
-    async fn check_current_version(&self, expected: u64) -> Result<(), CommitError> {
+    pub(crate) async fn check_current_version(&self, expected: u64) -> Result<(), CommitError> {
         let span = tracing::Span::current();
         let current = self.load_current_version().await.inspect_err(|_| {
             span.record("failure_stage", "current_read");
