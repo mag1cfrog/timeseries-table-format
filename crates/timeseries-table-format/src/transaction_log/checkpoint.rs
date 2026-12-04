@@ -6,7 +6,8 @@ use std::{collections::HashMap, io::Write, sync::Arc};
 
 use arrow::{
     array::{
-        Array, ArrayRef, AsArray, BinaryArray, BinaryBuilder, Int64Array, StringArray, StructArray,
+        Array, ArrayRef, AsArray, GenericBinaryArray, GenericStringArray, Int64Array,
+        LargeBinaryArray, LargeBinaryBuilder, LargeStringArray, OffsetSizeTrait, StructArray,
         UInt32Array, UInt64Array,
     },
     datatypes::{DataType, Field, Fields, Int64Type, Schema, UInt32Type, UInt64Type},
@@ -18,12 +19,13 @@ use parquet::{
         ArrowWriter,
         arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
         arrow_writer::ArrowWriterOptions,
+        parquet_to_arrow_schema,
     },
     basic::Compression,
     errors::{ParquetError, Result},
     file::{
         metadata::{KeyValue, ParquetMetaDataReader},
-        properties::WriterProperties,
+        properties::{DEFAULT_PAGE_SIZE, WriterProperties},
         reader::ChunkReader,
     },
 };
@@ -62,16 +64,16 @@ fn bound_fields() -> Fields {
     .into()
 }
 
-fn schema() -> Schema {
+fn schema<O: OffsetSizeTrait>() -> Schema {
     let bound = DataType::Struct(bound_fields());
     Schema::new(vec![
-        Field::new("path", DataType::Utf8, false),
-        Field::new("entity_layout", DataType::Binary, true),
+        Field::new("path", GenericStringArray::<O>::DATA_TYPE, false),
+        Field::new("entity_layout", GenericBinaryArray::<O>::DATA_TYPE, true),
         Field::new("index_min", bound.clone(), false),
         Field::new("index_max", bound, false),
         Field::new("row_count", DataType::UInt64, false),
         Field::new("file_size", DataType::UInt64, true),
-        Field::new("coverage_path", DataType::Utf8, true),
+        Field::new("coverage_path", GenericStringArray::<O>::DATA_TYPE, true),
     ])
 }
 
@@ -134,7 +136,7 @@ fn decode_bound(array: &StructArray, row: usize) -> Result<IndexValue> {
 
 // Null denotes a table without entity columns, empty denotes Mixed. A Single identity
 // always starts with a nonzero component count in the shared coverage encoding.
-fn decode_layout(layouts: &BinaryArray, row: usize) -> Result<SegmentEntityLayout> {
+fn decode_layout(layouts: &LargeBinaryArray, row: usize) -> Result<SegmentEntityLayout> {
     if layouts.is_null(row) {
         return Ok(SegmentEntityLayout::NotApplicable);
     }
@@ -151,29 +153,56 @@ fn decode_layout(layouts: &BinaryArray, row: usize) -> Result<SegmentEntityLayou
     Ok(SegmentEntityLayout::Single(identity))
 }
 
-fn encode_segments(schema: Arc<Schema>, segments: &[&SegmentMeta]) -> Result<RecordBatch> {
-    let mut layouts = BinaryBuilder::new();
+// A Parquet BYTE_ARRAY has a signed 32-bit length, even with wide Arrow offsets.
+fn check_parquet_value_size(bytes: usize) -> Result<()> {
+    i32::try_from(bytes).map_err(|_| {
+        ParquetError::General(format!(
+            "checkpoint value of {bytes} bytes exceeds the Parquet BYTE_ARRAY length limit"
+        ))
+    })?;
+    Ok(())
+}
+
+fn encode_segment_batch(schema: Arc<Schema>, segments: &[&SegmentMeta]) -> Result<RecordBatch> {
+    let mut layouts = LargeBinaryBuilder::new();
     let mut identity = Vec::new();
-    for segment in segments {
+    let mut variable_bytes = 0u64;
+    for segment in segments.iter().take(4096) {
         // Checkpoint v1 only represents Parquet segments.
         let FileFormat::Parquet = segment.format;
+        identity.clear();
+        if let SegmentEntityLayout::Single(value) = &segment.entity_layout {
+            write_entity_identity(&mut identity, value).map_err(external)?;
+        }
+        let lengths = [
+            segment.path.len(),
+            identity.len(),
+            segment.coverage_path.as_ref().map_or(0, String::len),
+        ];
+        for bytes in lengths {
+            check_parquet_value_size(bytes)?;
+            variable_bytes += bytes as u64;
+        }
         match &segment.entity_layout {
             SegmentEntityLayout::NotApplicable => layouts.append_null(),
-            SegmentEntityLayout::Mixed => layouts.append_value([]),
-            SegmentEntityLayout::Single(value) => {
-                identity.clear();
-                write_entity_identity(&mut identity, value).map_err(external)?;
-                layouts.append_value(&identity);
+            SegmentEntityLayout::Mixed | SegmentEntityLayout::Single(_) => {
+                layouts.append_value(&identity)
             }
         }
+        // Finish the current row, then hand the batch to Parquet at about one page of payload.
+        if variable_bytes >= DEFAULT_PAGE_SIZE as u64 {
+            break;
+        }
     }
+    let layouts = layouts.finish();
+    let segments = &segments[..layouts.len()];
     Ok(RecordBatch::try_new(
         schema,
         vec![
-            Arc::new(StringArray::from_iter_values(
+            Arc::new(LargeStringArray::from_iter_values(
                 segments.iter().map(|s| s.path.as_str()),
             )),
-            Arc::new(layouts.finish()),
+            Arc::new(layouts),
             encode_bounds(segments.iter().map(|s| &s.index_min)),
             encode_bounds(segments.iter().map(|s| &s.index_max)),
             Arc::new(UInt64Array::from_iter_values(
@@ -189,7 +218,7 @@ fn encode_segments(schema: Arc<Schema>, segments: &[&SegmentMeta]) -> Result<Rec
                 segments
                     .iter()
                     .map(|s| s.coverage_path.as_deref())
-                    .collect::<StringArray>(),
+                    .collect::<LargeStringArray>(),
             ),
         ],
     )?)
@@ -259,15 +288,18 @@ pub fn encode_checkpoint(state: &TableState, output: impl Write + Send) -> Resul
         .set_compression(Compression::ZSTD(Default::default()))
         .set_key_value_metadata(Some(vec![KeyValue::new(HEADER_KEY.to_owned(), metadata)]))
         .build();
-    let schema = Arc::new(schema());
+    let schema = Arc::new(schema::<i64>());
     let options = ArrowWriterOptions::new()
         .with_properties(properties)
         .with_skip_arrow_metadata(true);
     let mut writer = ArrowWriter::try_new_with_options(output, schema.clone(), options)?;
     let mut segments: Vec<_> = state.segments.values().collect();
     segments.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    for chunk in segments.chunks(4096) {
-        writer.write(&encode_segments(schema.clone(), chunk)?)?;
+    let mut remaining = segments.as_slice();
+    while !remaining.is_empty() {
+        let batch = encode_segment_batch(schema.clone(), remaining)?;
+        writer.write(&batch)?;
+        remaining = &remaining[batch.num_rows()..];
     }
     writer.close()?;
     Ok(())
@@ -308,26 +340,28 @@ pub fn decode_checkpoint(
             header.version
         )));
     }
-    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-    let metadata = ArrowReaderMetadata::try_new(Arc::new(footer), options)?;
-    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(input, metadata);
-    if reader.schema().fields() != schema().fields() {
+    // Validate the v1 physical layout before asking Arrow for wider in-memory offsets.
+    let on_disk = parquet_to_arrow_schema(footer.file_metadata().schema_descr(), None)?;
+    if on_disk.fields() != schema::<i32>().fields() {
         return Err(ParquetError::General(
             "invalid checkpoint segment schema".into(),
         ));
     }
+    let options = ArrowReaderOptions::new().with_schema(Arc::new(schema::<i64>()));
+    let metadata = ArrowReaderMetadata::try_new(Arc::new(footer), options)?;
+    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(input, metadata);
     let mut segments = HashMap::new();
     for batch in reader.build()? {
         let batch = batch?;
         for row in 0..batch.num_rows() {
-            let path = batch.column(0).as_string::<i32>().value(row);
+            let path = batch.column(0).as_string::<i64>().value(row);
             let sizes = batch.column(5).as_primitive::<UInt64Type>();
-            let paths = batch.column(6).as_string::<i32>();
+            let paths = batch.column(6).as_string::<i64>();
             let coverage_path = paths.is_valid(row).then(|| paths.value(row));
             let segment = SegmentMeta {
                 path: path.to_owned(),
                 format: FileFormat::Parquet,
-                entity_layout: decode_layout(batch.column(1).as_binary::<i32>(), row)?,
+                entity_layout: decode_layout(batch.column(1).as_binary::<i64>(), row)?,
                 index_min: decode_bound(batch.column(2).as_struct(), row)?,
                 index_max: decode_bound(batch.column(3).as_struct(), row)?,
                 row_count: batch.column(4).as_primitive::<UInt64Type>().value(row),
@@ -349,4 +383,41 @@ pub fn decode_checkpoint(
     };
     validate_checkpoint_state(&state)?;
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coverage::EntityIdentity;
+
+    #[test]
+    fn large_entity_keys_split_batches_and_round_trip() -> Result<()> {
+        let file = bytes::Bytes::from_static(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/checkpoint_v1/0000000003.checkpoint.parquet"
+        )));
+        let mut state = decode_checkpoint(file, 3)?;
+        let mut segment = state.segments["data/a.parquet"].clone();
+        segment.entity_layout = SegmentEntityLayout::Single(
+            EntityIdentity::try_new(vec!["s".repeat(512 * 1024).into()]).map_err(external)?,
+        );
+        let rows = [&segment; 3];
+        let batch = encode_segment_batch(Arc::new(schema::<i64>()), &rows)?;
+        assert_eq!(batch.num_rows(), 2);
+        state.segments.clear();
+        for i in 0..3 {
+            segment.path = format!("data/{i}.parquet");
+            state.segments.insert(segment.path.clone(), segment.clone());
+        }
+        let mut bytes = Vec::new();
+        encode_checkpoint(&state, &mut bytes)?;
+        assert_eq!(decode_checkpoint(bytes::Bytes::from(bytes), 3)?, state);
+        Ok(())
+    }
+
+    #[test]
+    fn parquet_value_length_checks_the_boundary_without_allocating() {
+        assert!(check_parquet_value_size(i32::MAX as usize).is_ok());
+        assert!(check_parquet_value_size(i32::MAX as usize + 1).is_err());
+    }
 }
