@@ -3,6 +3,7 @@
 use bytes::Bytes;
 use parquet::errors::ParquetError;
 use snafu::{Backtrace, ResultExt, Snafu};
+use tokio::task::{JoinError, spawn_blocking};
 
 use crate::{
     storage::{self, StorageError, layout},
@@ -87,15 +88,15 @@ impl TransactionLogStore {
         if let Some(version) = first_unknown_action {
             return Err(CheckpointError::UnknownAction { version });
         }
-        self.publish_checkpoint(&state).await
+        self.publish_checkpoint(state).await
     }
 
     pub(super) async fn publish_checkpoint(
         &self,
-        state: &TableState,
+        state: TableState,
     ) -> Result<u64, CheckpointError> {
         let location = self.location().as_ref();
-        let _lock =
+        let lock =
             storage::try_acquire_publication_lock(location, &layout::checkpoint_lock_rel_path())
                 .await?
                 .ok_or(CheckpointError::InProgress)?;
@@ -119,27 +120,36 @@ impl TransactionLogStore {
             None
         };
         let path = layout::checkpoint_rel_path(version);
-        match storage::regular_file_metadata(location, &path).await {
+        let _publication_lock = match storage::regular_file_metadata(location, &path).await {
             Ok(_) => {
                 let bytes = storage::read_all_bytes(location, &path).await?;
-                if decode_checkpoint(Bytes::from(bytes), version)
-                    .context(checkpoint_error::ParquetSnafu { version })?
-                    != *state
-                {
+                let matches = spawn_blocking(move || {
+                    decode_checkpoint(Bytes::from(bytes), version).map(|stored| stored == state)
+                })
+                .await
+                .map_err(codec_worker_error)
+                .flatten()
+                .context(checkpoint_error::ParquetSnafu { version })?;
+                if !matches {
                     return Err(CheckpointError::StateMismatch { version });
                 }
                 // A prior rename can have succeeded before its directory sync failed.
                 storage::sync_file_parent(location, &path)?;
+                lock
             }
             Err(StorageError::NotFound { .. }) if latest != Some(version) => {
                 // The checkpoint lock covers the absence check and the atomic rename.
-                let mut sink = storage::open_output_sink(location, &path).await?;
-                encode_checkpoint(state, &mut sink)
-                    .context(checkpoint_error::ParquetSnafu { version })?;
-                sink.finish().await?;
+                let output = LockedCheckpointOutput {
+                    sink: storage::open_output_sink(location, &path).await?,
+                    lock,
+                };
+                spawn_blocking(move || output.write(state))
+                    .await
+                    .map_err(codec_worker_error)
+                    .context(checkpoint_error::ParquetSnafu { version })??
             }
             Err(error) => return Err(error.into()),
-        }
+        };
         if latest != Some(version) {
             storage::write_atomic(
                 location,
@@ -181,22 +191,47 @@ impl TransactionLogStore {
         )
         .await
         .map_err(|source| CommitError::Storage { source })?;
-        let state = decode_checkpoint(Bytes::from(bytes), version).map_err(|source| {
-            let source = match source {
-                ParquetError::External(error) => match error.downcast::<TableProtocolError>() {
-                    Ok(protocol) => return CommitError::from(*protocol),
-                    Err(error) => ParquetError::External(error),
-                },
-                other => other,
-            };
-            CommitError::CheckpointDecode {
-                version,
-                source,
-                backtrace: Backtrace::capture(),
-            }
-        })?;
+        let state = spawn_blocking(move || decode_checkpoint(Bytes::from(bytes), version))
+            .await
+            .map_err(codec_worker_error)
+            .flatten()
+            .map_err(|source| {
+                let source = match source {
+                    ParquetError::External(error) => match error.downcast::<TableProtocolError>() {
+                        Ok(protocol) => return CommitError::from(*protocol),
+                        Err(error) => ParquetError::External(error),
+                    },
+                    other => other,
+                };
+                CommitError::CheckpointDecode {
+                    version,
+                    source,
+                    backtrace: Backtrace::capture(),
+                }
+            })?;
         Ok((Some(state), current))
     }
+}
+
+// If the async caller is cancelled, the worker still owns the temporary file.
+// Drop the sink before releasing the lock so a retry cannot race its cleanup.
+struct LockedCheckpointOutput {
+    sink: storage::OutputSink,
+    lock: storage::PublicationLock,
+}
+
+impl LockedCheckpointOutput {
+    fn write(mut self, state: TableState) -> Result<storage::PublicationLock, CheckpointError> {
+        encode_checkpoint(&state, &mut self.sink).context(checkpoint_error::ParquetSnafu {
+            version: state.version,
+        })?;
+        self.sink.finish_blocking()?;
+        Ok(self.lock)
+    }
+}
+
+fn codec_worker_error(error: JoinError) -> ParquetError {
+    ParquetError::External(Box::new(error))
 }
 
 fn parse_checkpoint_version(contents: &str, current: u64) -> Option<u64> {

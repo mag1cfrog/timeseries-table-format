@@ -63,7 +63,7 @@ async fn a_newer_checkpoint_supersedes_an_earlier_replay() -> TestResult {
         .await?;
     assert_eq!(table.write_checkpoint().await?, 2);
     assert!(matches!(
-        store.publish_checkpoint(earlier).await,
+        store.publish_checkpoint(earlier.clone()).await,
         Err(CheckpointError::Superseded {
             selected: 1,
             published: 2
@@ -300,5 +300,59 @@ async fn published_checkpoint_compresses_every_column_with_zstd() -> TestResult 
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_encoder_keeps_its_lock_while_commits_proceed() -> TestResult {
+    use std::{sync::mpsc, thread, time::Duration};
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    let checkpoint = tmp.path().join(layout::checkpoint_rel_path(1));
+    let latest = tmp.path().join(layout::latest_checkpoint_rel_path());
+    let (entered, encoding) = futures::channel::oneshot::channel();
+    let (release, resume) = mpsc::channel();
+    let timeout = Duration::from_secs(10);
+    storage::on_first_output_write(
+        checkpoint.with_extension("tmp"),
+        Box::new(move || {
+            let _ = entered.send(thread::current().id());
+            // Keep a regression on the runtime thread from hanging the test.
+            let _ = resume.recv_timeout(timeout);
+        }),
+    );
+    let writer = table.clone();
+    let task = tokio::spawn(async move { writer.write_checkpoint().await });
+    assert_ne!(
+        tokio::time::timeout(timeout, encoding).await??,
+        thread::current().id()
+    );
+    store
+        .commit_with_expected_version(1, vec![LogAction::AddSegment(sample_segment("new", 1))])
+        .await?;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(matches!(
+        table.write_checkpoint().await,
+        Err(TableError::Checkpoint {
+            source: CheckpointError::InProgress
+        })
+    ));
+    release.send(())?;
+    let location = store.location().as_ref();
+    let lock_path = layout::checkpoint_lock_rel_path();
+    tokio::time::timeout(timeout, async {
+        loop {
+            if let Some(lock) = storage::try_acquire_publication_lock(location, &lock_path).await? {
+                drop(lock);
+                return Ok::<_, StorageError>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    assert!(checkpoint.is_file());
+    assert!(!latest.exists());
+    assert_eq!(table.write_checkpoint().await?, 2);
     Ok(())
 }

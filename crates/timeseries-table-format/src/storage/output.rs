@@ -1,6 +1,6 @@
 #[cfg(test)]
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{LazyLock, Mutex},
 };
 use std::{
@@ -14,6 +14,21 @@ use crate::storage::{
     FileCleanupGuard, OtherIoSnafu, StorageBackendError, StorageLocation, StorageResult,
     create_new_file, create_parent_dir, create_rewrite_file, join_local, sync_parent_dir,
 };
+
+#[cfg(test)]
+type WriteHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static FIRST_WRITE_HOOKS: LazyLock<Mutex<HashMap<PathBuf, WriteHook>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn on_first_output_write(path: PathBuf, hook: WriteHook) {
+    FIRST_WRITE_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path, hook);
+}
 
 #[cfg(test)]
 static FINISH_FAILURES: LazyLock<Mutex<HashSet<PathBuf>>> =
@@ -135,13 +150,23 @@ impl LocalSink {
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         #[cfg(test)]
+        {
+            let hook = FIRST_WRITE_HOOKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.path);
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        #[cfg(test)]
         if take_output_write_failure(&self.path) {
             return Err(io::Error::other("injected output write failure"));
         }
         self.writer.write(bytes)
     }
 
-    async fn finish(&mut self) -> StorageResult<()> {
+    fn finish(&mut self) -> StorageResult<()> {
         self.writer
             .flush()
             .map_err(StorageBackendError::from)
@@ -208,8 +233,12 @@ impl OutputSink {
 
     /// Flush, fsync, and commit to final location.
     pub async fn finish(self) -> StorageResult<()> {
+        self.finish_blocking()
+    }
+
+    pub(crate) fn finish_blocking(self) -> StorageResult<()> {
         match self.inner {
-            OutputSinkInner::Local(mut s) => s.finish().await,
+            OutputSinkInner::Local(mut s) => s.finish(),
         }
     }
 }
