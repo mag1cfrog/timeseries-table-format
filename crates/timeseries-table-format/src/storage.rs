@@ -55,7 +55,7 @@ mod output;
 pub use output::*;
 
 use snafu::IntoError;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// General result type used by storage operations.
 ///
@@ -104,10 +104,7 @@ impl StorageLocation {
 
     /// Parse a user-facing table location into a StorageLocation.
     /// v0.1: only local filesystem paths are supported.
-    pub fn parse(spec: impl AsRef<Path>) -> StorageResult<Self> {
-        let path = spec.as_ref();
-        // Inspect the text for unsupported schemes, but open the original OS path.
-        let text = path.as_os_str().to_string_lossy();
+    pub fn parse(text: &str) -> StorageResult<Self> {
         if text.trim().is_empty() {
             return Err(OtherIoSnafu {
                 path: "<empty table location>".to_string(),
@@ -127,7 +124,7 @@ impl StorageLocation {
                 && first.is_ascii_alphabetic()
                 && second == ':'
             {
-                return Ok(StorageLocation::Local(path.to_owned()));
+                return Ok(StorageLocation::local(text));
             }
         }
 
@@ -156,7 +153,7 @@ impl StorageLocation {
             }
         }
 
-        Ok(StorageLocation::Local(path.to_owned()))
+        Ok(StorageLocation::local(text))
     }
 }
 

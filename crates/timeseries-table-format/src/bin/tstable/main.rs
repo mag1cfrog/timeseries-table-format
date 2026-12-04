@@ -281,8 +281,19 @@ fn parse_integer_index_granularity(spec: &str, index_type: IndexTypeArg) -> CliR
         })
 }
 
+fn parse_table_root(path: &Path) -> CliResult<TableLocation> {
+    match path.to_string_lossy() {
+        std::borrow::Cow::Borrowed(text) => TableLocation::parse(text).context(StorageSnafu),
+        std::borrow::Cow::Owned(text) => {
+            // Validate the scheme using text, then open the original filesystem path.
+            TableLocation::parse(&text).context(StorageSnafu)?;
+            Ok(TableLocation::local(path))
+        }
+    }
+}
+
 async fn create_table(table_root: &Path, meta: TableMeta) -> CliResult<()> {
-    let location = TableLocation::parse(table_root).context(StorageSnafu)?;
+    let location = parse_table_root(table_root)?;
 
     TimeSeriesTable::create(location, meta)
         .await
@@ -421,7 +432,7 @@ async fn cmd_append(
     timing: bool,
 ) -> CliResult<()> {
     let start = Instant::now();
-    let location = TableLocation::parse(table).context(StorageSnafu)?;
+    let location = parse_table_root(table)?;
     let mut t = open_table(location, table).await?;
     let version = append_parquet_file(&mut t, table, parquet, commit_metadata).await?;
 
@@ -485,7 +496,7 @@ fn print_optimize_report(report: &OptimizeReport) {
 }
 
 async fn cmd_compact(table: &Path, target_file_size_bytes: Option<NonZeroU64>) -> CliResult<()> {
-    let location = TableLocation::parse(table).context(StorageSnafu)?;
+    let location = parse_table_root(table)?;
     let mut handle = open_table(location, table).await?;
     let report = match target_file_size_bytes {
         Some(bytes) => handle.compact_with_target_size(bytes).await,
@@ -509,7 +520,7 @@ async fn cmd_compact(table: &Path, target_file_size_bytes: Option<NonZeroU64>) -
 }
 
 async fn cmd_optimize(table: &Path) -> CliResult<()> {
-    let location = TableLocation::parse(table).context(StorageSnafu)?;
+    let location = parse_table_root(table)?;
     let mut table_handle = open_table(location, table).await?;
     let report = table_handle.optimize().await.context(OptimizeTableSnafu {
         table: table.display().to_string(),
@@ -550,7 +561,7 @@ fn print_vacuum_report(report: &VacuumReport) {
 }
 
 async fn cmd_vacuum(table: &Path, older_than: DateTime<FixedOffset>, apply: bool) -> CliResult<()> {
-    let location = TableLocation::parse(table).context(StorageSnafu)?;
+    let location = parse_table_root(table)?;
     let table_handle = open_table(location, table).await?;
     let mode = if apply {
         VacuumMode::Apply

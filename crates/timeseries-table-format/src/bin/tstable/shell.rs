@@ -15,7 +15,6 @@ use timeseries_table_format::{
         index::{IndexKind, IndexSpec},
         table::TableMeta,
     },
-    storage::TableLocation,
     table::TimeSeriesTable,
 };
 use tokio::runtime::Handle;
@@ -23,9 +22,9 @@ use tokio::runtime::Handle;
 use crate::{
     BackendArg, HistoryOptions, IndexTypeArg, append_parquet_file,
     engine::{Engine, QuerySession},
-    error::{CliError, CliResult, CreateTableSnafu, OpenTableSnafu, StorageSnafu},
+    error::{CliError, CliResult, CreateTableSnafu, OpenTableSnafu},
     make_engine, open_table, parse_commit_metadata_prefix, parse_integer_index_granularity,
-    parse_time_index_granularity, print_commit_history,
+    parse_table_root, parse_time_index_granularity, print_commit_history,
     query::{
         OutputFormat, QueryOpts, default_table_name, page_output, preview_message,
         print_query_result, quote_identifier, render_preview, write_query_summary,
@@ -329,7 +328,7 @@ async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
         kind,
     };
     let meta = TableMeta::new_time_series(index);
-    let location = TableLocation::parse(table_root).context(StorageSnafu)?;
+    let location = parse_table_root(table_root)?;
     TimeSeriesTable::create(location, meta)
         .await
         .context(CreateTableSnafu {
@@ -386,7 +385,7 @@ async fn build_context(
     backend: BackendArg,
 ) -> CliResult<(ShellContext, String)> {
     // Parse location once.
-    let location = TableLocation::parse(&table_root).context(StorageSnafu)?;
+    let location = parse_table_root(&table_root)?;
 
     // Cached mutable table handle for refresh/append.
     let table = open_table(location, table_root.as_path()).await?;
@@ -1119,7 +1118,7 @@ fn shell_blocking(
         handle.block_on(create_table_interactive(&table_root))?;
     }
 
-    let location = TableLocation::parse(&table_root).context(StorageSnafu)?;
+    let location = parse_table_root(&table_root)?;
     let mut table = handle.block_on(open_table(location, table_root.as_path()))?;
 
     if table.state().table_meta.logical_schema().is_none() {
@@ -1227,7 +1226,6 @@ pub async fn cmd_shell(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snafu::ResultExt;
     use tempfile::TempDir;
     use timeseries_table_format::{
         metadata::logical_schema::{
@@ -1253,7 +1251,7 @@ mod tests {
     fn make_status_ctx() -> TestResult<(ShellContext, TempDir)> {
         let tmp = TempDir::new()?;
         let table_root = tmp.path().to_path_buf();
-        let location = TableLocation::parse(&table_root).context(StorageSnafu)?;
+        let location = parse_table_root(&table_root)?;
         let meta = make_table_meta()?;
 
         let rt = tokio::runtime::Runtime::new()?;
