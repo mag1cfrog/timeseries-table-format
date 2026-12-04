@@ -155,6 +155,20 @@ class UpdateRowsReport:
         """True only for a fully validated source containing zero rows."""
         ...
 
+class CompactReport:
+    """Versions and segment counts from one compaction."""
+
+    @property
+    def starting_version(self) -> int: ...
+    @property
+    def committed_version(self) -> int: ...
+    @property
+    def source_segments_replaced(self) -> int: ...
+    @property
+    def replacement_segments_written(self) -> int: ...
+    @property
+    def no_op(self) -> bool: ...
+
 class OptimizeReport:
     """Result of one entity-layout optimization operation."""
 
@@ -558,6 +572,10 @@ class TimeSeriesTable:
             For protocol, storage, or publication failures. Table errors include
             `table_root`; storage errors also preserve path context.
         """
+        ...
+
+    def compact(self, *, target_file_size_bytes: int | None = None) -> CompactReport:
+        """Compact single-entity segments in one commit. The target defaults to 1 GiB."""
         ...
 
     def optimize(self) -> OptimizeReport:

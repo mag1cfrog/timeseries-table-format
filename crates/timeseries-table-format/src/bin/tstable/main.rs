@@ -38,7 +38,7 @@ use timeseries_table_format::{
 
 use crate::{
     error::{
-        AppendSegmentSnafu, CliError, CliResult, CreateTableSnafu,
+        AppendSegmentSnafu, CliError, CliResult, CompactTableSnafu, CreateTableSnafu,
         InvalidTimeIndexGranularitySnafu, OpenTableSnafu, OptimizeTableSnafu, ReadHistorySnafu,
         ReadParquetSourceSnafu, StorageSnafu, VacuumTableSnafu, WriteHistorySnafu,
     },
@@ -168,6 +168,16 @@ enum Command {
 
         #[command(flatten)]
         options: HistoryOptions,
+    },
+
+    /// Merge small files and split large files within each entity
+    Compact {
+        #[arg(long)]
+        table: PathBuf,
+
+        /// Target compressed Parquet file size in bytes (default 1 GiB)
+        #[arg(long)]
+        target_file_size_bytes: Option<NonZeroU64>,
     },
 
     /// Rewrite mixed-entity segments into single-entity segments
@@ -475,6 +485,30 @@ fn print_optimize_report(report: &OptimizeReport) {
     println!("no_op: {}", report.no_op);
 }
 
+async fn cmd_compact(table: &Path, target_file_size_bytes: Option<NonZeroU64>) -> CliResult<()> {
+    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let mut handle = open_table(location, table).await?;
+    let report = match target_file_size_bytes {
+        Some(bytes) => handle.compact_with_target_size(bytes).await,
+        None => handle.compact().await,
+    }
+    .context(CompactTableSnafu {
+        table: table.display().to_string(),
+    })?;
+    println!("starting_version: {}", report.starting_version);
+    println!("committed_version: {}", report.committed_version);
+    println!(
+        "source_segments_replaced: {}",
+        report.source_segments_replaced
+    );
+    println!(
+        "replacement_segments_written: {}",
+        report.replacement_segments_written
+    );
+    println!("no_op: {}", report.no_op);
+    Ok(())
+}
+
 async fn cmd_optimize(table: &Path) -> CliResult<()> {
     let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
     let mut table_handle = open_table(location, table).await?;
@@ -625,6 +659,11 @@ async fn run() -> CliResult<()> {
         }
 
         Command::History { table, options } => cmd_history(&table, options.limit).await,
+
+        Command::Compact {
+            table,
+            target_file_size_bytes,
+        } => cmd_compact(&table, target_file_size_bytes).await,
 
         Command::Optimize { table } => cmd_optimize(&table).await,
 

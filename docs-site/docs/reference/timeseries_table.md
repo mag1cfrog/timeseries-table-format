@@ -1,6 +1,6 @@
 # TimeSeriesTable reference
 
-`TimeSeriesTable` manages table lifecycle (create/open/append/add_columns/optimize/vacuum) on the local
+`TimeSeriesTable` manages table lifecycle (create/open/append/add_columns/compact/optimize/vacuum) on the local
 filesystem.
 
 `entity_columns` is an ordered identity definition. A table may contain many identities, and one
@@ -203,6 +203,20 @@ path is table-relative. The row count and file size match the committed segment 
 row-group count comes from the completed Parquet footer.
 
 ::: timeseries_table_format.AppendReport
+    options:
+      members: true
+      show_source: false
+
+## CompactReport
+
+`table.compact()` combines small Parquet files for the same entity and splits large ones.
+It skips mixed-entity segments. The default target is 1 GiB. To request 512 MiB, call
+`table.compact(target_file_size_bytes=512 * 1024**2)`.
+
+The immutable report records the starting and committed versions and how many segments
+were replaced and written. When `no_op` is true, both versions are equal.
+
+::: timeseries_table_format.CompactReport
     options:
       members: true
       show_source: false

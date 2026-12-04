@@ -162,6 +162,21 @@ Versions with no user metadata show `{}`. Older commits that lack an operation n
 
 ---
 
+### `compact` - Compact single-entity segments
+
+`tstable compact --table ./data/my_table` combines small Parquet files for the same entity
+and splits large ones. It skips mixed-entity files. The target is 1 GiB by default.
+This example requests 512 MiB.
+
+```bash
+tstable compact --table ./data/my_table --target-file-size-bytes 536870912
+```
+
+The report includes the starting and committed versions, the number of input files replaced,
+the number of replacements written, and `no_op`. A no-op keeps the current table version.
+
+---
+
 ### `optimize` - Rewrite mixed-entity segments
 
 Explicitly rewrites each mixed-entity source segment into one replacement segment per complete

@@ -803,6 +803,56 @@ fn cli_create_help_uses_only_ordered_index_names() -> StdResult<(), Box<dyn std:
 }
 
 #[test]
+fn cli_compact_merges_and_splits_with_the_requested_target()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("table");
+    let table = root.to_string_lossy();
+    create_table_via_cli(&root, "1m", &["symbol"])?;
+    let source = tmp.path().join("source.parquet");
+    for start in [0, 120_000] {
+        write_parquet_rows(&source, &[(start, "A", 1.0), (start + 60_000, "A", 2.0)])?;
+        assert_cli_success(&run_cli(&[
+            "append",
+            "--table",
+            &table,
+            "--parquet",
+            &source.to_string_lossy(),
+        ])?);
+    }
+    let merged = run_cli(&["compact", "--table", &table])?;
+    assert_cli_success(&merged);
+    assert_eq!(
+        String::from_utf8(merged.stdout)?,
+        "starting_version: 3\ncommitted_version: 4\nsource_segments_replaced: 2\nreplacement_segments_written: 1\nno_op: false\n"
+    );
+    let noop = run_cli(&["compact", "--table", &table])?;
+    assert_cli_success(&noop);
+    assert!(String::from_utf8(noop.stdout)?.contains("no_op: true"));
+    let invalid = run_cli(&[
+        "compact",
+        "--table",
+        &table,
+        "--target-file-size-bytes",
+        "0",
+    ])?;
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8(invalid.stderr)?.contains("--target-file-size-bytes"));
+    let split = run_cli(&[
+        "compact",
+        "--table",
+        &table,
+        "--target-file-size-bytes",
+        "1",
+    ])?;
+    assert_cli_success(&split);
+    let reopened = open_table_blocking(&root)?;
+    assert_eq!(reopened.state().version, 5);
+    assert_eq!(reopened.state().segments.len(), 4);
+    Ok(())
+}
+
+#[test]
 fn cli_optimize_help_exposes_only_the_table_argument() -> StdResult<(), Box<dyn std::error::Error>>
 {
     let output = run_cli(&["optimize", "--help"])?;

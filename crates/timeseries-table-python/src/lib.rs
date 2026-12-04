@@ -45,7 +45,8 @@ mod _native {
     };
 
     use timeseries_table_format::{
-        AppendReport as CoreAppendReport, AppendRequest, ParquetCompression,
+        AppendReport as CoreAppendReport, AppendRequest, CompactReport as CoreCompactReport,
+        ParquetCompression,
         datafusion::{TsTableProvider, default_session_config},
         table::{
             OptimizeReport as CoreOptimizeReport, VacuumArtifact as CoreVacuumArtifact,
@@ -1638,6 +1639,28 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         }
     }
 
+    /// Versions and segment counts from one compaction.
+    #[pyclass(frozen, get_all)]
+    struct CompactReport {
+        starting_version: u64,
+        committed_version: u64,
+        source_segments_replaced: usize,
+        replacement_segments_written: usize,
+        no_op: bool,
+    }
+
+    impl From<CoreCompactReport> for CompactReport {
+        fn from(report: CoreCompactReport) -> Self {
+            Self {
+                starting_version: report.starting_version,
+                committed_version: report.committed_version,
+                source_segments_replaced: report.source_segments_replaced,
+                replacement_segments_written: report.replacement_segments_written,
+                no_op: report.no_op,
+            }
+        }
+    }
+
     /// Result of one entity-layout optimization operation.
     #[pyclass(frozen, get_all)]
     struct OptimizeReport {
@@ -2443,6 +2466,46 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             )
         }
 
+        /// Compact single-entity segments in one commit. The target defaults to 1 GiB.
+        /// An empty plan returns a report with equal starting and committed versions.
+        #[pyo3(signature = (*, target_file_size_bytes=None))]
+        fn compact(
+            &mut self,
+            py: Python<'_>,
+            target_file_size_bytes: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<CompactReport> {
+            let target = target_file_size_bytes
+                .map(|value| {
+                    if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+                        return Err(PyTypeError::new_err(
+                            "target_file_size_bytes must be an integer, excluding bool",
+                        ));
+                    }
+                    value.extract::<std::num::NonZeroU64>().map_err(|_| {
+                        PyValueError::new_err(
+                            "target_file_size_bytes must be in 1..=18446744073709551615",
+                        )
+                    })
+                })
+                .transpose()?;
+            let rt = tokio_runner::global_runtime()?;
+            let root = &self.table_root;
+            let entities = self.inner.index_spec().entity_columns.clone();
+            let table = &mut self.inner;
+            let report = tokio_runner::run_blocking_map_err(
+                py,
+                rt.as_ref(),
+                async move {
+                    match target {
+                        Some(bytes) => table.compact_with_target_size(bytes).await,
+                        None => table.compact().await,
+                    }
+                },
+                |py, err| table_error_to_py_with_root(py, root, &entities, err),
+            )?;
+            Ok(report.into())
+        }
+
         /// Rewrite every mixed-entity segment into single-entity segments.
         ///
         /// Preserves logical rows, schema, and per-entity coverage, but may change physical row
@@ -3212,6 +3275,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         m.add_class::<AppendReport>()?;
         m.add_class::<CommitHistoryEntry>()?;
         m.add_class::<UpdateRowsReport>()?;
+        m.add_class::<CompactReport>()?;
         m.add_class::<OptimizeReport>()?;
         m.add_class::<VacuumArtifact>()?;
         m.add_class::<VacuumReport>()?;
