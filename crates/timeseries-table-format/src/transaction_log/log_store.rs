@@ -22,7 +22,11 @@ use std::path::{Path, PathBuf};
 
 const MAX_COMMIT_METADATA_BYTES: usize = 64 * 1024;
 
-pub(crate) fn validate_commit_metadata_size(
+/// Check the combined UTF-8 size of a commit's user-provided keys and values.
+///
+/// # Errors
+/// Returns [`CommitError::CommitMetadataTooLarge`] when the total exceeds 64 KiB.
+pub fn validate_commit_metadata_size(
     metadata: &BTreeMap<String, String>,
 ) -> Result<(), CommitError> {
     let size_bytes = metadata

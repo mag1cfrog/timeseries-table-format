@@ -1,5 +1,6 @@
 import gc
 import inspect
+import json
 import threading
 import time
 from pathlib import Path
@@ -68,7 +69,7 @@ def _testing_module():
     return testing
 
 
-def test_append_runtime_signature_exposes_keyword_only_writer_settings():
+def test_append_runtime_signature_exposes_keyword_only_options():
     parameters = inspect.signature(ttf.TimeSeriesTable.append).parameters
     assert list(parameters) == [
         "self",
@@ -77,12 +78,14 @@ def test_append_runtime_signature_exposes_keyword_only_writer_settings():
         "max_rows_per_row_group",
         "max_bytes_per_row_group",
         "commit_retries",
+        "commit_metadata",
     ]
     for name in [
         "compression",
         "max_rows_per_row_group",
         "max_bytes_per_row_group",
         "commit_retries",
+        "commit_metadata",
     ]:
         assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
         assert parameters[name].default is None
@@ -114,6 +117,25 @@ def test_append_record_batch_returns_frozen_report_for_committed_segment(tmp_pat
 
     assert source.column("value").to_pylist() == [1.0, 2.0]
     _assert_default_rows(root)
+
+
+def test_commit_metadata_belongs_to_the_successful_append(tmp_path):
+    table, root = _create_table(tmp_path)
+    table.append(_batch())
+    stale = ttf.TimeSeriesTable.open(root)
+    winner = table.append(_batch(20), commit_metadata={})
+    metadata = {"source": "café", "window": "2026-10/2026-12"}
+    retried = stale.append(_batch(40), commit_metadata=metadata)
+    following = stale.append(_batch(60))
+
+    def read_commit(version):
+        path = Path(root) / "_timeseries_log" / f"{version:010}.json"
+        return json.loads(path.read_bytes())
+
+    assert retried.starting_version == winner.committed_version
+    assert "commit_metadata" not in read_commit(winner.committed_version)
+    assert read_commit(retried.committed_version)["commit_metadata"] == metadata
+    assert "commit_metadata" not in read_commit(following.committed_version)
 
 
 def test_append_defaults_to_zstd_compression(tmp_path):
@@ -251,9 +273,13 @@ def test_append_byte_limit_splits_binary_batches_and_round_trips(tmp_path):
         ({"commit_retries": -1}, OverflowError),
         ({"commit_retries": 2**32}, OverflowError),
         ({"commit_retries": 1.5}, TypeError),
+        ({"commit_metadata": [("source", "alpaca")]}, TypeError),
+        ({"commit_metadata": {1: "alpaca"}}, TypeError),
+        ({"commit_metadata": {"source": 1}}, TypeError),
+        ({"commit_metadata": {"k": "é" * 32768}}, ValueError),
     ],
 )
-def test_append_rejects_invalid_writer_settings_before_exporting_source(
+def test_append_rejects_invalid_options_before_exporting_source(
     tmp_path, options, error_type
 ):
     class CountingSource:

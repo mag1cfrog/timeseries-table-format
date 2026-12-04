@@ -416,6 +416,7 @@ class TimeSeriesTable:
         max_rows_per_row_group: int | None = None,
         max_bytes_per_row_group: int | None = None,
         commit_retries: int | None = None,
+        commit_metadata: dict[str, str] | None = None,
     ) -> AppendReport:
         """Append Arrow data and return its commit report.
 
@@ -435,6 +436,11 @@ class TimeSeriesTable:
             Maximum additional commit attempts across compatible, non-overlapping concurrent
             appends. `None` uses three retries. Zero requires the version held by this handle.
             The value must be between zero and 2**32 - 1.
+        commit_metadata:
+            String keys and values to record with the successful commit, for example
+            `{"source": "alpaca", "feed": "sip"}`. Their combined UTF-8 size may be at
+            most 64 KiB. Omit this argument or pass an empty dict to leave the commit
+            unannotated.
 
         Returns
         -------
@@ -446,8 +452,8 @@ class TimeSeriesTable:
         Arrow streams are consumed lazily without staging or collecting the complete input in
         Python. `RecordBatch` and `Table` sources remain usable after append; readers and other
         single-use streams are consumed. After importing the stream, append releases the GIL.
-        The byte limit is not a strict process-memory ceiling, and a single oversized value may
-        exceed it. Settings apply only to this append and are not persisted in table metadata.
+        A single oversized value may exceed the Parquet row-group byte limit. Writer settings
+        apply only to this append.
         Successful retries include intervening appends in this handle and report the successful
         base in `starting_version`. Metadata/schema changes, rewrites, overlaps, active publishers
         and uncertain outcomes stop retrying. Input is consumed once and is not recomputed;
@@ -456,9 +462,10 @@ class TimeSeriesTable:
         Raises
         ------
         TypeError
-            If `source` is not one of the supported Arrow forms.
+            If the source is unsupported or the metadata is not a dict of strings.
         ValueError
-            If a writer setting, Arrow C Stream exporter, or capsule is invalid.
+            If the commit metadata exceeds 64 KiB, or a writer setting, Arrow C Stream
+            exporter, or capsule is invalid.
         OverflowError
             If `commit_retries` is negative or exceeds 2**32 - 1.
         IndexIntervalOverlapError

@@ -9,7 +9,7 @@ mod tokio_runner;
 #[pyo3::pymodule]
 mod _native {
 
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{c_char, c_void};
     use std::sync::{Arc, Mutex};
 
@@ -52,6 +52,7 @@ mod _native {
             VacuumArtifactReason as CoreVacuumArtifactReason, VacuumError as CoreVacuumError,
             VacuumMode as CoreVacuumMode, VacuumReport as CoreVacuumReport,
         },
+        transaction_log::log_store::validate_commit_metadata_size,
     };
 
     use crate::error_map::{datafusion_error_to_py, storage_error_to_py};
@@ -2159,16 +2160,19 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// The stream is consumed lazily while the GIL is released.
         /// Compatible concurrent appends are retried up to three times by default.
         /// Set `commit_retries=0` for strict version checking against this handle.
-        #[pyo3(signature = (source, *, compression=None, max_rows_per_row_group=None, max_bytes_per_row_group=None, commit_retries=None))]
+        /// `commit_metadata` accepts a dict of string keys and values, up to 64 KiB
+        /// of UTF-8 in total. It is recorded with the successful commit.
+        #[pyo3(signature = (source, *, compression=None, max_rows_per_row_group=None, max_bytes_per_row_group=None, commit_retries=None, commit_metadata=None))]
         fn append(
             &mut self,
-            py: Python<'_>,
             source: &Bound<'_, PyAny>,
             compression: Option<&str>,
             max_rows_per_row_group: Option<isize>,
             max_bytes_per_row_group: Option<isize>,
             commit_retries: Option<u32>,
+            commit_metadata: Option<BTreeMap<String, String>>,
         ) -> PyResult<AppendReport> {
+            let py = source.py();
             let table_root_for_err = self.table_root.clone();
             let entity_columns_for_err = self.inner.index_spec().entity_columns.clone();
             self.inner.ensure_append_supported().map_err(|error| {
@@ -2193,8 +2197,15 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             let max_bytes_per_row_group =
                 positive_append_limit("max_bytes_per_row_group", max_bytes_per_row_group)?;
 
+            if let Some(metadata) = &commit_metadata {
+                validate_commit_metadata_size(metadata)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            }
             let reader = record_batch_reader_from_python(source)?;
             let mut request = AppendRequest::new(reader);
+            if let Some(metadata) = commit_metadata {
+                request = request.commit_metadata(metadata);
+            }
             if let Some(compression) = compression {
                 request = request.compression(compression);
             }
