@@ -33,6 +33,9 @@ See the [DataFusion integration guide](DATAFUSION.md) for setup and examples.
     CURRENT                  # latest committed version
     0000000001.json          # commit files (LogAction list)
     ...
+  _checkpoints/table_state/    # present after a checkpoint is published
+    LATEST                    # table version stored in the latest checkpoint
+    0000000002.checkpoint.parquet
   _coverage/
     segments/<id>.roar       # per-segment RoaringBitmap coverage
     table/<ver>-<id>.roar    # table snapshot coverage
@@ -64,9 +67,35 @@ Log actions:
 `UpdateTableMeta` commit, then rebuilds `TableState`.
 
 ### Open
-`TimeSeriesTable::open` rebuilds `TableState` from the log and extracts
-`IndexSpec`. Empty logs return `TableError::Open` containing
-`OpenTableError::EmptyTable`.
+
+`TimeSeriesTable::open` restores the latest published checkpoint and replays subsequent
+commits through `CURRENT`. For example, if `LATEST` contains `2` and `CURRENT` contains
+`5`, the reader loads checkpoint 2 and commits 3 through 5. With no `LATEST` pointer,
+replay starts at commit 1. An invalid pointer, a missing or unreadable published
+checkpoint, or a missing subsequent commit causes the read to fail. Empty logs return
+`OpenTableError::EmptyTable` inside `TableError::Open`.
+
+### Write a checkpoint
+
+Call `write_checkpoint` from Rust after a batch of commits when you want to shorten
+replay on future reads. The call returns the checkpointed version.
+
+```rust
+let checkpoint_version = table.write_checkpoint().await?;
+```
+
+The writer selects the latest committed version at the start of replay, even on a stale
+handle. Other writers can commit while it builds the checkpoint. The call leaves the
+handle at its original version.
+
+Each immutable, Zstandard-compressed Parquet file has one row per live segment. Its
+`tsf.checkpoint.v1` footer entry stores the table version, `TableMeta`, and the optional
+table coverage pointer, including for an empty table. The writer atomically updates
+`LATEST` after the file is complete. Retrying an interrupted publication checks an
+existing file for that version against log replay before reusing it.
+
+Keep the full transaction log. Both checkpoint publication and `vacuum` read the history,
+including commits older than the latest checkpoint.
 
 ### Append (Arrow to Parquet)
 1. Validate the Arrow reader schema before consuming batches or creating output.
