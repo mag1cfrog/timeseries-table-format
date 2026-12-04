@@ -224,7 +224,7 @@ impl TransactionLogStore {
             segments,
             table_coverage,
         };
-        state.validate_segment_metadata(
+        state.validate_time_series_metadata(
             persisted_segment_layouts
                 .iter()
                 .map(|(path, layout)| (path.as_str(), layout)),
@@ -235,7 +235,7 @@ impl TransactionLogStore {
 
 impl TableState {
     // Replay also validates layouts of segments removed by later commits.
-    pub(super) fn validate_segment_metadata<'a>(
+    pub(super) fn validate_time_series_metadata<'a>(
         &self,
         persisted_segment_layouts: impl Iterator<Item = (&'a str, &'a SegmentEntityLayout)>,
     ) -> Result<(), CommitError> {

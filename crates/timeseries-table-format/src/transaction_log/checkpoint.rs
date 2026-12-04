@@ -265,7 +265,7 @@ pub(super) fn validate_checkpoint_state(state: &TableState) -> Result<()> {
         }
     }
     state
-        .validate_segment_metadata(
+        .validate_time_series_metadata(
             state
                 .segments
                 .values()
