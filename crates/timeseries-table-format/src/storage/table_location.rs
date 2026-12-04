@@ -51,14 +51,11 @@ impl TableLocation {
     ) -> datafusion::error::Result<(ObjectStoreUrl, ObjectStorePath)> {
         let StorageLocation::Local(root) = self.storage();
         let root = std::path::absolute(root)?;
-        if root.to_str().is_some() {
-            return Ok((
-                ObjectStoreUrl::local_filesystem(),
-                ObjectStorePath::from_absolute_path(root)?,
-            ));
+        if let Ok(prefix) = ObjectStorePath::from_absolute_path(&root) {
+            return Ok((ObjectStoreUrl::local_filesystem(), prefix));
         }
 
-        // Object keys require UTF-8. Keep the native root in the store and use relative keys.
+        // Roots containing e.g. `..` or non-UTF-8 bytes need a store with table-relative keys.
         let root = std::fs::canonicalize(root)?;
         let id = blake3::hash(root.as_os_str().as_encoded_bytes());
         let url = ObjectStoreUrl::parse(format!("tstable://{id}"))?;

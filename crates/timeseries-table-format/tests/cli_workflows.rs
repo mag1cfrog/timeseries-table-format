@@ -858,6 +858,41 @@ fn cli_compact_merges_files_and_skips_files_over_target()
     Ok(())
 }
 
+#[test]
+fn cli_query_accepts_parent_relative_table_paths() -> StdResult<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    create_table_with_segment(&tmp, "prices")?;
+    let work = tmp.path().join("work");
+    std::fs::create_dir(&work)?;
+    for (sql, expected) in [
+        ("SELECT symbol FROM prices WHERE price = 1", "symbol\nA\n"),
+        (
+            "SELECT COUNT(*) AS n FROM prices WHERE symbol = 'B'",
+            "n\n0\n",
+        ),
+    ] {
+        let csv = work.join("result.csv");
+        assert_cli_success(
+            &Command::new(cli_bin())
+                .current_dir(&work)
+                .args([
+                    "query",
+                    "--table",
+                    "../prices",
+                    "--sql",
+                    sql,
+                    "--format",
+                    "csv",
+                    "--output",
+                ])
+                .arg(&csv)
+                .output()?,
+        );
+        assert_eq!(std::fs::read_to_string(csv)?, expected);
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn cli_compact_and_query_use_the_exact_table_path() -> StdResult<(), Box<dyn std::error::Error>> {
