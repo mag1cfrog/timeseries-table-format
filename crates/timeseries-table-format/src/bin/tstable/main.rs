@@ -23,7 +23,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use parquet::{arrow::arrow_reader::ParquetRecordBatchReaderBuilder, errors::ParquetError};
 use snafu::ResultExt;
 use timeseries_table_format::{
-    AppendRequest,
+    AppendReport, AppendRequest,
     metadata::{
         index::{IndexKind, IndexSpec, TimeIndexGranularity},
         table::TableMeta,
@@ -124,6 +124,8 @@ enum OnExisting {
     Reject,
     /// Keep stored rows even if values differ. A full replay creates no version.
     KeepExisting,
+    /// Replace stored rows in matching entity/index intervals with incoming rows.
+    KeepNew,
 }
 
 #[derive(Debug, Default, clap::Args)]
@@ -448,13 +450,12 @@ async fn append_parquet_file(
     let reader = open_parquet_reader(parquet)?;
     let request =
         AppendRequest::new(reader).commit_metadata(options.commit_metadata.unwrap_or_default());
+    let appended = |report: AppendReport| AppendStatus::Appended {
+        version: report.committed_version,
+    };
     match options.on_existing {
-        OnExisting::Reject => table
-            .append(request)
-            .await
-            .map(|report| AppendStatus::Appended {
-                version: report.committed_version,
-            }),
+        OnExisting::Reject => table.append(request).await.map(appended),
+        OnExisting::KeepNew => table.append_keep_new(request).await.map(appended),
         OnExisting::KeepExisting => {
             table
                 .append_keep_existing(request)

@@ -84,7 +84,7 @@ fn print_help() {
     println!(
         r#"commands:
   refresh
-  append [--on-existing reject|keep_existing] [--commit-metadata JSON] <parquet_path>
+  append [--on-existing reject|keep_existing|keep_new] [--commit-metadata JSON] <parquet_path>
   history [--limit N]
   query [--max-rows N] [--format csv|jsonl] [--output PATH] [--timing] [--explain] [--] <sql>
   explain [--max-rows N] [--format csv|jsonl] [--output PATH] [--timing] [--] <sql>

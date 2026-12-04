@@ -826,6 +826,7 @@ fn cli_append_help_describes_streaming_parquet_import() -> StdResult<(), Box<dyn
     assert!(stdout.contains("--parquet <PARQUET>"));
     assert!(stdout.contains("--on-existing"));
     assert!(stdout.contains("keep_existing"));
+    assert!(stdout.contains("keep_new"));
     assert!(stdout.contains("--timing"));
     Ok(())
 }
@@ -1462,6 +1463,48 @@ fn cli_append_keep_existing_reports_partial_overlap_and_full_replay()
             serde_json::json!({"symbol": "A", "price": 10.0}),
             serde_json::json!({"symbol": "B", "price": 20.0})
         ]
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_append_keep_new_replaces_only_matching_entity_intervals()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let table = create_table_with_segment(&tmp, "series")?;
+    let incoming = tmp.path().join("retry.parquet");
+    write_parquet_rows(&incoming, &[(500, "A", 99.0), (500, "B", 20.0)])?;
+    let output = run_cli(&[
+        "append",
+        "--table",
+        table.to_str().unwrap(),
+        "--parquet",
+        incoming.to_str().unwrap(),
+        "--on-existing",
+        "keep_new",
+    ])?;
+    assert_cli_success(&output);
+    assert_eq!(
+        std::str::from_utf8(&output.stdout)?,
+        "Appended table version: 3\n"
+    );
+
+    let result = tmp.path().join("rows.csv");
+    let query = run_cli(&[
+        "query",
+        "--table",
+        table.to_str().unwrap(),
+        "--sql",
+        "SELECT symbol, CAST(price AS BIGINT) AS price FROM series ORDER BY ts, symbol",
+        "--format",
+        "csv",
+        "--output",
+        result.to_str().unwrap(),
+    ])?;
+    assert_cli_success(&query);
+    assert_eq!(
+        std::fs::read_to_string(result)?,
+        "symbol,price\nA,99\nB,20\nA,2\n"
     );
     Ok(())
 }
