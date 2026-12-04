@@ -356,3 +356,35 @@ async fn cancelled_encoder_keeps_its_lock_while_commits_proceed() -> TestResult 
     assert_eq!(table.write_checkpoint().await?, 2);
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_validates_and_reuses_a_linked_checkpoint() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    table.write_checkpoint().await?;
+    let latest = tmp.path().join(layout::latest_checkpoint_rel_path());
+    let path = tmp.path().join(layout::checkpoint_rel_path(1));
+    let target = tmp.path().join("restored.parquet");
+    fs::rename(&path, &target)?;
+    std::os::unix::fs::symlink(&target, &path)?;
+
+    assert_eq!(
+        TimeSeriesTable::open(store.location().clone())
+            .await?
+            .state(),
+        table.state()
+    );
+    assert_eq!(table.write_checkpoint().await?, 1);
+    fs::remove_file(&latest)?;
+    assert_eq!(table.write_checkpoint().await?, 1);
+    assert_eq!(fs::read_link(&path)?, target);
+    assert_eq!(fs::read_to_string(&latest)?, "1\n");
+
+    fs::remove_file(&latest)?;
+    fs::remove_file(&target)?;
+    assert!(table.write_checkpoint().await.is_err());
+    assert_eq!(fs::read_link(path)?, target);
+    assert!(!latest.exists());
+    Ok(())
+}

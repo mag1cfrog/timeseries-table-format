@@ -120,8 +120,8 @@ impl TransactionLogStore {
             None
         };
         let path = layout::checkpoint_rel_path(version);
-        let _publication_lock = match storage::regular_file_metadata(location, &path).await {
-            Ok(_) => {
+        let _publication_lock =
+            if latest == Some(version) || storage::regular_file_exists(location, &path).await? {
                 let bytes = storage::read_all_bytes(location, &path).await?;
                 let matches = spawn_blocking(move || {
                     decode_checkpoint(Bytes::from(bytes), version).map(|stored| stored == state)
@@ -136,8 +136,7 @@ impl TransactionLogStore {
                 // A prior rename can have succeeded before its directory sync failed.
                 storage::sync_file_parent(location, &path)?;
                 lock
-            }
-            Err(StorageError::NotFound { .. }) if latest != Some(version) => {
+            } else {
                 // The checkpoint lock covers the absence check and the atomic rename.
                 let output = LockedCheckpointOutput {
                     sink: storage::open_output_sink(location, &path).await?,
@@ -147,9 +146,7 @@ impl TransactionLogStore {
                     .await
                     .map_err(codec_worker_error)
                     .context(checkpoint_error::ParquetSnafu { version })??
-            }
-            Err(error) => return Err(error.into()),
-        };
+            };
         if latest != Some(version) {
             storage::write_atomic(
                 location,
