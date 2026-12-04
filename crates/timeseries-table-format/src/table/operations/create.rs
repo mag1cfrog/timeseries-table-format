@@ -256,15 +256,15 @@ mod tests {
             unreachable!()
         };
         let schema = baseline.logical_schema.unwrap(); // The index column uses milliseconds.
-        let tmp = TempDir::new()?;
-        let location = TableLocation::local(tmp.path());
-        for (micros, valid) in [(999, false), (1_000, true)] {
+        for (micros, valid) in [(1_000, true), (999, false)] {
+            let tmp = TempDir::new()?;
+            let location = TableLocation::local(tmp.path());
             index.kind = IndexKind::Timestamp {
                 index_granularity: TimeIndexGranularity::Microseconds(micros),
                 timezone: None,
             };
             let meta = TableMeta::new_time_series_with_schema(index.clone(), schema.clone());
-            let result = TimeSeriesTable::create(location.clone(), meta).await;
+            let result = TimeSeriesTable::create(location, meta).await;
             if valid {
                 result?;
             } else {
