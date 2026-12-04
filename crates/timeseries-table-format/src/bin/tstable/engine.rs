@@ -512,7 +512,13 @@ mod tests {
 
         let rel = "data/segment.parquet";
         test_common::write_parquet_rows(&tmp.path().join(rel), rows)?;
-        crate::append_parquet_file(&mut table, tmp.path(), &tmp.path().join(rel)).await?;
+        crate::append_parquet_file(
+            &mut table,
+            tmp.path(),
+            &tmp.path().join(rel),
+            Default::default(),
+        )
+        .await?;
 
         Ok((tmp, rows))
     }

@@ -61,6 +61,19 @@ pub enum CliError {
         source: Box<TableError>,
     },
 
+    #[snafu(display("Invalid append arguments: {reason}"))]
+    InvalidShellAppend { reason: String },
+
+    #[snafu(display("Failed to read commit history for table {table}: {source}"))]
+    ReadHistory {
+        table: String,
+        #[snafu(source(from(TableError, Box::new)), backtrace)]
+        source: Box<TableError>,
+    },
+
+    #[snafu(display("Failed to write commit history: {source}"))]
+    WriteHistory { source: std::io::Error },
+
     #[snafu(display("Entity-layout optimization failed for table {table}: {source}"))]
     OptimizeTable {
         table: String,

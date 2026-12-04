@@ -1012,6 +1012,77 @@ fn cli_optimize_preserves_failed_source_path_context() -> StdResult<(), Box<dyn 
 }
 
 #[test]
+fn cli_history_reports_append_metadata_as_json_lines() -> StdResult<(), Box<dyn std::error::Error>>
+{
+    let tmp = TempDir::new()?;
+    let table = tmp.path().join("table");
+    assert_cli_success(&create_command(&table).output()?);
+    let parquet = tmp.path().join("source.parquet");
+    write_parquet_rows(&parquet, &[(0, "A", 1.0)])?;
+    let metadata = serde_json::json!({"source": "feed A", "window": "first\nsecond"});
+    assert_cli_success(&run_cli(&[
+        "append",
+        "--table",
+        table.to_str().unwrap(),
+        "--parquet",
+        parquet.to_str().unwrap(),
+        "--commit-metadata",
+        &metadata.to_string(),
+    ])?);
+
+    let output = run_cli(&["history", "--table", table.to_str().unwrap()])?;
+    assert_cli_success(&output);
+    let entries = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<serde_json::Value>, _>>()?;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["version"], 2);
+    assert_eq!(entries[0]["operation"], "append");
+    assert_eq!(entries[0]["commit_metadata"], metadata);
+    chrono::DateTime::parse_from_rfc3339(entries[0]["timestamp"].as_str().unwrap())?;
+    assert_eq!(entries[1]["version"], 1);
+    assert_eq!(entries[1]["operation"], "create");
+    assert_eq!(entries[1]["commit_metadata"], serde_json::json!({}));
+
+    let limited = run_cli(&[
+        "history",
+        "--table",
+        table.to_str().unwrap(),
+        "--limit",
+        "1",
+    ])?;
+    assert_cli_success(&limited);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&limited.stdout)?,
+        entries[0]
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_append_rejects_invalid_metadata_before_opening_source()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    assert_cli_success(&create_command(tmp.path()).output()?);
+    for invalid in [r#"{"batch":2}"#, "[]", "{} trailing"] {
+        let output = run_cli(&[
+            "append",
+            "--table",
+            tmp.path().to_str().unwrap(),
+            "--parquet",
+            "missing.parquet",
+            "--commit-metadata",
+            invalid,
+        ])?;
+        assert!(!output.status.success());
+        assert!(std::str::from_utf8(&output.stderr)?.contains("--commit-metadata"));
+    }
+    assert_eq!(open_table_blocking(tmp.path())?.state().version, 1);
+    Ok(())
+}
+
+#[test]
 fn cli_append_under_root_succeeds() -> StdResult<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let table_root = tmp.path().join("table");

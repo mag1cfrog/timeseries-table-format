@@ -275,10 +275,13 @@ async fn shell_with_table_prompts_for_first_segment() -> TestResult<()> {
     let tmp = TempDir::new()?;
     let table_root = tmp.path().join("table");
     create_empty_table(&table_root).await?;
-    let seg_path = table_root.join("data/seg.parquet");
+    let seg_path = table_root.join("data/first segment.parquet");
     write_segment(&seg_path)?;
 
-    let input = format!("{}\nexit\n", seg_path.display());
+    let input = format!(
+        "--commit-metadata {{\"source\": \"daily import\"}} {}\nhistory --limit 1\nexit\n",
+        seg_path.display()
+    );
     let table_root_str = table_root.to_string_lossy();
     let output =
         run_shell_with_input(&["shell", "--table", table_root_str.as_ref()], &input).await?;
@@ -287,6 +290,9 @@ async fn shell_with_table_prompts_for_first_segment() -> TestResult<()> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("table has no schema yet"));
     assert!(stdout.contains("first segment parquet path"));
+
+    assert!(stdout.contains(r#""commit_metadata":{"source":"daily import"}"#));
+    assert!(!stdout.contains(r#""operation":"create""#));
 
     let table = TimeSeriesTable::open(TableLocation::local(&table_root)).await?;
     assert!(table.state().table_meta.logical_schema().is_some());
