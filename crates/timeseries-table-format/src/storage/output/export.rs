@@ -5,8 +5,12 @@ mod unix;
 use unix::ExportDirectory;
 
 #[cfg(not(unix))]
-use std::{ffi::OsStr, fs::File};
-use std::{fs::TryLockError, io, path::Path};
+use std::ffi::OsStr;
+use std::{
+    fs::{File, TryLockError},
+    io,
+    path::Path,
+};
 
 use snafu::ResultExt;
 use uuid::Uuid;
@@ -16,8 +20,7 @@ use crate::storage::{OtherIoSnafu, StorageBackendError, StorageResult, join_loca
 
 impl OutputLocation {
     /// Stage a private sibling of the destination and reclaim abandoned attempts.
-    /// Unix directory entries along the output path must be protected from
-    /// replacement by other users, including during directory creation.
+    /// Cleanup on retry requires permission to list the output directory.
     pub async fn open_export_sink(&self) -> StorageResult<OutputSink> {
         let dest = join_local(&self.storage, &self.rel_path)?;
         #[cfg(not(unix))]
@@ -86,7 +89,9 @@ async fn open_export(dest: &Path) -> io::Result<LocalSink> {
             }
             Ok(()) | Err(TryLockError::WouldBlock) => continue,
             Err(TryLockError::Error(e)) => {
-                dir.remove(attempt.as_ref())?;
+                if dir.still_names(attempt.as_ref(), &file)? {
+                    dir.remove(attempt.as_ref())?;
+                }
                 return Err(e);
             }
         }
@@ -99,7 +104,7 @@ pub(super) struct StagedExport {
 }
 
 impl StagedExport {
-    pub(super) fn publish(&mut self, destination: &Path) -> io::Result<()> {
+    pub(super) fn publish(&mut self, destination: &Path, file: &File) -> io::Result<()> {
         let name = destination
             .file_name()
             .ok_or_else(|| io::Error::other("missing export filename"))?;
@@ -107,15 +112,20 @@ impl StagedExport {
             .attempt
             .as_deref()
             .ok_or_else(|| io::Error::other("export already published"))?;
+        if !self.dir.still_names(attempt.as_ref(), file)? {
+            return Err(io::Error::other(
+                "export staging file was moved or replaced",
+            ));
+        }
         self.dir.rename(attempt.as_ref(), name)?;
         self.attempt = None;
         self.dir.sync()
     }
-}
 
-impl Drop for StagedExport {
-    fn drop(&mut self) {
-        if let Some(name) = &self.attempt {
+    pub(super) fn discard(&self, file: &File) {
+        if let Some(name) = &self.attempt
+            && self.dir.still_names(name.as_ref(), file).unwrap_or(false)
+        {
             let _ = self.dir.remove(name.as_ref());
         }
     }
@@ -130,7 +140,12 @@ impl ExportDirectory {
         Ok(Self(path.to_owned()))
     }
     fn visit_names(&self, mut visit: impl FnMut(&OsStr) -> io::Result<()>) -> io::Result<()> {
-        for entry in std::fs::read_dir(&self.0)? {
+        let entries = match std::fs::read_dir(&self.0) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
             visit(&entry?.file_name())?;
         }
         Ok(())
@@ -178,7 +193,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn export_keeps_its_payload_out_of_preexisting_shared_directories()
+    async fn export_uses_private_staging_in_a_shared_directory()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
 
@@ -193,9 +208,6 @@ mod tests {
         fs::write(shared.join("keep"), b"unrelated")?;
         let output = OutputLocation::parse(&dest.to_string_lossy())?;
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o777))?;
-        assert!(output.open_export_sink().await.is_err());
-        assert_eq!(fs::read(&dest)?, b"original");
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o1777))?;
         let mut sink = output.open_export_sink().await?;
         sink.write_all(b"result")?;
         assert_eq!(fs::read_dir(&shared)?.count(), 1);
@@ -215,7 +227,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn export_uses_the_validated_directory_through_publication_and_cleanup()
+    async fn export_uses_the_opened_directory_through_publication_and_cleanup()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir()?;
@@ -226,9 +238,6 @@ mod tests {
         std::os::unix::fs::symlink("parent", &link)?;
         let location = OutputLocation::parse(&link.join("out/new/report").to_string_lossy())?;
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o777))?;
-        assert!(location.open_export_sink().await.is_err());
-        assert!(!dir.join("new").exists());
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
         let mut publish = location.open_export_sink().await?;
         publish.write_all(b"published")?;
         let cancel = location.open_export_sink().await?;
@@ -242,6 +251,30 @@ mod tests {
         assert_eq!(fs::read(dir.join("report"))?, b"unrelated");
         assert_eq!(fs::read(moved.join("report"))?, b"published");
         assert_eq!(fs::read_dir(&moved)?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_leaves_a_replaced_staging_file_alone() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp = tempfile::tempdir()?;
+        let dest = temp.path().join("report.csv");
+        let location = OutputLocation::parse(&dest.to_string_lossy())?;
+        fs::write(&dest, b"previous")?;
+        let mut sink = location.open_export_sink().await?;
+        sink.write_all(b"new")?;
+        let staging = fs::read_dir(temp.path())?
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .find(|e| e.path() != dest)
+            .ok_or("missing staging file")?
+            .path();
+        fs::remove_file(&staging)?;
+        fs::write(&staging, b"unrelated")?;
+        assert!(sink.finish().await.is_err());
+        assert_eq!(fs::read(dest)?, b"previous");
+        assert_eq!(fs::read(staging)?, b"unrelated");
         Ok(())
     }
 

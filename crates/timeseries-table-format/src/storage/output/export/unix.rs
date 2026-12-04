@@ -3,7 +3,7 @@ use std::{
     ffi::OsStr,
     fs::{File, TryLockError},
     io,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::ffi::OsStrExt,
     path::{Component, Path},
 };
 
@@ -16,16 +16,61 @@ pub(super) struct ExportDirectory(File);
 
 impl ExportDirectory {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
+        let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
+        // Use search-only directory handles where supported.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+        let flags = flags | OFlags::PATH;
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "netbsd",
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "aix"
+        ))]
+        let flags = flags | OFlags::from_bits_retain(libc::O_SEARCH as _);
         let start = if path.is_absolute() { "/" } else { "." };
-        let dir = resolve_directory(File::open(start)?, path, &mut 40, true)?;
-        Ok(Self(read_directory(&dir)?))
+        let mut dir = Self(fs::open(start, flags, Mode::empty())?.into());
+        for component in path.components() {
+            let name = match component {
+                Component::RootDir | Component::CurDir => continue,
+                Component::ParentDir => OsStr::new(".."),
+                Component::Normal(name) => name,
+                Component::Prefix(_) => return Err(Errno::INVAL.into()),
+            };
+            let next = match fs::openat(&dir.0, name, flags, Mode::empty()) {
+                Err(Errno::NOENT) => {
+                    match fs::mkdirat(&dir.0, name, Mode::from_raw_mode(0o777)) {
+                        Ok(()) => dir.sync()?,
+                        Err(Errno::EXIST) => (),
+                        Err(e) => return Err(e.into()),
+                    }
+                    fs::openat(&dir.0, name, flags, Mode::empty())?
+                }
+                result => result?,
+            };
+            dir = Self(next.into());
+        }
+        Ok(dir)
+    }
+
+    fn open_for_read(&self) -> io::Result<Option<File>> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        match fs::openat(&self.0, ".", flags, Mode::empty()) {
+            Ok(fd) => Ok(Some(fd.into())),
+            // Listing old attempts and syncing the directory need read permission.
+            Err(Errno::ACCESS) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub(super) fn visit_names(
         &self,
         mut visit: impl FnMut(&OsStr) -> io::Result<()>,
     ) -> io::Result<()> {
-        for entry in fs::Dir::read_from(&self.0)? {
+        let Some(dir) = self.open_for_read()? else {
+            return Ok(());
+        };
+        for entry in fs::Dir::new(dir)? {
             visit(OsStr::from_bytes(entry?.file_name().to_bytes()))?;
         }
         Ok(())
@@ -77,88 +122,9 @@ impl ExportDirectory {
     }
 
     pub(super) fn sync(&self) -> io::Result<()> {
-        self.0.sync_all()
+        if let Some(dir) = self.open_for_read()? {
+            dir.sync_all()?;
+        }
+        Ok(())
     }
-}
-
-fn read_directory(dir: &File) -> io::Result<File> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    Ok(fs::openat(dir, ".", flags, Mode::empty())?.into())
-}
-
-fn validate_directory(dir: &File) -> io::Result<()> {
-    let meta = dir.metadata()?;
-    if !trusted_owner(meta.uid()) || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "export directories must belong to you or root and require the sticky bit when shared writable",
-        ));
-    }
-    Ok(())
-}
-
-fn trusted_owner(uid: u32) -> bool {
-    uid == 0 || uid == unsafe { libc::geteuid() }
-}
-
-fn resolve_directory(
-    mut dir: File,
-    path: &Path,
-    remaining_links: &mut usize,
-    create_missing: bool,
-) -> io::Result<File> {
-    validate_directory(&dir)?;
-    for component in path.components() {
-        let name = match component {
-            Component::RootDir | Component::CurDir => continue,
-            Component::ParentDir => OsStr::new(".."),
-            Component::Normal(name) => name,
-            Component::Prefix(_) => return Err(Errno::INVAL.into()),
-        };
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let access = OFlags::PATH; // Ancestors need search permission only.
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let access = OFlags::RDONLY;
-        let flags = access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let next = match fs::openat(&dir, name, flags, Mode::empty()) {
-            Err(Errno::NOENT) if create_missing => {
-                match fs::mkdirat(&dir, name, Mode::from_raw_mode(0o777)) {
-                    Ok(()) => {
-                        read_directory(&dir)?.sync_all()?;
-                    }
-                    Err(Errno::EXIST) => (),
-                    Err(e) => return Err(e.into()),
-                }
-                fs::openat(&dir, name, flags, Mode::empty())
-            }
-            result => result,
-        };
-        dir = match next {
-            Ok(fd) => fd.into(),
-            Err(e @ (Errno::NOTDIR | Errno::LOOP)) => {
-                let stat = fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-                if FileType::from_raw_mode(stat.st_mode) != FileType::Symlink {
-                    return Err(e.into());
-                }
-                if !trusted_owner(stat.st_uid) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "untrusted symlink in export path",
-                    ));
-                }
-                *remaining_links = remaining_links.checked_sub(1).ok_or(Errno::LOOP)?;
-                let target = fs::readlinkat(&dir, name, Vec::new())?;
-                let path = Path::new(OsStr::from_bytes(target.to_bytes()));
-                let start = if path.is_absolute() {
-                    File::open("/")?
-                } else {
-                    dir
-                };
-                resolve_directory(start, path, remaining_links, false)?
-            }
-            Err(e) => return Err(e.into()),
-        };
-        validate_directory(&dir)?;
-    }
-    Ok(dir)
 }

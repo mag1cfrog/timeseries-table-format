@@ -219,10 +219,9 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         max_rows: usize,
 
-        /// Replace this file once the export completes. After an interruption, retry
-        /// with the same output path to clean up the interrupted export.
-        /// Unix exports are owner-only. Directories along the output path must
-        /// belong to you or root and have the sticky bit if shared writable.
+        /// Replace this file once the export completes. Retrying the same path
+        /// cleans up interrupted exports if the directory can be listed.
+        /// On Unix the exported file is owner-only.
         #[arg(long)]
         output: Option<PathBuf>,
 

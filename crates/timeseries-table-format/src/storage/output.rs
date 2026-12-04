@@ -108,6 +108,15 @@ struct LocalSink {
     finish: LocalFinish,
 }
 
+#[cfg(feature = "cli")]
+impl Drop for LocalSink {
+    fn drop(&mut self) {
+        if let LocalFinish::Export(staged) = &self.finish {
+            staged.discard(self.writer.get_ref());
+        }
+    }
+}
+
 impl LocalSink {
     async fn open(
         location: &StorageLocation,
@@ -222,7 +231,7 @@ impl LocalSink {
             }
             #[cfg(feature = "cli")]
             LocalFinish::Export(staged) => staged
-                .publish(&self.path)
+                .publish(&self.path, self.writer.get_ref())
                 .map_err(StorageBackendError::from)
                 .context(OtherIoSnafu {
                     path: self.path.display().to_string(),

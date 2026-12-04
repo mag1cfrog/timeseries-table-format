@@ -2068,3 +2068,46 @@ fn shell_reports_export_after_pager_quits_early() -> StdResult<(), Box<dyn std::
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn export_obeys_directory_access_and_umask() -> StdResult<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new()?;
+    let table = create_table_with_segment(&tmp, "trades")?;
+    let dir = tmp.path().join("exports");
+    let dest = dir.join("report.csv");
+    let export = || {
+        Command::new("sh")
+            .args([
+                "-c",
+                "umask 002; exec \"$@\"",
+                "sh",
+                cli_bin(),
+                "query",
+                "--table",
+            ])
+            .arg(&table)
+            .args(["--sql", "SELECT 1 AS x", "--output"])
+            .arg(&dest)
+            .output()
+    };
+    assert_cli_success(&export()?);
+    assert_eq!(std::fs::read_to_string(&dest)?, "x\n1\n");
+    assert_eq!(dir.metadata()?.permissions().mode() & 0o777, 0o775);
+
+    // Write and search permission suffice even when old attempts cannot be listed.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300))?;
+    let result = export();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    assert_cli_success(&result?);
+    if unsafe { libc::geteuid() } != 0 {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))?;
+        let result = export();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        assert!(!result?.status.success());
+        assert_eq!(std::fs::read_to_string(dest)?, "x\n1\n");
+    }
+    Ok(())
+}
