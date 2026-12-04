@@ -114,7 +114,6 @@ impl TimeSeriesTable {
             let mut additions = 0;
             let mut snapshots = 0;
             let append_only = !unknown_actions
-                && commit.version == version
                 && commit.base_version == version - 1
                 && commit.actions.iter().all(|action| match action {
                     LogAction::AddSegment(_) => {
