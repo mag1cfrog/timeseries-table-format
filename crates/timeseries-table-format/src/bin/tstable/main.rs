@@ -184,7 +184,7 @@ enum Command {
         table: PathBuf,
     },
 
-    /// Inspect or remove expired unreferenced table-managed files
+    /// Preview or apply snapshot expiration and file cleanup
     Vacuum {
         #[arg(long)]
         table: PathBuf,
@@ -197,7 +197,7 @@ enum Command {
         #[arg(long = "retention-days", value_name = "DAYS", value_parser = parse_retention_days)]
         rolling_cutoff: Option<DateTime<Utc>>,
 
-        /// Delete eligible files outside the retention window. Omit for a dry-run.
+        /// Permanently expire old snapshots and delete eligible files. Snapshots can expire even when zero files are deleted. Omit for a dry-run.
         #[arg(long, default_value_t = false)]
         apply: bool,
     },

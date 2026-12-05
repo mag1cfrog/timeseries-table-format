@@ -2569,7 +2569,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         ///     Exclusive cutoff as a timezone-aware `datetime.datetime`. Omit it or pass None
         ///     to retain the last seven days.
         /// apply:
-        ///     Delete eligible files when true. The default is a read-only retention preview.
+        ///     If true, permanently expire old snapshots and delete eligible files. Snapshots can
+        ///     expire even when zero files are deleted. The default is a read-only preview.
         ///
         /// Returns
         /// -------

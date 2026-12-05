@@ -248,7 +248,7 @@ tstable vacuum \
 | `--table` | Yes | Path to an existing table |
 | `--older-than` | | Exclusive RFC3339 cutoff at or before the current time |
 | `--retention-days` | | Number of 24-hour periods to retain (default 7). Zero uses the current time. Choose this or `--older-than`. |
-| `--apply` | | Delete eligible files. Omit for a dry-run. |
+| `--apply` | | Permanently expire old snapshots and delete eligible files. Snapshots can expire even when zero files are deleted. Omit for a dry-run. |
 
 Vacuum keeps the snapshot immediately before the first commit at or after the cutoff and all
 later snapshots. If every commit is older, it keeps the latest snapshot. A replaced file can

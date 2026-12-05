@@ -604,7 +604,8 @@ class TimeSeriesTable:
         """Inspect or delete expired files unreachable from retained table history.
 
         Vacuum protects the latest snapshot and any snapshot superseded at or after the cutoff.
-        Apply can remove older files still needed by a stale handle or scan.
+        With `apply=True`, old snapshots can expire permanently even when zero files are
+        deleted. Apply can remove older files still needed by a stale handle or scan.
 
         Omit `older_than` or pass None to use the default seven-day retention window.
         An explicit cutoff must be timezone-aware, must not be in the future, and should be older
