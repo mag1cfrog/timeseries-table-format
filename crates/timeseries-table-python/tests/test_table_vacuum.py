@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pytest
+from retention_helpers import set_commit_times
 
 import timeseries_table_format as ttf
 
@@ -104,7 +105,8 @@ def test_vacuum_reports_versions_even_when_no_files_are_removed(tmp_path):
         index_granularity=1,
     )
     table.append(pa.table({"tick": [1]}))
-    cutoff = datetime.now(timezone.utc)
+    set_commit_times(tmp_path / "table", "2000-01-01T00:00:00Z")
+    cutoff = datetime(2001, 1, 1, tzinfo=timezone.utc)
     preview = table.vacuum(cutoff)
     applied = table.vacuum(cutoff, apply=True)
     assert preview.removable_files == applied.deleted_files == 0

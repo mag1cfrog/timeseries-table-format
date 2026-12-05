@@ -10,6 +10,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from retention_helpers import set_commit_times
 
 import timeseries_table_format as ttf
 import timeseries_table_format._native as native
@@ -789,15 +790,7 @@ def test_append_reports_conflict_after_vacuum_removes_stale_coverage(tmp_path, p
     writer.compact()
     writer.append(_batch(20))
     # Make expiration independent of the test machine's clock resolution.
-    log = Path(root) / "_timeseries_log"
-    old = "2000-01-01T00:00:00Z"
-    for version in range(1, writer.version() + 1):
-        path = log / f"{version:010}.json"
-        commit = json.loads(path.read_text())
-        commit["timestamp"] = old
-        path.write_text(json.dumps(commit))
-        if version > 1:
-            (log / f"{version:010}.published").write_text(old)
+    set_commit_times(Path(root), "2000-01-01T00:00:00Z")
     for path in _data_and_coverage_files(root):
         os.utime(path, (0, 0))
 

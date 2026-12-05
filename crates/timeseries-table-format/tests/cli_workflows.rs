@@ -1181,6 +1181,15 @@ fn cli_vacuum_reports_snapshot_expiration_without_deleting_files()
         "--parquet",
         source.to_str().unwrap(),
     ])?);
+    let log = root.join("_timeseries_log");
+    let old = "2000-01-01T00:00:00Z";
+    for version in 1..=2 {
+        let path = log.join(format!("{version:010}.json"));
+        let mut commit: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        commit["timestamp"] = old.into();
+        std::fs::write(path, serde_json::to_vec(&commit)?)?;
+    }
+    std::fs::write(log.join("0000000002.published"), old)?;
     for mode in ["dry_run", "apply"] {
         let mut args = vec!["vacuum", "--table", table, "--retention-days", "0"];
         if mode == "apply" {
