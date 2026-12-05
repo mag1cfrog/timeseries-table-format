@@ -77,7 +77,7 @@ pub struct StagedEntityRewrite {
     pub replacements: Vec<StagedEntityReplacement>,
     /// Every staged data and sidecar path owned by the caller.
     pub staged_object_paths: Vec<String>,
-    /// Physical rows read across all bounded source scans.
+    /// Visible source rows read, counted again on each per-identity scan.
     pub rows_read: u64,
     /// Logical source rows written across all replacements.
     pub rows_written: u64,
