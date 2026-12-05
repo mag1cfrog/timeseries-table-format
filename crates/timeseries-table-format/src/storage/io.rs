@@ -36,14 +36,20 @@ pub(crate) struct CommitLock {
 }
 
 /// Guard that removes a file on drop unless disarmed.
+#[derive(Debug)]
 pub(crate) struct FileCleanupGuard {
     path: PathBuf,
     armed: bool,
+    remove_empty_parent: bool,
 }
 
 impl FileCleanupGuard {
     pub(super) fn new_armed(path: PathBuf) -> Self {
-        Self { path, armed: true }
+        Self {
+            path,
+            armed: true,
+            remove_empty_parent: false,
+        }
     }
 
     /// Resolve a path for a file that has not been created yet.
@@ -52,7 +58,45 @@ impl FileCleanupGuard {
         Ok(Self {
             path: join_local(location, rel_path)?,
             armed: false,
+            remove_empty_parent: false,
         })
+    }
+
+    pub(super) fn for_rewrite_output(path: PathBuf) -> Self {
+        Self {
+            path,
+            armed: true,
+            remove_empty_parent: true,
+        }
+    }
+
+    /// Remove a staged file and its private attempt directory once empty.
+    pub(crate) fn remove_staged_file(&mut self) -> StorageResult<()> {
+        if !self.armed {
+            return Ok(());
+        }
+        match remove_local_file(&self.path) {
+            Ok(()) | Err(StorageError::NotFound { .. }) => self.disarm(),
+            Err(error) => return Err(error),
+        }
+        if self.remove_empty_parent
+            && let Some(parent) = self.path.parent()
+        {
+            match std::fs::remove_dir(parent) {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    ) => {}
+                Err(e) => {
+                    return Err(StorageBackendError::from(e)).context(OtherIoSnafu {
+                        path: parent.display().to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn arm(&mut self) {
@@ -89,7 +133,7 @@ impl Drop for FileCleanupGuard {
                 return;
             }
             // Best-effort cleanup; ignore errors since we're likely already handling another error.
-            let _ = std::fs::remove_file(&self.path);
+            let _ = self.remove_staged_file();
         }
     }
 }
@@ -392,27 +436,60 @@ pub(super) async fn create_new_file(
 ) -> StorageResult<std::fs::File> {
     create_parent_dir(location, path).await?;
 
-    // Keep exclusive creation synchronous. Tokio filesystem opens run in a
-    // non-cancellable blocking task that may create the path after its future
-    // has been dropped.
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(file) => Ok(file),
-        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-            Err(StorageError::AlreadyExists {
-                path: path.display().to_string(),
-                source: source.into(),
-                backtrace: Backtrace::capture(),
-            })
-        }
-        Err(source) => Err(StorageError::OtherIo {
+    open_new_local_file(path)
+}
+
+fn create_error(path: &Path, source: io::Error) -> StorageError {
+    if source.kind() == io::ErrorKind::AlreadyExists {
+        StorageError::AlreadyExists {
             path: path.display().to_string(),
             source: source.into(),
             backtrace: Backtrace::capture(),
-        }),
+        }
+    } else {
+        StorageError::OtherIo {
+            path: path.display().to_string(),
+            source: source.into(),
+            backtrace: Backtrace::capture(),
+        }
+    }
+}
+
+// Exclusive creation and acquisition of its cleanup guard must share a poll.
+fn open_new_local_file(path: &Path) -> StorageResult<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|source| create_error(path, source))
+}
+
+pub(super) async fn create_rewrite_file(
+    location: &StorageLocation,
+    path: &Path,
+    first_output: bool,
+) -> StorageResult<std::fs::File> {
+    if !first_output {
+        return open_new_local_file(path);
+    }
+    let directory = path.parent().ok_or_else(|| {
+        create_error(
+            path,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rewrite output needs an attempt directory",
+            ),
+        )
+    })?;
+    create_parent_dir(location, directory).await?;
+    // No await after mkdir: cancellation cannot leave a directory without an owner.
+    std::fs::create_dir(directory).map_err(|source| create_error(directory, source))?;
+    match sync_parent_dir(directory).and_then(|()| open_new_local_file(path)) {
+        Ok(file) => Ok(file),
+        Err(operation) => match std::fs::remove_dir(directory) {
+            Ok(()) => Err(operation),
+            Err(cleanup) => Err(cleanup_failure(directory, operation, cleanup)),
+        },
     }
 }
 
@@ -493,27 +570,27 @@ pub(crate) async fn open_parquet_reader(
     }
 }
 
+pub(super) fn path_or_current_dir(path: &Path) -> &Path {
+    if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    }
+}
+
 pub(super) async fn create_parent_dir(location: &StorageLocation, abs: &Path) -> StorageResult<()> {
     if let Some(parent) = abs.parent() {
         let StorageLocation::Local(root) = location;
-        let root = std::path::absolute(if root.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            root
-        })
-        .map_err(StorageBackendError::from)
-        .context(OtherIoSnafu {
-            path: root.display().to_string(),
-        })?;
-        let parent = std::path::absolute(if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        })
-        .map_err(StorageBackendError::from)
-        .context(OtherIoSnafu {
-            path: parent.display().to_string(),
-        })?;
+        let root = std::path::absolute(path_or_current_dir(root))
+            .map_err(StorageBackendError::from)
+            .context(OtherIoSnafu {
+                path: root.display().to_string(),
+            })?;
+        let parent = std::path::absolute(path_or_current_dir(parent))
+            .map_err(StorageBackendError::from)
+            .context(OtherIoSnafu {
+                path: parent.display().to_string(),
+            })?;
         if !parent.starts_with(&root) {
             return Err(StorageError::InvalidRelativePath {
                 path: abs.display().to_string(),
@@ -581,11 +658,7 @@ pub(super) fn sync_parent_dir(path: &Path) -> StorageResult<()> {
         let Some(parent) = path.parent() else {
             return Ok(());
         };
-        let parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
+        let parent = path_or_current_dir(parent);
         std::fs::File::open(parent)
             .and_then(|directory| directory.sync_all())
             .map_err(StorageBackendError::from)
@@ -724,36 +797,33 @@ pub(crate) async fn read_to_string(
 }
 
 pub(crate) async fn remove_file(location: &StorageLocation, rel_path: &Path) -> StorageResult<()> {
-    match location {
-        StorageLocation::Local(_) => {
-            let abs = join_local(location, rel_path)?;
-            #[cfg(test)]
-            if take_cleanup_failure(&abs) {
-                return Err(StorageError::OtherIo {
-                    path: abs.display().to_string(),
-                    source: io::Error::other("injected cleanup failure").into(),
-                    backtrace: Backtrace::capture(),
-                });
-            }
-            // Commit rollback must observe unlink before its cleanup guard can
-            // be cancelled. As with create/rename, keep this local metadata
-            // operation in one poll so a reused path cannot be deleted by Drop.
-            match std::fs::remove_file(&abs) {
-                Ok(()) => Ok(()),
-                Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                    Err(StorageError::NotFound {
-                        path: abs.display().to_string(),
-                        source: source.into(),
-                        backtrace: Backtrace::capture(),
-                    })
-                }
-                Err(source) => Err(StorageError::OtherIo {
-                    path: abs.display().to_string(),
-                    source: source.into(),
-                    backtrace: Backtrace::capture(),
-                }),
-            }
-        }
+    remove_local_file(&join_local(location, rel_path)?)
+}
+
+fn remove_local_file(abs: &Path) -> StorageResult<()> {
+    #[cfg(test)]
+    if take_cleanup_failure(abs) {
+        return Err(StorageError::OtherIo {
+            path: abs.display().to_string(),
+            source: io::Error::other("injected cleanup failure").into(),
+            backtrace: Backtrace::capture(),
+        });
+    }
+    // Commit rollback must observe unlink before its cleanup guard can
+    // be cancelled. As with create/rename, keep this local metadata
+    // operation in one poll so a reused path cannot be deleted by Drop.
+    match std::fs::remove_file(abs) {
+        Ok(()) => Ok(()),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Err(StorageError::NotFound {
+            path: abs.display().to_string(),
+            source: source.into(),
+            backtrace: Backtrace::capture(),
+        }),
+        Err(source) => Err(StorageError::OtherIo {
+            path: abs.display().to_string(),
+            source: source.into(),
+            backtrace: Backtrace::capture(),
+        }),
     }
 }
 

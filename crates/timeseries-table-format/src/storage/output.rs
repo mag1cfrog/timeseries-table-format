@@ -12,7 +12,7 @@ use snafu::{IntoError, ResultExt};
 
 use crate::storage::{
     FileCleanupGuard, OtherIoSnafu, StorageBackendError, StorageLocation, StorageResult,
-    create_new_file, create_parent_dir, join_local, sync_parent_dir,
+    create_new_file, create_parent_dir, create_rewrite_file, join_local, sync_parent_dir,
 };
 
 #[cfg(test)]
@@ -116,14 +116,17 @@ impl LocalSink {
     async fn open_new(location: &StorageLocation, rel_path: &Path) -> StorageResult<Self> {
         let path = join_local(location, rel_path)?;
         let file = create_new_file(location, &path).await?;
-        let writer = io::BufWriter::new(file);
+        Ok(Self::from_new_file(path, file))
+    }
+
+    fn from_new_file(path: PathBuf, file: std::fs::File) -> Self {
         let guard = FileCleanupGuard::new_armed(path.clone());
-        Ok(Self {
+        Self {
             path,
             finish: LocalFinish::Keep,
-            writer,
+            writer: io::BufWriter::new(file),
             guard,
-        })
+        }
     }
 
     fn writer(&mut self) -> &mut dyn Write {
@@ -243,6 +246,25 @@ pub(crate) async fn open_new_output_sink(
     }
 }
 
+/// The first output exclusively creates the attempt directory. Later outputs reuse it.
+pub(crate) async fn open_new_rewrite_output(
+    location: &StorageLocation,
+    rel_path: &Path,
+    first_output: bool,
+) -> StorageResult<(OutputSink, FileCleanupGuard)> {
+    let path = join_local(location, rel_path)?;
+    let file = create_rewrite_file(location, &path, first_output).await?;
+    let guard = FileCleanupGuard::for_rewrite_output(path.clone());
+    let mut local = LocalSink::from_new_file(path, file);
+    local.guard.disarm();
+    Ok((
+        OutputSink {
+            inner: OutputSinkInner::Local(local),
+        },
+        guard,
+    ))
+}
+
 /// Open a streaming output sink at `location` + `rel_path`.
 ///
 /// The `location` identifies the backend root, while `rel_path` identifies
@@ -351,6 +373,27 @@ mod tests {
         };
         assert!(matches!(error, StorageError::AlreadyExists { .. }));
         assert_eq!(tokio::fs::read(temp.path().join(path)).await?, b"existing");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_rewrite_output_cleans_its_attempt_directory_on_sync_failure() -> TestResult {
+        let temp = TempDir::new()?;
+        let location = StorageLocation::local(temp.path());
+        let attempt = Path::new("staged/attempt");
+        let file = attempt.join("0.parquet");
+        crate::storage::inject_parent_sync_failure(temp.path().join(attempt));
+        assert!(
+            open_new_rewrite_output(&location, &file, true)
+                .await
+                .is_err()
+        );
+        assert!(!temp.path().join(attempt).exists());
+
+        let (sink, mut guard) = open_new_rewrite_output(&location, &file, true).await?;
+        drop(sink);
+        guard.remove_staged_file()?;
+        assert!(!temp.path().join(attempt).exists());
         Ok(())
     }
 

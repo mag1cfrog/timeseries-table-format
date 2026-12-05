@@ -155,6 +155,20 @@ class UpdateRowsReport:
         """True only for a fully validated source containing zero rows."""
         ...
 
+class CompactReport:
+    """Versions and segment counts from one compaction."""
+
+    @property
+    def starting_version(self) -> int: ...
+    @property
+    def committed_version(self) -> int: ...
+    @property
+    def source_segments_replaced(self) -> int: ...
+    @property
+    def replacement_segments_written(self) -> int: ...
+    @property
+    def no_op(self) -> bool: ...
+
 class OptimizeReport:
     """Result of one entity-layout optimization operation."""
 
@@ -200,7 +214,7 @@ class OptimizeReport:
 
     @property
     def no_op(self) -> bool:
-        """Whether no mixed live segments required rewriting."""
+        """Whether neither splitting nor compaction required a replacement."""
         ...
 
 class VacuumArtifact:
@@ -560,8 +574,13 @@ class TimeSeriesTable:
         """
         ...
 
+    def compact(self, *, target_file_size_bytes: int | None = None) -> CompactReport:
+        """Merge small files in one commit, per entity or table-wide if there are no entity columns.
+        The target defaults to 1 GiB."""
+        ...
+
     def optimize(self) -> OptimizeReport:
-        """Rewrite every mixed-entity segment into single-entity segments.
+        """Split mixed-entity segments and compact files per entity in one commit (1 GiB target).
 
         Returns
         -------

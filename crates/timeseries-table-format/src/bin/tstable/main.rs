@@ -38,7 +38,7 @@ use timeseries_table_format::{
 
 use crate::{
     error::{
-        AppendSegmentSnafu, CliError, CliResult, CreateTableSnafu,
+        AppendSegmentSnafu, CliError, CliResult, CompactTableSnafu, CreateTableSnafu,
         InvalidTimeIndexGranularitySnafu, OpenTableSnafu, OptimizeTableSnafu, ReadHistorySnafu,
         ReadParquetSourceSnafu, StorageSnafu, VacuumTableSnafu, WriteHistorySnafu,
     },
@@ -170,7 +170,17 @@ enum Command {
         options: HistoryOptions,
     },
 
-    /// Rewrite mixed-entity segments into single-entity segments
+    /// Merge small files per entity, or table-wide when there are no entity columns
+    Compact {
+        #[arg(long)]
+        table: PathBuf,
+
+        /// Target combined input size in bytes (default 1 GiB)
+        #[arg(long)]
+        target_file_size_bytes: Option<NonZeroU64>,
+    },
+
+    /// Split mixed-entity segments and compact files per entity in one commit
     Optimize {
         #[arg(long)]
         table: PathBuf,
@@ -271,9 +281,19 @@ fn parse_integer_index_granularity(spec: &str, index_type: IndexTypeArg) -> CliR
         })
 }
 
+fn parse_table_root(path: &Path) -> CliResult<TableLocation> {
+    match path.to_string_lossy() {
+        std::borrow::Cow::Borrowed(text) => TableLocation::parse(text).context(StorageSnafu),
+        std::borrow::Cow::Owned(text) => {
+            // Validate the scheme using text, then open the original filesystem path.
+            TableLocation::parse(&text).context(StorageSnafu)?;
+            Ok(TableLocation::local(path))
+        }
+    }
+}
+
 async fn create_table(table_root: &Path, meta: TableMeta) -> CliResult<()> {
-    let location =
-        TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(table_root)?;
 
     TimeSeriesTable::create(location, meta)
         .await
@@ -412,7 +432,7 @@ async fn cmd_append(
     timing: bool,
 ) -> CliResult<()> {
     let start = Instant::now();
-    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(table)?;
     let mut t = open_table(location, table).await?;
     let version = append_parquet_file(&mut t, table, parquet, commit_metadata).await?;
 
@@ -428,7 +448,7 @@ async fn cmd_append(
 }
 
 async fn cmd_history(table: &Path, limit: Option<usize>) -> CliResult<()> {
-    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(table)?;
     let handle = open_table(location, table).await?;
     print_commit_history(&handle, table, limit).await
 }
@@ -475,8 +495,32 @@ fn print_optimize_report(report: &OptimizeReport) {
     println!("no_op: {}", report.no_op);
 }
 
+async fn cmd_compact(table: &Path, target_file_size_bytes: Option<NonZeroU64>) -> CliResult<()> {
+    let location = parse_table_root(table)?;
+    let mut handle = open_table(location, table).await?;
+    let report = match target_file_size_bytes {
+        Some(bytes) => handle.compact_with_target_size(bytes).await,
+        None => handle.compact().await,
+    }
+    .context(CompactTableSnafu {
+        table: table.display().to_string(),
+    })?;
+    println!("starting_version: {}", report.starting_version);
+    println!("committed_version: {}", report.committed_version);
+    println!(
+        "source_segments_replaced: {}",
+        report.source_segments_replaced
+    );
+    println!(
+        "replacement_segments_written: {}",
+        report.replacement_segments_written
+    );
+    println!("no_op: {}", report.no_op);
+    Ok(())
+}
+
 async fn cmd_optimize(table: &Path) -> CliResult<()> {
-    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(table)?;
     let mut table_handle = open_table(location, table).await?;
     let report = table_handle.optimize().await.context(OptimizeTableSnafu {
         table: table.display().to_string(),
@@ -517,7 +561,7 @@ fn print_vacuum_report(report: &VacuumReport) {
 }
 
 async fn cmd_vacuum(table: &Path, older_than: DateTime<FixedOffset>, apply: bool) -> CliResult<()> {
-    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(table)?;
     let table_handle = open_table(location, table).await?;
     let mode = if apply {
         VacuumMode::Apply
@@ -625,6 +669,11 @@ async fn run() -> CliResult<()> {
         }
 
         Command::History { table, options } => cmd_history(&table, options.limit).await,
+
+        Command::Compact {
+            table,
+            target_file_size_bytes,
+        } => cmd_compact(&table, target_file_size_bytes).await,
 
         Command::Optimize { table } => cmd_optimize(&table).await,
 

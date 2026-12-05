@@ -1,6 +1,6 @@
 # TimeSeriesTable reference
 
-`TimeSeriesTable` manages table lifecycle (create/open/append/add_columns/optimize/vacuum) on the local
+`TimeSeriesTable` manages table lifecycle (create/open/append/add_columns/compact/optimize/vacuum) on the local
 filesystem.
 
 `entity_columns` is an ordered identity definition. A table may contain many identities, and one
@@ -207,14 +207,33 @@ row-group count comes from the completed Parquet footer.
       members: true
       show_source: false
 
+## CompactReport
+
+`table.compact()` merges small Parquet files for the same entity.
+It skips mixed-entity files. On tables without entity columns, it groups small files across
+the whole table. The default target is 1 GiB of compressed input per output file. Re-encoding
+can change the output size. To request 512 MiB, call
+`table.compact(target_file_size_bytes=512 * 1024**2)`.
+
+The immutable report records the starting and committed versions and how many segments
+were replaced and written. When `no_op` is true, both versions are equal.
+
+::: timeseries_table_format.CompactReport
+    options:
+      members: true
+      show_source: false
+
 ## OptimizeReport
 
 `TimeSeriesTable.optimize()` returns this immutable report for both rewrites and successful
 no-ops.
 
-Optimization may change physical row order. It preserves logical rows, schema, and per-entity
-coverage, but it does not combine small files or accept a target file size. Replaced source files
-may remain on disk until a future vacuum operation removes unreferenced files.
+Optimization splits mixed files by entity, then compacts single-entity files with a 1 GiB
+target. Both steps publish their final files in one commit. `candidate_source_segments` counts
+mixed files. `source_segments_replaced` includes existing single-entity files used by compaction.
+File and row counts exclude intermediate split outputs. Optimization preserves logical rows,
+schema, and per-entity coverage. Physical row order may change. Earlier snapshots can still
+read their original files.
 
 ::: timeseries_table_format.OptimizeReport
     options:

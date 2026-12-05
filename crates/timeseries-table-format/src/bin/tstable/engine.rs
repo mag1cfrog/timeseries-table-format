@@ -17,7 +17,7 @@ use snafu::ResultExt;
 use timeseries_table_format::datafusion::pretty::pretty_format_batches_compact_floats;
 use timeseries_table_format::datafusion::{TsTableProvider, default_session_config};
 use timeseries_table_format::{
-    storage::{OutputLocation, OutputSink, TableLocation, open_output_sink},
+    storage::{OutputLocation, OutputSink, open_output_sink},
     table::TimeSeriesTable,
 };
 
@@ -26,6 +26,7 @@ use crate::{
         ArrowSnafu, CliError, CliResult, CsvUnsupportedTypeSnafu, DataFusionSnafu, OpenTableSnafu,
         StorageSnafu,
     },
+    parse_table_root,
     query::{OutputFormat, QueryOpts, QueryResult, default_table_name},
 };
 
@@ -227,8 +228,7 @@ impl DataFusionEngine {
     }
 
     async fn prepare_session_internal(&self) -> CliResult<DataFusionSession> {
-        let location = TableLocation::parse(self.table_root.to_string_lossy().as_ref())
-            .context(StorageSnafu)?;
+        let location = parse_table_root(&self.table_root)?;
 
         let table = TimeSeriesTable::open(location)
             .await

@@ -15,7 +15,6 @@ use timeseries_table_format::{
         index::{IndexKind, IndexSpec},
         table::TableMeta,
     },
-    storage::TableLocation,
     table::TimeSeriesTable,
 };
 use tokio::runtime::Handle;
@@ -23,9 +22,9 @@ use tokio::runtime::Handle;
 use crate::{
     BackendArg, HistoryOptions, IndexTypeArg, append_parquet_file,
     engine::{Engine, QuerySession},
-    error::{CliError, CliResult, CreateTableSnafu, OpenTableSnafu, StorageSnafu},
+    error::{CliError, CliResult, CreateTableSnafu, OpenTableSnafu},
     make_engine, open_table, parse_commit_metadata_prefix, parse_integer_index_granularity,
-    parse_time_index_granularity, print_commit_history,
+    parse_table_root, parse_time_index_granularity, print_commit_history,
     query::{
         OutputFormat, QueryOpts, default_table_name, page_output, preview_message,
         print_query_result, quote_identifier, render_preview, write_query_summary,
@@ -241,13 +240,21 @@ fn prompt_line(prompt: &str) -> CliResult<String> {
             message: format!("failed to read input: {e}"),
             path: None,
         })?;
-    Ok(input.trim().to_string())
+    Ok(input.trim_end_matches(['\r', '\n']).to_string())
 }
 
-fn prompt_non_empty(prompt: &str) -> CliResult<String> {
+fn prompt_path(prompt: &str) -> CliResult<PathBuf> {
     loop {
         let input = prompt_line(prompt)?;
         if !input.trim().is_empty() {
+            return Ok(PathBuf::from(input));
+        }
+    }
+}
+
+fn prompt_trimmed_non_empty(prompt: &str) -> CliResult<String> {
+    loop {
+        if let Some(input) = prompt_optional(prompt)? {
             return Ok(input);
         }
     }
@@ -265,9 +272,9 @@ fn prompt_optional(prompt: &str) -> CliResult<Option<String>> {
 
 async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
     println!("table not found; creating new table...");
-    let index_column = prompt_non_empty("index column name: ")?;
+    let index_column = prompt_trimmed_non_empty("index column name: ")?;
     let index_type = loop {
-        let value = prompt_non_empty("index type (timestamp, int64, uint64): ")?;
+        let value = prompt_trimmed_non_empty("index type (timestamp, int64, uint64): ")?;
         match IndexTypeArg::from_str(&value, false) {
             Ok(index_type) => break index_type,
             Err(_) => {
@@ -278,7 +285,7 @@ async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
     let kind = match index_type {
         IndexTypeArg::Timestamp => {
             let index_granularity = loop {
-                let spec = prompt_non_empty(
+                let spec = prompt_trimmed_non_empty(
                     "index granularity (time interval, e.g. 1ns, 1us, 1ms, 1s, 1m, 1h, 1d): ",
                 )?;
                 match parse_time_index_granularity(&spec) {
@@ -294,7 +301,7 @@ async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
         }
         IndexTypeArg::Int64 | IndexTypeArg::UInt64 => {
             let index_granularity = loop {
-                let spec = prompt_non_empty(
+                let spec = prompt_trimmed_non_empty(
                     "index granularity (positive integer in index-value units): ",
                 )?;
                 match parse_integer_index_granularity(&spec, index_type) {
@@ -325,8 +332,7 @@ async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
         kind,
     };
     let meta = TableMeta::new_time_series(index);
-    let location =
-        TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(table_root)?;
     TimeSeriesTable::create(location, meta)
         .await
         .context(CreateTableSnafu {
@@ -342,7 +348,6 @@ async fn append_shell_input(
     table_root: &Path,
     input: &str,
 ) -> CliResult<u64> {
-    let input = input.trim();
     let (path, metadata) = match input.split_once(char::is_whitespace) {
         Some(("--commit-metadata", rest)) => {
             let (metadata, path) = parse_commit_metadata_prefix(rest)
@@ -364,9 +369,11 @@ async fn append_shell_input(
 
 async fn append_first_segment(table_root: &Path, table: &mut TimeSeriesTable) -> CliResult<()> {
     loop {
-        let input = prompt_non_empty(
-            "first segment parquet path (optional prefix: --commit-metadata JSON): ",
-        )?;
+        let input =
+            prompt_line("first segment parquet path (optional prefix: --commit-metadata JSON): ")?;
+        if input.trim().is_empty() {
+            continue;
+        }
         match append_shell_input(table, table_root, &input).await {
             Ok(version) => {
                 println!("appended table version: {version}");
@@ -384,8 +391,7 @@ async fn build_context(
     backend: BackendArg,
 ) -> CliResult<(ShellContext, String)> {
     // Parse location once.
-    let location =
-        TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(&table_root)?;
 
     // Cached mutable table handle for refresh/append.
     let table = open_table(location, table_root.as_path()).await?;
@@ -895,7 +901,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 
     if let Some(rest) = trimmed.strip_prefix("append ") {
         let start = Instant::now();
-        match append_shell_input(&mut ctx.table, &ctx.table_root, rest).await {
+        match append_shell_input(&mut ctx.table, &ctx.table_root, rest.trim()).await {
             Ok(version) => {
                 if ctx.timing {
                     println!(
@@ -1111,15 +1117,14 @@ fn shell_blocking(
 ) -> CliResult<()> {
     let table_root = match table_root {
         Some(path) => path,
-        None => PathBuf::from(prompt_non_empty("table root path: ")?),
+        None => prompt_path("table root path: ")?,
     };
 
     if !table_log_exists(&table_root) {
         handle.block_on(create_table_interactive(&table_root))?;
     }
 
-    let location =
-        TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(&table_root)?;
     let mut table = handle.block_on(open_table(location, table_root.as_path()))?;
 
     if table.state().table_meta.logical_schema().is_none() {
@@ -1227,7 +1232,6 @@ pub async fn cmd_shell(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snafu::ResultExt;
     use tempfile::TempDir;
     use timeseries_table_format::{
         metadata::logical_schema::{
@@ -1253,8 +1257,7 @@ mod tests {
     fn make_status_ctx() -> TestResult<(ShellContext, TempDir)> {
         let tmp = TempDir::new()?;
         let table_root = tmp.path().to_path_buf();
-        let location =
-            TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+        let location = parse_table_root(&table_root)?;
         let meta = make_table_meta()?;
 
         let rt = tokio::runtime::Runtime::new()?;

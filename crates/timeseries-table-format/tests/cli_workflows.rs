@@ -803,6 +803,163 @@ fn cli_create_help_uses_only_ordered_index_names() -> StdResult<(), Box<dyn std:
 }
 
 #[test]
+fn cli_compact_merges_files_and_skips_files_over_target()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("table");
+    let table = root.to_string_lossy();
+    create_table_via_cli(&root, "1m", &["symbol"])?;
+    let source = tmp.path().join("source.parquet");
+    for start in [0, 120_000] {
+        write_parquet_rows(&source, &[(start, "A", 1.0), (start + 60_000, "A", 2.0)])?;
+        assert_cli_success(&run_cli(&[
+            "append",
+            "--table",
+            &table,
+            "--parquet",
+            &source.to_string_lossy(),
+        ])?);
+    }
+    let small_target = run_cli(&[
+        "compact",
+        "--table",
+        &table,
+        "--target-file-size-bytes",
+        "1",
+    ])?;
+    assert_cli_success(&small_target);
+    assert_eq!(
+        String::from_utf8(small_target.stdout)?,
+        "starting_version: 3\ncommitted_version: 3\nsource_segments_replaced: 0\nreplacement_segments_written: 0\nno_op: true\n"
+    );
+    assert_eq!(open_table_blocking(&root)?.state().segments.len(), 2);
+
+    let merged = run_cli(&["compact", "--table", &table])?;
+    assert_cli_success(&merged);
+    assert_eq!(
+        String::from_utf8(merged.stdout)?,
+        "starting_version: 3\ncommitted_version: 4\nsource_segments_replaced: 2\nreplacement_segments_written: 1\nno_op: false\n"
+    );
+    let noop = run_cli(&["compact", "--table", &table])?;
+    assert_cli_success(&noop);
+    assert!(String::from_utf8(noop.stdout)?.contains("no_op: true"));
+    let invalid = run_cli(&[
+        "compact",
+        "--table",
+        &table,
+        "--target-file-size-bytes",
+        "0",
+    ])?;
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8(invalid.stderr)?.contains("--target-file-size-bytes"));
+    let reopened = open_table_blocking(&root)?;
+    assert_eq!(reopened.state().version, 4);
+    assert_eq!(reopened.state().segments.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn cli_query_accepts_parent_relative_table_paths() -> StdResult<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    create_table_with_segment(&tmp, "prices")?;
+    let work = tmp.path().join("work");
+    std::fs::create_dir(&work)?;
+    for (sql, expected) in [
+        ("SELECT symbol FROM prices WHERE price = 1", "symbol\nA\n"),
+        (
+            "SELECT COUNT(*) AS n FROM prices WHERE symbol = 'B'",
+            "n\n0\n",
+        ),
+    ] {
+        let csv = work.join("result.csv");
+        assert_cli_success(
+            &Command::new(cli_bin())
+                .current_dir(&work)
+                .args([
+                    "query",
+                    "--table",
+                    "../prices",
+                    "--sql",
+                    sql,
+                    "--format",
+                    "csv",
+                    "--output",
+                ])
+                .arg(&csv)
+                .output()?,
+        );
+        assert_eq!(std::fs::read_to_string(csv)?, expected);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_compact_history_and_query_use_the_exact_table_path()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    for (requested, alias, neighbor) in [
+        (OsStr::new("prices "), "prices_", "prices"),
+        (
+            OsStr::from_bytes(b"prices-\xff"),
+            "prices__",
+            "prices-\u{fffd}",
+        ),
+    ] {
+        let tmp = TempDir::new()?;
+        let requested = tmp.path().join(requested);
+        let neighbor = tmp.path().join(neighbor);
+        let setup = tmp.path().join("setup");
+        let source = tmp.path().join("source.parquet");
+        for (root, symbol) in [(&requested, "A"), (&neighbor, "B")] {
+            create_table_via_cli(&setup, "1m", &["symbol"])?;
+            for tick in [0, 60_000] {
+                write_parquet_rows(&source, &[(tick, symbol, 1.0)])?;
+                assert_cli_success(
+                    &Command::new(cli_bin())
+                        .args(["append", "--table"])
+                        .arg(&setup)
+                        .arg("--parquet")
+                        .arg(&source)
+                        .output()?,
+                );
+            }
+            std::fs::rename(&setup, root)?;
+        }
+        assert_cli_success(
+            &Command::new(cli_bin())
+                .args(["compact", "--table"])
+                .arg(&requested)
+                .output()?,
+        );
+        assert_eq!(open_table_blocking(&requested)?.state().version, 4);
+        assert_eq!(open_table_blocking(&neighbor)?.state().version, 3);
+        let history = Command::new(cli_bin())
+            .args(["history", "--limit", "1", "--table"])
+            .arg(&requested)
+            .output()?;
+        assert_cli_success(&history);
+        let commit: serde_json::Value = serde_json::from_slice(&history.stdout)?;
+        assert_eq!(commit["operation"], "compact");
+        assert_eq!(commit["version"], 4);
+        let csv = tmp.path().join("result.csv");
+        assert_cli_success(
+            &Command::new(cli_bin())
+                .args(["query", "--table"])
+                .arg(&requested)
+                .arg("--sql")
+                .arg(format!("SELECT symbol FROM {alias} ORDER BY ts"))
+                .args(["--format", "csv", "--output"])
+                .arg(&csv)
+                .output()?,
+        );
+        assert_eq!(std::fs::read_to_string(csv)?, "symbol\nA\nA\n");
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_optimize_help_exposes_only_the_table_argument() -> StdResult<(), Box<dyn std::error::Error>>
 {
     let output = run_cli(&["optimize", "--help"])?;
