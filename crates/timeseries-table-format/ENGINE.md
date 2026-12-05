@@ -57,7 +57,7 @@ See the [DataFusion integration guide](DATAFUSION.md) for setup and examples.
 
 Log actions:
 - `AddSegment`: adds a new segment descriptor (and `coverage_path` if enabled).
-- `RemoveSegment`: removes a segment from the new snapshot; historical files are retained.
+- `RemoveSegment`: removes a segment from the new snapshot. Vacuum preserves the file while any retained snapshot uses it.
 - `UpdateTableMeta`: updates table-level metadata (schema adoption, entity pinning).
 - `UpdateTableCoverage`: points to the latest table coverage snapshot.
 

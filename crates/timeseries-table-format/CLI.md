@@ -212,7 +212,8 @@ exit nonzero with table and operation context.
 
 The candidate count covers mixed files. The replaced and written counts cover the live files
 removed and the final files added. Optimization preserves logical rows, schema, and per-entity
-coverage. Physical row order may change. Earlier snapshots can still read their original files.
+coverage. Physical row order may change. Earlier snapshots can read their original files until
+`tstable vacuum --apply` expires those snapshots.
 Use `tstable compact` to choose a different compaction target.
 
 ---

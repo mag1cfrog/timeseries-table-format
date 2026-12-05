@@ -232,8 +232,8 @@ Optimization splits mixed files by entity, then compacts single-entity files wit
 target. Both steps publish their final files in one commit. `candidate_source_segments` counts
 mixed files. `source_segments_replaced` includes existing single-entity files used by compaction.
 File and row counts exclude intermediate split outputs. Optimization preserves logical rows,
-schema, and per-entity coverage. Physical row order may change. Earlier snapshots can still
-read their original files.
+schema, and per-entity coverage. Physical row order may change. Earlier snapshots can read their
+original files until [vacuum expires those snapshots](#vacuum-files-outside-the-retention-window).
 
 ::: timeseries_table_format.OptimizeReport
     options:
