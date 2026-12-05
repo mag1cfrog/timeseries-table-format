@@ -252,7 +252,7 @@ tstable vacuum \
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--table` | Yes | Path to an existing table |
-| `--older-than` | | Exclusive RFC3339 cutoff at or before the current time |
+| `--older-than` | | Exclusive cutoff at or before the current time. Use an RFC3339 timestamp or copy the `older_than` value from a preview. |
 | `--retention-days` | | Number of 24-hour periods to retain (default 7). Zero uses the current time. Choose this or `--older-than`. |
 | `--apply` | | Permanently expire old snapshots and delete eligible files. Snapshots can expire even when zero files are deleted. Omit for a dry-run. |
 

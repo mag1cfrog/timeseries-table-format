@@ -211,8 +211,13 @@ enum Command {
         #[arg(long)]
         table: PathBuf,
 
-        /// Exclusive retention cutoff in RFC3339 format; must not be in the future
-        #[arg(long, value_name = "RFC3339", conflicts_with = "rolling_cutoff")]
+        /// Exclusive retention cutoff at or before now. Use RFC3339 or the older_than value from a preview.
+        #[arg(
+            long,
+            value_name = "TIMESTAMP",
+            allow_hyphen_values = true,
+            conflicts_with = "rolling_cutoff"
+        )]
         older_than: Option<DateTime<Utc>>,
 
         /// Keep the last N whole 24-hour periods, measured from invocation time

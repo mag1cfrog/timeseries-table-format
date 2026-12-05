@@ -1229,9 +1229,18 @@ fn cli_vacuum_accepts_rolling_retention_days() -> StdResult<(), Box<dyn std::err
     assert_cli_success(&fixed);
     assert_eq!(fixed.stdout, stdout.as_bytes());
 
-    let longer_window = run_cli(&["vacuum", "--table", table, "--retention-days", "30"])?;
+    let longer_window = run_cli(&["vacuum", "--table", table, "--retention-days", "1000000"])?;
     assert_cli_success(&longer_window);
-    assert!(String::from_utf8(longer_window.stdout)?.contains("removable_files: 0\n"));
+    let longer_preview = String::from_utf8(longer_window.stdout)?;
+    assert!(longer_preview.contains("removable_files: 0\n"));
+    let signed_cutoff = longer_preview
+        .lines()
+        .find_map(|line| line.strip_prefix("older_than: "))
+        .unwrap();
+    assert!(signed_cutoff.starts_with('-'));
+    let replay = run_cli(&["vacuum", "--table", table, "--older-than", signed_cutoff])?;
+    assert_cli_success(&replay);
+    assert_eq!(replay.stdout, longer_preview.as_bytes());
 
     let applied = run_cli(&["vacuum", "--table", table, "--apply"])?;
     assert_cli_success(&applied);
