@@ -1,17 +1,13 @@
 import os
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pytest
+from datetime_helpers import NoOffset
 from retention_helpers import set_commit_times
 
 import timeseries_table_format as ttf
-
-
-class NoOffset(tzinfo):
-    def utcoffset(self, dt):
-        return None
 
 
 def test_vacuum_defaults_to_dry_run_and_requires_apply_to_delete(tmp_path):
