@@ -10,9 +10,13 @@ use std::{collections::BTreeMap, sync::Arc};
 /// A caller-driven append transaction that can publish multiple segments.
 ///
 /// The writer mutably borrows its table handle. Use a second handle to read
-/// while it is open. Batches are encoded as they arrive; only Parquet's own
-/// row-group buffering retains their data. Each commit publishes at most one segment.
-/// The next commit starts with a fresh set of input keys and skipped-row count.
+/// while it is open. The writer encodes batches as they arrive, buffering the
+/// current Parquet row group. Each commit publishes at most one segment.
+///
+/// With [`ExistingRowPolicy::KeepExisting`], the writer also holds the snapshot's
+/// coverage and tracks new keys across batches in the current commit. This key
+/// set can grow even when row groups are small. Each commit starts with a fresh
+/// key set and skipped-row count.
 ///
 /// Pending rows are neither visible to other handles nor durable until commit
 /// succeeds. A process that stops before commit loses its pending rows. To
