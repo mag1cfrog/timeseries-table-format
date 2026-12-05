@@ -280,10 +280,10 @@ published at or after the cutoff, it also keeps the preceding snapshot and all l
 A replaced Parquet file or coverage sidecar can appear as `removable` once its last snapshot
 falls outside this range.
 
-If an older or interrupted writer left the latest version without a `.published` timestamp,
-repeated calls to `table.vacuum()` keep the preceding snapshot even if every commit in history
-looks old. The first `table.vacuum(apply=True)` records when vacuum observed the latest version.
-The preceding snapshot's retention window starts at that time. See [Snapshot retention](../concepts/table_root.md#snapshot-retention).
+If a publication timestamp is missing, a preview keeps the preceding snapshot, even when
+later commits exist. `table.vacuum(apply=True)` records any missing observations that still
+protect snapshots. The retention window for each predecessor starts at that observation.
+See [Snapshot retention](../concepts/table_root.md#snapshot-retention).
 
 Call `table.vacuum()` to preview candidates using the default seven-day retention window.
 To choose an explicit cutoff, pass a timezone-aware timestamp:

@@ -12,7 +12,7 @@ use crate::{
     metadata::protocol::TableProtocolError,
     storage::{self, StorageError, StorageFileMetadata},
     table::{TableError, TimeSeriesTable},
-    transaction_log::{Commit, CommitError, LogAction, SegmentMeta, TableKind},
+    transaction_log::{Commit, CommitError, LogAction, SegmentMeta, SnapshotRetention, TableKind},
 };
 
 /// Whether vacuum previews or applies snapshot expiration and file deletion.
@@ -502,19 +502,19 @@ async fn retained_paths(
     table: &TimeSeriesTable,
     cutoff: DateTime<Utc>,
     published_oldest: u64,
+    unobserved_versions: Option<&mut Vec<u64>>,
 ) -> Result<(RangeInclusive<u64>, HashMap<String, u64>), VacuumError> {
     let mut paths = HashMap::new();
     let latest = table.log.load_current_version().await?;
-    let mut first_in_window = None;
+    let mut window = SnapshotRetention::new(cutoff, published_oldest, unobserved_versions);
     let (state, unknown_action) = table
         .log
         .replay_commits(
             None,
             latest,
-            Some(cutoff),
+            Some(&mut window),
             |commit, segments, coverage, first| {
-                first_in_window = first.map(|v| v.max(published_oldest));
-                let Some(oldest) = first_in_window.filter(|&v| v < commit.version) else {
+                let Some(oldest) = first.filter(|&v| v < commit.version) else {
                     return;
                 };
                 if oldest == commit.version - 1 {
@@ -532,7 +532,7 @@ async fn retained_paths(
     if let Some(version) = unknown_action {
         return Err(VacuumError::UnknownAction { version });
     }
-    let oldest = first_in_window.unwrap_or(state.version);
+    let oldest = window.first_retained.unwrap_or(state.version);
     if oldest == state.version {
         retain_snapshot_paths(
             &mut paths,
@@ -644,6 +644,7 @@ async fn apply_vacuum_candidates(
     older_than: DateTime<Utc>,
     planned_versions: RangeInclusive<u64>,
     mut artifacts: Vec<VacuumArtifact>,
+    mut unobserved_versions: Vec<u64>,
 ) -> Result<VacuumReport, VacuumError> {
     // Hold the writer lock from the version check through the last unlink.
     let lock = table.log.acquire_commit_lock().await?;
@@ -651,7 +652,9 @@ async fn apply_vacuum_candidates(
     let versions = if table.log.load_current_version().await? != *planned_versions.end()
         || retained > *planned_versions.start()
     {
-        let (versions, mut paths) = retained_paths(table, older_than, retained).await?;
+        unobserved_versions.clear();
+        let (versions, mut paths) =
+            retained_paths(table, older_than, retained, Some(&mut unobserved_versions)).await?;
         include_retained_file_aliases(
             table,
             &mut paths,
@@ -685,10 +688,12 @@ async fn apply_vacuum_candidates(
         planned_versions
     };
     let table_version = *versions.end();
-    table
-        .log
-        .record_missing_publication_time(table_version, &lock)
-        .await?;
+    for version in unobserved_versions {
+        table
+            .log
+            .record_missing_publication_time(version, &lock)
+            .await?;
+    }
     let oldest = retained.max(*versions.start());
     let path = storage::layout::oldest_retained_rel_path();
     if oldest > retained {
@@ -798,7 +803,14 @@ impl TimeSeriesTable {
                 return Err(VacuumError::FutureCutoff { older_than });
             }
             let oldest = self.log.load_oldest_retained_version().await?;
-            let (versions, mut retained) = retained_paths(self, older_than, oldest).await?;
+            let mut unobserved_versions = Vec::new();
+            let (versions, mut retained) = retained_paths(
+                self,
+                older_than,
+                oldest,
+                (mode == VacuumMode::Apply).then_some(&mut unobserved_versions),
+            )
+            .await?;
             let files = list_vacuum_files(self).await?;
             include_retained_file_aliases(
                 self,
@@ -819,12 +831,16 @@ impl TimeSeriesTable {
                         .any(|file| file.disposition == VacuumArtifactDisposition::Removable)
                     || self.log.load_oldest_retained_version().await? != oldest
                     || self.log.load_current_version().await? != *versions.end()
-                    || self
-                        .log
-                        .is_publication_time_missing(*versions.end())
-                        .await?)
+                    || !unobserved_versions.is_empty())
             {
-                return apply_vacuum_candidates(self, older_than, versions, artifacts).await;
+                return apply_vacuum_candidates(
+                    self,
+                    older_than,
+                    versions,
+                    artifacts,
+                    unobserved_versions,
+                )
+                .await;
             }
             if mode == VacuumMode::Apply && *versions.end() > 1 {
                 // A no-op retry must also persist the boundary and publication time.
@@ -995,9 +1011,14 @@ mod tests {
             VacuumArtifactReason::ReferencedByCommit { version: 2 }
         );
         assert_eq!(preview.removable_files, 1);
-        let applied =
-            apply_vacuum_candidates(&table, cutoff, 1..=stale.table_version, stale.artifacts)
-                .await?;
+        let applied = apply_vacuum_candidates(
+            &table,
+            cutoff,
+            1..=stale.table_version,
+            stale.artifacts,
+            vec![],
+        )
+        .await?;
         assert_eq!(
             artifact(&applied, listed).reason,
             VacuumArtifactReason::ReferencedByCommit { version: 2 }
@@ -1048,9 +1069,14 @@ mod tests {
                 VacuumArtifactDisposition::Removable
             );
         }
-        let applied =
-            apply_vacuum_candidates(&table, cutoff, 1..=stale.table_version, stale.artifacts)
-                .await?;
+        let applied = apply_vacuum_candidates(
+            &table,
+            cutoff,
+            1..=stale.table_version,
+            stale.artifacts,
+            vec![],
+        )
+        .await?;
         assert_eq!(applied.deleted_files, 2);
         assert_eq!(fs::read(dir.path().join("current.roar"))?, b"coverage");
         for orphan in orphans {
@@ -1527,6 +1553,7 @@ mod tests {
             old,
             longer_window.oldest_retained_version_after..=longer_window.table_version,
             longer_window.artifacts,
+            vec![],
         )
         .await?;
         assert_eq!(stale_apply.oldest_retained_version_before, 2);
@@ -1592,6 +1619,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apply_repairs_historical_gaps_even_without_files_to_delete() -> TestResult {
+        let dir = TempDir::new()?;
+        let table =
+            TimeSeriesTable::create(TableLocation::local(dir.path()), make_basic_table_meta())
+                .await?;
+        for version in 1..4 {
+            table
+                .log
+                .commit_with_expected_version(version, vec![])
+                .await?;
+        }
+        let marker = |version| dir.path().join(layout::publication_time_rel_path(version));
+        fs::remove_file(marker(2))?;
+        fs::remove_file(marker(3))?;
+        let latest = fs::read(marker(4))?;
+        let cutoff = Utc::now();
+        storage::inject_atomic_write_failure(marker(3));
+        assert!(table.vacuum(cutoff, VacuumMode::Apply).await.is_err());
+        let first_repair = fs::read(marker(2))?;
+        assert!(!marker(3).exists());
+        assert_eq!(table.oldest_retained_version().await?, 1);
+        let retry = table.vacuum(cutoff, VacuumMode::Apply).await?;
+        assert_eq!(retry.deleted_files, 0);
+        assert_eq!(retry.oldest_retained_version_after, 1);
+        assert_eq!(fs::read(marker(2))?, first_repair);
+        assert!(fs::read_to_string(marker(3))?.parse::<DateTime<Utc>>()? >= cutoff);
+        assert_eq!(fs::read(marker(4))?, latest);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn apply_records_publication_time_for_the_version_seen_during_recheck() -> TestResult {
         let dir = TempDir::new()?;
         let location = TableLocation::local(dir.path());
@@ -1609,6 +1667,7 @@ mod tests {
             cutoff,
             plan.oldest_retained_version_after..=plan.table_version,
             plan.artifacts,
+            vec![],
         )
         .await?;
         assert_eq!(applied.table_version, 2);
@@ -1791,6 +1850,7 @@ mod tests {
             cutoff,
             plan.oldest_retained_version_after..=plan.table_version,
             plan.artifacts,
+            vec![],
         )
         .await?;
         assert_eq!(applied.deleted_files, 2);
@@ -1833,8 +1893,14 @@ mod tests {
         for path in [&recent, &unknown, &expired] {
             fs::remove_file(tmp.path().join(path))?;
         }
-        let applied =
-            apply_vacuum_candidates(&table, cutoff, 1..=plan.table_version, plan.artifacts).await?;
+        let applied = apply_vacuum_candidates(
+            &table,
+            cutoff,
+            1..=plan.table_version,
+            plan.artifacts,
+            vec![],
+        )
+        .await?;
         assert_eq!(applied.table_version, 2);
         assert_eq!(applied.already_absent_files, 1);
         assert_eq!(applied.already_absent_bytes, 3);
@@ -1891,7 +1957,8 @@ mod tests {
             .await?;
         assert_eq!(other.oldest_retained_version_after, 3);
         assert!(!tmp.path().join(historical).exists());
-        let applied = apply_vacuum_candidates(&table, longer, 2..=3, preview.artifacts).await?;
+        let applied =
+            apply_vacuum_candidates(&table, longer, 2..=3, preview.artifacts, vec![]).await?;
         assert_eq!(applied.oldest_retained_version_after, 3);
         assert_eq!(
             artifact(&applied, historical).disposition,
@@ -1946,8 +2013,14 @@ mod tests {
             )
             .await?;
         set_commit_timestamp(temp.path(), 2, DateTime::UNIX_EPOCH)?;
-        let applied =
-            apply_vacuum_candidates(&table, cutoff, 1..=plan.table_version, plan.artifacts).await?;
+        let applied = apply_vacuum_candidates(
+            &table,
+            cutoff,
+            1..=plan.table_version,
+            plan.artifacts,
+            vec![],
+        )
+        .await?;
         assert_eq!(applied.table_version, 2);
         assert_eq!(plan.oldest_retained_version_after, 1);
         assert_eq!(applied.oldest_retained_version_before, 1);

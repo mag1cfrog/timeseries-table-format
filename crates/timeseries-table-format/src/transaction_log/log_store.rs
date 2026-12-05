@@ -73,6 +73,62 @@ pub struct TransactionLogStore {
     location: TableLocation,
 }
 
+/// Track the first snapshot protected by a cutoff and any publication observations to repair.
+pub(crate) struct SnapshotRetention<'a> {
+    cutoff: DateTime<Utc>,
+    oldest: u64,
+    pub(crate) first_retained: Option<u64>,
+    unobserved_versions: Option<&'a mut Vec<u64>>,
+}
+
+impl<'a> SnapshotRetention<'a> {
+    pub(crate) fn new(
+        cutoff: DateTime<Utc>,
+        oldest: u64,
+        unobserved_versions: Option<&'a mut Vec<u64>>,
+    ) -> Self {
+        Self {
+            cutoff,
+            oldest,
+            first_retained: None,
+            unobserved_versions,
+        }
+    }
+
+    pub(crate) async fn observe(
+        &mut self,
+        log: &TransactionLogStore,
+        commit: &Commit,
+    ) -> Result<(), CommitError> {
+        let version = commit.version;
+        let predecessor = version.saturating_sub(1).max(self.oldest);
+        if commit.timestamp >= self.cutoff {
+            self.first_retained.get_or_insert(predecessor);
+        }
+        if self.first_retained.is_some() && self.unobserved_versions.is_none() {
+            return Ok(());
+        }
+        let published = if version > 1 {
+            log.publication_time(version).await?
+        } else {
+            None
+        };
+        match published {
+            None if version > self.oldest => {
+                self.first_retained.get_or_insert(predecessor);
+                if let Some(versions) = &mut self.unobserved_versions {
+                    versions.push(version);
+                }
+            }
+            Some(time) if time >= self.cutoff => {
+                self.first_retained.get_or_insert(predecessor);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 impl TransactionLogStore {
     /// Name of the subdirectory containing the commit log.
     pub const LOG_DIR_NAME: &str = storage::layout::LOG_DIR_NAME;
@@ -260,13 +316,6 @@ impl TransactionLogStore {
         .await
     }
 
-    pub(crate) async fn is_publication_time_missing(
-        &self,
-        version: u64,
-    ) -> Result<bool, CommitError> {
-        Ok(version > 1 && self.publication_time(version).await?.is_none())
-    }
-
     /// An interrupted or older writer may have published CURRENT without recording the time.
     /// Observing it now starts a conservative window, even if the table stays idle.
     pub(crate) async fn record_missing_publication_time(
@@ -274,63 +323,12 @@ impl TransactionLogStore {
         version: u64,
         lock: &storage::PublicationLock,
     ) -> Result<(), CommitError> {
-        if self.is_publication_time_missing(version).await? {
+        if version > 1 && self.publication_time(version).await?.is_none() {
             self.record_publication_time(version, lock)
                 .await
                 .map_err(|source| CommitError::Storage { source })?;
         }
         Ok(())
-    }
-
-    /// Read sequential commits, reusing a successor already decoded to bound publication time.
-    pub(crate) async fn read_commit_for_replay(
-        &self,
-        version: u64,
-        latest: u64,
-        cutoff: Option<DateTime<Utc>>,
-        prefetched: &mut Option<(Commit, bool)>,
-    ) -> Result<(Commit, bool, Option<u64>), CommitError> {
-        let (commit, has_unknown_action) = match prefetched.take() {
-            Some(next) => next,
-            None => self.load_commit_with_unknown_action_flag(version).await?,
-        };
-        let first_retained = match cutoff {
-            Some(cutoff) => {
-                self.retained_predecessor(&commit, latest, cutoff, prefetched)
-                    .await?
-            }
-            None => None,
-        };
-        Ok((commit, has_unknown_action, first_retained))
-    }
-
-    async fn retained_predecessor(
-        &self,
-        commit: &Commit,
-        latest: u64,
-        cutoff: DateTime<Utc>,
-        prefetched: &mut Option<(Commit, bool)>,
-    ) -> Result<Option<u64>, CommitError> {
-        if commit.timestamp >= cutoff {
-            return Ok(Some(commit.version.saturating_sub(1).max(1)));
-        }
-        if commit.version == 1 {
-            return Ok(None);
-        }
-        let published_by = match self.publication_time(commit.version).await? {
-            Some(time) => time,
-            // Older writers observed CURRENT before constructing the next commit.
-            None if commit.version < latest => {
-                let next = self
-                    .load_commit_with_unknown_action_flag(commit.version + 1)
-                    .await?;
-                let timestamp = next.0.timestamp;
-                *prefetched = Some(next);
-                timestamp
-            }
-            None => return Ok(Some(commit.version - 1)),
-        };
-        Ok((published_by >= cutoff).then_some(commit.version - 1))
     }
 
     pub(crate) async fn load_oldest_retained_version(&self) -> Result<u64, CommitError> {
@@ -523,6 +521,9 @@ impl TransactionLogStore {
         })?;
         self.check_current_version(expected).await?;
 
+        self.record_missing_publication_time(expected, &commit_lock)
+            .await?;
+
         if expected == 0 {
             // Creating version 1 must not adopt a previous table's checkpoint on reopen.
             let latest = storage::layout::latest_checkpoint_rel_path();
@@ -638,7 +639,7 @@ impl TransactionLogStore {
         if version > 1
             && let Err(error) = self.record_publication_time(version, &commit_lock).await
         {
-            // CURRENT is durable. A missing time only extends retention until vacuum observes it.
+            // CURRENT is durable. A later writer or vacuum can record the observation.
             tracing::warn!(version, %error, "Could not record commit publication time");
         }
         span.record("committed_version", version);
@@ -974,6 +975,27 @@ mod tests {
             .publish_commit(0, "test", vec![], at_limit.clone(), || {})
             .await?;
         assert_eq!(store.load_commit(version).await?.commit_metadata, at_limit);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn next_writer_records_the_current_publication_before_publishing_its_own() -> TestResult {
+        let (dir, store) = create_test_log_store();
+        store.commit_with_expected_version(0, vec![]).await?;
+        let marker = dir.path().join(layout::publication_time_rel_path(2));
+        storage::inject_atomic_write_failure(marker.clone());
+        store.commit_with_expected_version(1, vec![]).await?;
+        assert!(!marker.exists());
+
+        storage::inject_atomic_write_failure(marker.clone());
+        assert!(store.commit_with_expected_version(2, vec![]).await.is_err());
+        assert_eq!(store.load_current_version().await?, 2);
+        assert!(!dir.path().join(layout::commit_rel_path(3)).exists());
+        let before_retry = Utc::now();
+        store.commit_with_expected_version(2, vec![]).await?;
+        let observed = store.publication_time(2).await?.unwrap();
+        assert!((before_retry..=Utc::now()).contains(&observed));
+        assert!(store.publication_time(3).await?.is_some());
         Ok(())
     }
 

@@ -78,13 +78,18 @@ When an applied vacuum expires snapshots, it writes the oldest retained version 
 `6` means versions 1 through 5 have expired. Their commits still appear in history.
 Tables start at version 1 and need no retention file until the boundary advances.
 
-For versions after the first, a writer records the UTC time in a sibling file such as
-`0000000002.published` after it publishes `CURRENT`. Retention uses that observation
-so a slow commit gives the files it replaces their full window. Older writers and
-interrupted publications can leave this file missing. For an earlier version, the
-next commit's creation time gives a conservative estimate. For the latest version,
-the first applied vacuum records the time it observed the version and protects its
-predecessor for the full window from that time.
+When `CURRENT` advances, readers see the new snapshot and all its file replacements together.
+For versions after the first, the writer then records the observed UTC time in a file such as
+`0000000002.published`. A slow commit therefore gives the files it replaces their full
+retention window. The window uses the UTC clocks of the process recording the observation
+and the process choosing the cutoff.
+
+If a writer stops after publishing version 4 but before recording its time, vacuum keeps
+version 3 and its files. The next writer records its observation of version 4 before
+publishing version 5. On tables with gaps left by older writers, an applied vacuum records
+the missing observations that still protect snapshots. Each recovered observation starts a
+full retention window. If recording one fails, apply stops before advancing the boundary or
+deleting files. A retry keeps the observations already recorded.
 
 A dry-run leaves the boundary in place. Once vacuum advances it, a longer retention
 window cannot restore the expired versions.

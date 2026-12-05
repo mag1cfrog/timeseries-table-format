@@ -80,6 +80,7 @@ pub use crate::metadata::{
     table::{TableKind, TableMeta, TableMetaDelta},
 };
 pub use actions::{Commit, CommitHistoryEntry, LogAction};
+pub(crate) use log_store::SnapshotRetention;
 pub use log_store::TransactionLogStore;
 pub use segments::{FileFormat, SegmentEntityLayout, SegmentError, SegmentMeta};
 pub use table_state::TableState;

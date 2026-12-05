@@ -129,6 +129,87 @@ async fn merges_publish_all_groups_and_keep_old_snapshots_readable() -> TestResu
 }
 
 #[tokio::test]
+async fn vacuum_preserves_compaction_inputs_until_a_missing_publication_has_aged() -> TestResult {
+    use crate::VacuumMode;
+    use chrono::{Duration, Utc};
+
+    let (dir, mut table) = populated().await?;
+    let before = table.clone();
+    let cutoff = Utc::now() - Duration::days(7);
+    let early = cutoff - Duration::minutes(1);
+    for version in 1..=before.state().version {
+        set_commit_timestamp(dir.path(), version, early)?;
+    }
+    for path in before.state().segments.keys() {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(path))?
+            .set_modified(early.into())?;
+    }
+
+    let compact = table.compact().await?.committed_version;
+    let latest = table
+        .log
+        .commit_with_expected_version(compact, vec![])
+        .await?;
+    table.refresh().await?;
+    // Both JSON timestamps predate the cutoff, including a rollback on the successor.
+    // Only the successor has evidence of its actual (later) publication.
+    set_commit_timestamp(dir.path(), compact, early)?;
+    set_commit_timestamp(dir.path(), latest, early - Duration::minutes(1))?;
+    let marker = dir.path().join(layout::publication_time_rel_path(compact));
+    let later_marker = dir.path().join(layout::publication_time_rel_path(latest));
+    let later_observation = (cutoff + Duration::minutes(1)).to_rfc3339();
+    std::fs::remove_file(&marker)?;
+    std::fs::write(&later_marker, &later_observation)?;
+
+    let retained = before.state().version..=latest;
+    assert_eq!(table.versions_to_retain_since(cutoff).await?, retained);
+    assert_eq!(
+        table
+            .vacuum(cutoff, VacuumMode::DryRun)
+            .await?
+            .oldest_retained_version_after,
+        *retained.start()
+    );
+    assert!(!marker.exists());
+
+    storage::inject_atomic_write_failure(marker.clone());
+    assert!(table.vacuum(cutoff, VacuumMode::Apply).await.is_err());
+    assert_eq!(table.oldest_retained_version().await?, 1);
+    assert_eq!(rows(&before).await?, rows(&table).await?);
+
+    let start = Utc::now();
+    let repaired = table.vacuum(cutoff, VacuumMode::Apply).await?;
+    let observed = std::fs::read_to_string(&marker)?.parse::<chrono::DateTime<Utc>>()?;
+    assert!((start..=Utc::now()).contains(&observed));
+    assert_eq!(std::fs::read_to_string(later_marker)?, later_observation);
+    assert_eq!(repaired.oldest_retained_version_after, *retained.start());
+    assert_eq!(rows(&before).await?, rows(&table).await?);
+
+    // At the end of seven days the exclusive cutoff equals the repaired observation.
+    let at_boundary = table.vacuum(observed, VacuumMode::Apply).await?;
+    assert_eq!(at_boundary.oldest_retained_version_after, *retained.start());
+    assert_eq!(
+        std::fs::read_to_string(marker)?.parse::<chrono::DateTime<Utc>>()?,
+        observed
+    );
+    assert_eq!(rows(&before).await?, rows(&table).await?);
+    let expired = table
+        .vacuum(observed + Duration::nanoseconds(1), VacuumMode::Apply)
+        .await?;
+    assert_eq!(expired.oldest_retained_version_after, latest);
+    assert!(
+        before
+            .state()
+            .segments
+            .keys()
+            .all(|path| !dir.path().join(path).exists())
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn retention_gives_old_compaction_inputs_the_full_window_after_replacement() -> TestResult {
     use chrono::Duration;
 

@@ -114,7 +114,7 @@ impl TransactionLogStore {
         &self,
         checkpoint: Option<TableState>,
         current_version: u64,
-        retention_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+        mut retention: Option<&mut SnapshotRetention<'_>>,
         mut observe: F,
     ) -> Result<(TableState, Option<u64>), CommitError>
     where
@@ -146,19 +146,21 @@ impl TransactionLogStore {
         };
         let mut persisted_segment_layouts = Vec::new();
         let mut first_unknown_action_version = None;
-        let mut first_retained = None;
-        let mut prefetched = None;
         for v in (base_version + 1)..=current_version {
-            let cutoff = retention_cutoff.filter(|_| first_retained.is_none());
-            let (commit, has_unknown_action, retained) = self
-                .read_commit_for_replay(v, current_version, cutoff, &mut prefetched)
-                .await?;
-            first_retained = first_retained.or(retained);
+            let (commit, has_unknown_action) = self.load_commit_with_unknown_action_flag(v).await?;
+            if let Some(window) = retention.as_deref_mut() {
+                window.observe(self, &commit).await?;
+            }
             if has_unknown_action {
                 first_unknown_action_version.get_or_insert(v);
             }
 
-            observe(&commit, &segments, table_coverage.as_ref(), first_retained);
+            observe(
+                &commit,
+                &segments,
+                table_coverage.as_ref(),
+                retention.as_ref().and_then(|r| r.first_retained),
+            );
             let mut has_deletion_vector = false;
             let mut commit_has_subsecond_coverage = false;
             for action in commit.actions {
@@ -552,8 +554,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retention_replay_reads_a_legacy_successor_once_and_keeps_its_unknown_action_flag()
-    -> TestResult {
+    async fn retention_replay_reports_unknown_actions_after_a_missing_observation() -> TestResult {
         let (dir, store) = create_test_log_store();
         store
             .commit_with_expected_version(0, vec![LogAction::UpdateTableMeta(sample_table_meta())])
@@ -567,14 +568,12 @@ mod tests {
         std::fs::write(&successor, serde_json::to_vec(&json)?)?;
 
         let cutoff = chrono::Utc::now() + chrono::Duration::days(1);
+        let mut unobserved = Vec::new();
+        let mut retention = SnapshotRetention::new(cutoff, 1, Some(&mut unobserved));
         let (state, unknown) = store
-            .replay_commits(None, 3, Some(cutoff), |commit, _, _, _| {
-                if commit.version == 2 {
-                    // Any second read of the prefetched successor must now fail.
-                    std::fs::remove_file(&successor).unwrap();
-                }
-            })
+            .replay_commits(None, 3, Some(&mut retention), |_, _, _, _| {})
             .await?;
+        assert_eq!(unobserved, [2]);
         assert_eq!(state.version, 3);
         assert_eq!(unknown, Some(3));
         Ok(())

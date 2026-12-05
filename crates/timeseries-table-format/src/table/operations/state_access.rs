@@ -7,7 +7,9 @@ use snafu::{ResultExt, Snafu};
 
 use crate::{
     table::{TableError, TimeSeriesTable},
-    transaction_log::{CommitError, CommitHistoryEntry, IndexSpec, TableKind, TableState},
+    transaction_log::{
+        CommitError, CommitHistoryEntry, IndexSpec, SnapshotRetention, TableKind, TableState,
+    },
 };
 
 /// Errors owned by table state reads and refreshes.
@@ -91,14 +93,12 @@ impl TimeSeriesTable {
         let latest = self.state.version;
         let retained = self.ensure_snapshot_retained().await?;
         let result: Result<_, CommitError> = async {
-            let mut prefetched = None;
+            let mut window = SnapshotRetention::new(cutoff, retained, None);
             for version in 1..=latest {
-                let (_, _, first) = self
-                    .log
-                    .read_commit_for_replay(version, latest, Some(cutoff), &mut prefetched)
-                    .await?;
-                if let Some(first) = first {
-                    return Ok(first.max(retained)..=latest);
+                let commit = self.log.load_commit(version).await?;
+                window.observe(&self.log, &commit).await?;
+                if let Some(first) = window.first_retained {
+                    return Ok(first..=latest);
                 }
             }
             Ok(latest..=latest)
