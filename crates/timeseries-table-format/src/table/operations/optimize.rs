@@ -744,9 +744,9 @@ mod tests {
         },
         storage::{StorageError, TableLocation, layout},
         table::test_util::{
-            CapturedSpan, TraceCapture, append_parquet_fixture, make_int32_entity_table_meta,
-            make_table_meta_with_unit, utc_datetime, write_arrow_parquet_with_unit,
-            write_int32_entity_parquet,
+            CapturedSpan, TestResult, TraceCapture, append_parquet_fixture,
+            make_int32_entity_table_meta, make_table_meta_with_unit, set_commit_timestamp,
+            utc_datetime, write_arrow_parquet_with_unit, write_int32_entity_parquet,
         },
         transaction_log::TableKind,
     };
@@ -1401,6 +1401,73 @@ mod tests {
             optimization_objects(temp.path()).expect("optimization objects"),
             objects_before
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vacuum_during_mixed_split_reports_the_winning_version() -> TestResult {
+        let temp = TempDir::new()?;
+        let root = temp.path();
+        let mut stale = TimeSeriesTable::create(
+            TableLocation::local(root),
+            make_table_meta_with_unit(LogicalTimestampUnit::Millis),
+        )
+        .await?;
+        append_mixed_source(&mut stale, root, "data/first.parquet", 0).await?;
+        let second = append_mixed_source(&mut stale, root, "data/second.parquet", 120_000).await?;
+        let second = root.join(second);
+        std::fs::File::options()
+            .write(true)
+            .open(&second)?
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+
+        let base = stale.state().version;
+        let mut winner = stale.clone();
+        let mut expected_files = optimization_objects(root)?;
+        let mut pause =
+            crate::storage::pause_write_new_after_create(root.join(SEGMENT_COVERAGE_DIR));
+        let mut split = Box::pin(stale.optimize());
+        tokio::select! {
+            () = pause.wait_until_paused() => {},
+            result = &mut split => panic!("finished before staging the first split: {result:?}"),
+        }
+        let report = winner.optimize().await?;
+        assert_eq!(report.candidate_source_segments, 2);
+        assert_eq!(report.committed_version, base + 1);
+        for version in 1..=report.committed_version {
+            set_commit_timestamp(root, version, chrono::DateTime::UNIX_EPOCH)?;
+        }
+        let vacuum = winner
+            .vacuum(utc_datetime(2001, 1, 1, 0, 0, 0), crate::VacuumMode::Apply)
+            .await?;
+        assert_eq!(
+            vacuum.oldest_retained_version_after,
+            report.committed_version
+        );
+        assert!(!second.try_exists()?);
+
+        pause.release();
+        let error = split
+            .await
+            .expect_err("the second mixed source has expired");
+        match error {
+            TableError::Optimize {
+                source:
+                    OptimizeError::Commit {
+                        source:
+                            CommitError::Conflict {
+                                expected, found, ..
+                            },
+                    },
+            } => assert_eq!((expected, found), (base, report.committed_version)),
+            other => panic!("expected version conflict: {other}"),
+        }
+        assert_eq!(stale.state().version, base);
+        for segment in winner.state().segments.values() {
+            expected_files.insert(root.join(&segment.path));
+            expected_files.insert(root.join(segment.coverage_path.as_ref().unwrap()));
+        }
+        assert_eq!(optimization_objects(root)?, expected_files);
         Ok(())
     }
 
