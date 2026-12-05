@@ -104,3 +104,32 @@ def test_python_protocol_distinguishes_reads_and_writes_before_input_inspection(
         ttf.TimeSeriesTable.open(str(root))
     assert type(open_error.value) is ttf.TimeseriesTableError
     assert getattr(open_error.value, "table_root", None) == str(root)
+
+
+@pytest.mark.parametrize(
+    ("reader_features", "writer_features"),
+    [
+        pytest.param([], ["deletion_vectors"], id="missing-reader-feature"),
+        pytest.param(["deletion_vectors"], [], id="missing-writer-feature"),
+    ],
+)
+def test_open_requires_both_deletion_vector_features(
+    tmp_path, reader_features, writer_features
+):
+    root = tmp_path / "table"
+    table = ttf.TimeSeriesTable.create(
+        table_root=str(root),
+        index_column="tick",
+        index_type="int64",
+        index_granularity=1,
+    )
+    rows = pa.table({"tick": [0, 1]})
+    table.append(rows)
+    table.append(rows.slice(0, 1), on_existing="keep_new")
+    _set_protocol_features(root, reader=reader_features, writer=writer_features)
+
+    with pytest.raises(
+        ttf.TimeseriesTableError,
+        match="deletion vectors require reader and writer feature deletion_vectors",
+    ):
+        ttf.TimeSeriesTable.open(str(root))
