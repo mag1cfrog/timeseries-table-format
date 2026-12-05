@@ -522,7 +522,11 @@ impl TransactionLogStore {
         self.check_current_version(expected).await?;
 
         self.record_missing_publication_time(expected, &commit_lock)
-            .await?;
+            .await
+            .inspect_err(|_| {
+                span.record("failure_stage", "publication_time_repair");
+                span.record("outcome", "failed");
+            })?;
 
         if expected == 0 {
             // Creating version 1 must not adopt a previous table's checkpoint on reopen.
@@ -546,7 +550,11 @@ impl TransactionLogStore {
             &storage::layout::publication_time_rel_path(version),
         )
         .await
-        .map_err(|source| CommitError::Storage { source })?;
+        .map_err(|source| {
+            span.record("failure_stage", "stale_publication_time_cleanup");
+            span.record("outcome", "failed");
+            CommitError::Storage { source }
+        })?;
         let cleanup =
             match storage::regular_file_metadata(self.location.as_ref(), &commit_rel).await {
                 Ok(_) => storage::remove_file(self.location.as_ref(), &commit_rel).await,
@@ -1004,7 +1012,21 @@ mod tests {
         assert_capture_excludes(&capture, &[&dir.path().display().to_string()]);
 
         storage::inject_atomic_write_failure(marker.clone());
-        assert!(store.commit_with_expected_version(2, vec![]).await.is_err());
+        let capture = TraceCapture::default();
+        assert!(matches!(
+            capture
+                .run(store.commit_with_expected_version(2, vec![]))
+                .await,
+            Err(CommitError::Storage { .. })
+        ));
+        assert_commit_span(
+            &capture,
+            &[
+                ("failure_stage", Some("publication_time_repair")),
+                ("outcome", Some("failed")),
+            ],
+        );
+        assert_capture_excludes(&capture, &[&dir.path().display().to_string()]);
         assert_eq!(store.load_current_version().await?, 2);
         assert!(!dir.path().join(layout::commit_rel_path(3)).exists());
         let before_retry = Utc::now();
@@ -1012,6 +1034,36 @@ mod tests {
         let observed = store.publication_time(2).await?.unwrap();
         assert!((before_retry..=Utc::now()).contains(&observed));
         assert!(store.publication_time(3).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_publication_time_cleanup_failure_is_traced_before_commit() -> TestResult {
+        let (dir, store) = create_test_log_store();
+        store.commit_with_expected_version(0, vec![]).await?;
+        let marker = dir.path().join(layout::publication_time_rel_path(2));
+        std::fs::write(&marker, b"stale")?;
+        storage::inject_cleanup_failure(marker.clone());
+        let capture = TraceCapture::default();
+        assert!(matches!(
+            capture
+                .run(store.commit_with_expected_version(1, vec![]))
+                .await,
+            Err(CommitError::Storage { .. })
+        ));
+        assert_commit_span(
+            &capture,
+            &[
+                ("failure_stage", Some("stale_publication_time_cleanup")),
+                ("outcome", Some("failed")),
+            ],
+        );
+        assert_capture_excludes(&capture, &[&dir.path().display().to_string()]);
+        assert_eq!(store.load_current_version().await?, 1);
+        assert!(!dir.path().join(layout::commit_rel_path(2)).exists());
+        assert_eq!(std::fs::read(&marker)?, b"stale");
+        assert_eq!(store.commit_with_expected_version(1, vec![]).await?, 2);
+        assert!(store.publication_time(2).await?.is_some());
         Ok(())
     }
 
