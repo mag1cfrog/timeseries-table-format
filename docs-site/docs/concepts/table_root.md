@@ -38,9 +38,13 @@ paths, including symlinks.
 
 ## Files vacuum can remove
 
-Vacuum scans regular files under `data/` and `_coverage/`. A file is eligible for removal
-when its path matches one of the following patterns, its modification time is before the
-cutoff, and no retained snapshot uses it.
+Vacuum starts its scans at `data/` and `_coverage/`, following either path if it is a symlink.
+During each scan it skips symlink entries. For example, if `data/_managed/append` links to
+a directory outside the table, vacuum leaves the old Parquet files there after compaction
+and omits them from its report.
+
+A regular file found by either scan is eligible for removal when its path matches one of the
+following patterns, its modification time is before the cutoff, and no retained snapshot uses it.
 
 | Table-relative path | Contents |
 | --- | --- |
