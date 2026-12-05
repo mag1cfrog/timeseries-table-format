@@ -6,6 +6,14 @@ Rust library, CLI, and Python releases.
 
 ## Unreleased
 
+- Applying vacuum now permanently expires snapshots outside the retention window,
+  even when it deletes no files. Before resuming a scheduled apply job after
+  upgrading, run a dry-run with its existing cutoff. Check
+  `oldest_retained_version_after` for the earliest snapshot that will remain
+  readable. The default retention window is seven days.
+- Rust callers that construct `VacuumReport` directly must supply
+  `oldest_retained_version_before` and `oldest_retained_version_after`.
+  Add `..` to exhaustive struct patterns if you do not need these fields.
 - Rust callers that construct `SegmentMeta` directly must set `deletion_vector: None`
   for a segment with no hidden rows. Use `..` in struct patterns to ignore the new field.
   Existing table logs with no deletion vector remain readable.
