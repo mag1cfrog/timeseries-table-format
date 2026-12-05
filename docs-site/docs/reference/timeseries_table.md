@@ -245,10 +245,15 @@ read their original files.
 An interrupted append can leave an incomplete Parquet file under `data/_managed/append/` without
 adding it to the transaction log. An interrupted entity rewrite can leave files under
 `data/_staged/entity-rewrite/`. `TimeSeriesTable.vacuum(older_than=None, *, apply=False)` finds expired
-files in these reserved directories. Vacuum protects the snapshot immediately before
-the first commit at or after the cutoff and all later snapshots. If all commits are older, it
-protects the latest snapshot. A replaced Parquet file or coverage sidecar can appear as
-`removable` once its last snapshot falls outside this range.
+files in these reserved directories. Vacuum always keeps the latest snapshot. For a commit
+published at or after the cutoff, it also keeps the preceding snapshot and all later snapshots.
+A replaced Parquet file or coverage sidecar can appear as `removable` once its last snapshot
+falls outside this range.
+
+If an older or interrupted writer left the latest version without a `.published` timestamp,
+repeated calls to `table.vacuum()` keep the preceding snapshot even if every commit in history
+looks old. The first `table.vacuum(apply=True)` records when vacuum observed the latest version.
+The preceding snapshot's retention window starts at that time. See [Snapshot retention](../concepts/table_root.md#snapshot-retention).
 
 Call `table.vacuum()` to preview candidates using the default seven-day retention window.
 To choose an explicit cutoff, pass a timezone-aware timestamp:
