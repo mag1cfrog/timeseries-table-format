@@ -551,17 +551,12 @@ async fn mixed_source_coverage(
             "Mixed source coverage must contain at least two identities",
         ));
     }
-    for (identity, coverage) in committed_coverage.iter() {
+    for (identity, _) in committed_coverage.iter() {
         if identity.components().len() != index.entity_columns.len() {
             return Err(invalid_input(format!(
                 "source identity {identity:?} has {} components, expected {}",
                 identity.components().len(),
                 index.entity_columns.len()
-            )));
-        }
-        if coverage.is_empty() && source.deletion_vector.is_none() {
-            return Err(invalid_input(format!(
-                "source identity {identity:?} has no covered ordered-index interval"
             )));
         }
     }
@@ -1913,7 +1908,7 @@ mod tests {
             MissingColumnPolicy::Reject,
         )
         .await
-        .expect_err("identity without a covered index interval must fail");
+        .expect_err("sidecar missing intervals present in the Parquet rows must fail");
         assert!(matches!(error, EntityRewriteError::InvalidInput { .. }));
         assert_nothing_staged(&fixture);
         Ok(())
