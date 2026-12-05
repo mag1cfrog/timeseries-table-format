@@ -8,7 +8,7 @@ mod shell;
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,17 +35,15 @@ use timeseries_table_format::{
     },
     transaction_log::log_store::validate_commit_metadata_size,
 };
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::{
     error::{
-        AppendSegmentSnafu, CliError, CliResult, CreateTableSnafu,
+        AppendSegmentSnafu, CliError, CliResult, CompactTableSnafu, CreateTableSnafu,
         InvalidTimeIndexGranularitySnafu, OpenTableSnafu, OptimizeTableSnafu, ReadHistorySnafu,
         ReadParquetSourceSnafu, StorageSnafu, VacuumTableSnafu, WriteHistorySnafu,
     },
-    query::{
-        QueryOpts, page_output, preview_message, print_query_result, render_preview,
-        write_query_summary,
-    },
+    query::{QueryOpts, print_query_result},
     shell::cmd_shell,
 };
 
@@ -192,7 +190,17 @@ enum Command {
         options: HistoryOptions,
     },
 
-    /// Rewrite segments with hidden rows and split mixed-entity segments
+    /// Merge small files per entity, or table-wide when there are no entity columns
+    Compact {
+        #[arg(long)]
+        table: PathBuf,
+
+        /// Target combined input size in bytes (default 1 GiB)
+        #[arg(long)]
+        target_file_size_bytes: Option<NonZeroU64>,
+    },
+
+    /// Remove masked rows, split mixed segments and compact files per entity
     Optimize {
         #[arg(long)]
         table: PathBuf,
@@ -233,6 +241,9 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         max_rows: usize,
 
+        /// Replace this file once the export completes. Retrying the same path
+        /// cleans up interrupted exports that can be listed, locked, and removed.
+        /// On Unix the exported file is owner-only.
         #[arg(long)]
         output: Option<PathBuf>,
 
@@ -293,9 +304,19 @@ fn parse_integer_index_granularity(spec: &str, index_type: IndexTypeArg) -> CliR
         })
 }
 
+fn parse_table_root(path: &Path) -> CliResult<TableLocation> {
+    match path.to_string_lossy() {
+        std::borrow::Cow::Borrowed(text) => TableLocation::parse(text).context(StorageSnafu),
+        std::borrow::Cow::Owned(text) => {
+            // Validate the scheme using text, then open the original filesystem path.
+            TableLocation::parse(&text).context(StorageSnafu)?;
+            Ok(TableLocation::local(path))
+        }
+    }
+}
+
 async fn create_table(table_root: &Path, meta: TableMeta) -> CliResult<()> {
-    let location =
-        TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(table_root)?;
 
     TimeSeriesTable::create(location, meta)
         .await
@@ -416,7 +437,7 @@ enum AppendStatus {
 }
 
 impl AppendStatus {
-    fn print(&self, appended_label: &str, elapsed: Option<Duration>) {
+    async fn print(&self, appended_label: &str, elapsed: Option<Duration>) -> CliResult<()> {
         let message = match self {
             Self::Appended { version } => format!("{appended_label} table version: {version}"),
             Self::KeepExisting {
@@ -427,11 +448,11 @@ impl AppendStatus {
                 "Table version: {version} (rows_appended: {rows_appended}, rows_skipped: {rows_skipped})"
             ),
         };
-        if let Some(elapsed) = elapsed {
-            println!("{message} (elapsed_ms: {})", elapsed.as_millis());
-        } else {
-            println!("{message}");
-        }
+        let line = match elapsed {
+            Some(elapsed) => format!("{message} (elapsed_ms: {})\n", elapsed.as_millis()),
+            None => format!("{message}\n"),
+        };
+        write_output(tokio::io::stdout(), &line).await
     }
 }
 
@@ -482,17 +503,27 @@ async fn cmd_append(
     timing: bool,
 ) -> CliResult<()> {
     let start = Instant::now();
-    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(table)?;
     let mut t = open_table(location, table).await?;
     let status = append_parquet_file(&mut t, table, parquet, options).await?;
-    status.print("Appended", timing.then(|| start.elapsed()));
+    status
+        .print("Appended", timing.then(|| start.elapsed()))
+        .await?;
     Ok(())
 }
 
 async fn cmd_history(table: &Path, limit: Option<usize>) -> CliResult<()> {
-    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(table)?;
     let handle = open_table(location, table).await?;
     print_commit_history(&handle, table, limit).await
+}
+
+async fn write_output(mut stream: impl AsyncWrite + Unpin, text: &str) -> CliResult<()> {
+    stream
+        .write_all(text.as_bytes())
+        .await
+        .context(error::WriteOutputSnafu)?;
+    stream.flush().await.context(error::WriteOutputSnafu)
 }
 
 async fn print_commit_history(
@@ -503,14 +534,17 @@ async fn print_commit_history(
     let entries = table.history(limit).await.context(ReadHistorySnafu {
         table: table_root.display().to_string(),
     })?;
-    let mut output = io::stdout().lock();
+    let mut output = tokio::io::BufWriter::new(tokio::io::stdout());
+    let mut row = Vec::new();
     for entry in entries {
-        serde_json::to_writer(&mut output, &entry)
+        row.clear();
+        serde_json::to_writer(&mut row, &entry)
             .map_err(io::Error::from)
             .context(WriteHistorySnafu)?;
-        output.write_all(b"\n").context(WriteHistorySnafu)?;
+        row.push(b'\n');
+        output.write_all(&row).await.context(WriteHistorySnafu)?;
     }
-    output.flush().context(WriteHistorySnafu)
+    output.flush().await.context(WriteHistorySnafu)
 }
 
 fn print_optimize_report(report: &OptimizeReport) {
@@ -537,8 +571,32 @@ fn print_optimize_report(report: &OptimizeReport) {
     println!("no_op: {}", report.no_op);
 }
 
+async fn cmd_compact(table: &Path, target_file_size_bytes: Option<NonZeroU64>) -> CliResult<()> {
+    let location = parse_table_root(table)?;
+    let mut handle = open_table(location, table).await?;
+    let report = match target_file_size_bytes {
+        Some(bytes) => handle.compact_with_target_size(bytes).await,
+        None => handle.compact().await,
+    }
+    .context(CompactTableSnafu {
+        table: table.display().to_string(),
+    })?;
+    println!("starting_version: {}", report.starting_version);
+    println!("committed_version: {}", report.committed_version);
+    println!(
+        "source_segments_replaced: {}",
+        report.source_segments_replaced
+    );
+    println!(
+        "replacement_segments_written: {}",
+        report.replacement_segments_written
+    );
+    println!("no_op: {}", report.no_op);
+    Ok(())
+}
+
 async fn cmd_optimize(table: &Path) -> CliResult<()> {
-    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(table)?;
     let mut table_handle = open_table(location, table).await?;
     let report = table_handle.optimize().await.context(OptimizeTableSnafu {
         table: table.display().to_string(),
@@ -579,7 +637,7 @@ fn print_vacuum_report(report: &VacuumReport) {
 }
 
 async fn cmd_vacuum(table: &Path, older_than: DateTime<FixedOffset>, apply: bool) -> CliResult<()> {
-    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(table)?;
     let table_handle = open_table(location, table).await?;
     let mode = if apply {
         VacuumMode::Apply
@@ -619,19 +677,8 @@ async fn cmd_query_with_engine(
         eprintln!("Registered table as '{}' (quoted: {quoted})", name);
     }
 
-    let res = session.run_query(&sql, &opts).await?;
-    if pager {
-        if let Some(rendered) = render_preview(&res, &opts) {
-            page_output(&rendered)?;
-        }
-        if let Some(message) = preview_message(&res, &opts) {
-            println!("{message}");
-        }
-        write_query_summary(&res, &opts, &mut std::io::stdout())?;
-    } else {
-        print_query_result(&res, &opts)?;
-    }
-    Ok(())
+    let result = session.run_query(&sql, &opts).await?;
+    print_query_result(&result, &opts, pager).await
 }
 
 async fn cmd_query(args: QueryArgs) -> CliResult<()> {
@@ -679,6 +726,11 @@ async fn run() -> CliResult<()> {
         } => cmd_append(&table, &parquet, options, timing).await,
 
         Command::History { table, options } => cmd_history(&table, options.limit).await,
+
+        Command::Compact {
+            table,
+            target_file_size_bytes,
+        } => cmd_compact(&table, target_file_size_bytes).await,
 
         Command::Optimize { table } => cmd_optimize(&table).await,
 

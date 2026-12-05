@@ -3,16 +3,18 @@
 //! This module is the canonical home for the user-facing [`TimeSeriesTable`]
 //! API.
 
+pub mod compaction;
 mod error;
 mod operations;
 
+pub use compaction::CompactError;
 pub use operations::append;
 pub use operations::{
     AddColumnsError, AppendCommitReport, AppendError, AppendReport, AppendWriter,
-    AppendWriterOptions, CoverageQueryError, CreateTableError, ExistingRowPolicy,
-    KeepExistingAppendReport, OpenTableError, OptimizeError, OptimizeReport, ScanError,
-    TableStateAccessError, UpdateKey, UpdateKeyValue, UpdateKeyViolation, UpdatePreparationError,
-    UpdateRewriteError, UpdateRowsError, UpdateRowsReport, VacuumArtifact,
+    AppendWriterOptions, CheckpointError, CompactReport, CoverageQueryError, CreateTableError,
+    ExistingRowPolicy, KeepExistingAppendReport, OpenTableError, OptimizeError, OptimizeReport,
+    ScanError, TableStateAccessError, UpdateKey, UpdateKeyValue, UpdateKeyViolation,
+    UpdatePreparationError, UpdateRewriteError, UpdateRowsError, UpdateRowsReport, VacuumArtifact,
     VacuumArtifactDisposition, VacuumArtifactReason, VacuumError, VacuumMode, VacuumReport,
 };
 

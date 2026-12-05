@@ -941,6 +941,37 @@ fn total_rows(batches: &[RecordBatch]) -> usize {
 }
 
 #[tokio::test]
+async fn scans_current_directory_table_with_empty_or_dot_root() -> TestResult {
+    const CHILD: &str = "TTF_TEST_SCAN_CURRENT_DIRECTORY";
+    let expected = make_append_batch(&[(0, "ACME", 42.0)])?;
+    if std::env::var_os(CHILD).is_none() {
+        let tmp = TempDir::new()?;
+        let mut table = create_table(&tmp, false).await?;
+        table.append(expected).await?;
+        // Isolate the working directory from other tests running in this process.
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", std::thread::current().name().expect("test name")])
+            .env(CHILD, "1")
+            .current_dir(tmp.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+
+    for root in [".", ""] {
+        let table = TimeSeriesTable::open(TableLocation::local(root)).await?;
+        let ctx = SessionContext::new();
+        register_provider(&ctx, Arc::new(table))?;
+        let batches = collect_batches(&ctx, "SELECT * FROM t").await?;
+        assert_eq!(
+            arrow::compute::concat_batches(&expected.schema(), &batches)?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn scans_preserve_special_characters_in_table_paths() -> TestResult {
     let tmp = TempDir::new()?;
     for name in ["RUNNER~1", "literal%7E", "with space", "with#hash"] {
@@ -955,6 +986,33 @@ async fn scans_preserve_special_characters_in_table_paths() -> TestResult {
         let actual = arrow::compute::concat_batches(&expected.schema(), &batches)?;
         assert_eq!(actual, expected, "table path: {name}");
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scans_distinguish_non_utf8_roots_in_the_same_session() -> TestResult {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let tmp = TempDir::new()?;
+    let ctx = SessionContext::new();
+    let rows = [(0, "A", 1.0), (1, "B", 2.0)];
+    for (alias, name, row) in [("a", b"t-\xfe", rows[0]), ("b", b"t-\xff", rows[1])] {
+        let location = TableLocation::local(tmp.path().join(OsStr::from_bytes(name)));
+        let mut table = TimeSeriesTable::create(location, make_table_meta(false)?).await?;
+        table.append(make_append_batch(&[row])?).await?;
+        ctx.register_table(alias, Arc::new(TsTableProvider::try_new(Arc::new(table))?))?;
+    }
+    let batches = collect_batches(
+        &ctx,
+        "SELECT * FROM a UNION ALL SELECT * FROM b ORDER BY ts",
+    )
+    .await?;
+    let expected = make_append_batch(&rows)?;
+    assert_eq!(
+        arrow::compute::concat_batches(&expected.schema(), &batches)?,
+        expected
+    );
     Ok(())
 }
 

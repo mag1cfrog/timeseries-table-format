@@ -346,9 +346,9 @@ async fn retained_paths(
     table: &TimeSeriesTable,
 ) -> Result<(u64, HashMap<String, u64>), VacuumError> {
     let mut paths = HashMap::new();
-    let state = table
+    let (state, _) = table
         .log
-        .replay_table_state(|version, action| match action {
+        .replay_full_history(|version, action| match action {
             LogAction::AddSegment(segment) => {
                 paths.entry(segment.path.clone()).or_insert(version);
                 if let Some(vector) = &segment.deletion_vector {
@@ -754,6 +754,8 @@ mod tests {
             }],
         )
         .await?;
+
+        table.write_checkpoint().await?;
 
         let invalid_orphan = "data/_managed/append/00000000-0000-0000-0000-000000000001.parquet";
         let valid_orphan =

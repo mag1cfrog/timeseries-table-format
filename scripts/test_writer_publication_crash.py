@@ -278,11 +278,12 @@ def verify(args, directory, stage, mode):
         "unpublished_next_log_bytes": occupied.stat().st_size
         if occupied.exists()
         else None,
-        "current_tmp_exists": (log / "CURRENT.tmp").exists(),
+        "current_tmp_exists": (log / "WRITE_LOCK.pending.tmp").exists(),
     }
     try:
         events, _ = run(args.binary, root, "resume", "--commits", 1)
         assert events[0]["resume_from"] == rows[-1]["trade_id"] + 1
+        assert not (log / "WRITE_LOCK.pending.tmp").exists(), "retry left publication debris"
         recovered = verify_remote(root)
         assert recovered["version"] == version + 1
         assert recovered["rows"] == len(rows) + 50

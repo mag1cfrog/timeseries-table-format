@@ -71,6 +71,16 @@ pub enum CliError {
         source: Box<TableError>,
     },
 
+    #[snafu(display("Compaction failed for table {table}: {source}"))]
+    CompactTable {
+        table: String,
+        #[snafu(source(from(TableError, Box::new)), backtrace)]
+        source: Box<TableError>,
+    },
+
+    #[snafu(display("Failed to write output: {source}"))]
+    WriteOutput { source: std::io::Error },
+
     #[snafu(display("Failed to write commit history: {source}"))]
     WriteHistory { source: std::io::Error },
 

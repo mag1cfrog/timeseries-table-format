@@ -17,6 +17,7 @@ DataFusion SQL. Query results are returned as `pyarrow.Table` objects.
 - One visible row per entity and index interval. Appends reject stored keys by default. Use
   `on_existing="keep_existing"` for retries or `on_existing="keep_new"` to accept incoming revisions.
 - Local table roots with managed metadata and table-relative Parquet segment paths
+- Small-file compaction through `table.compact()`, including on tables without entity columns
 - Dry-run and apply vacuum modes for expired unreferenced table-managed files
 - DataFusion SQL over managed tables and standalone Parquet data
 - Materialized and streaming Arrow result APIs
@@ -24,7 +25,7 @@ DataFusion SQL. Query results are returned as `pyarrow.Table` objects.
 - Atomic keyed value updates through `table.update_rows(source, columns=..., expected_version=...)`
 
 The current release supports local filesystems only. It does not yet support
-object storage, small-file compaction, column dropping/renaming, automatic schema merging, row insertion/deletion through updates, merges,
+object storage, column dropping/renaming, automatic schema merging, row insertion/deletion through updates, merges,
 or time-travel queries.
 
 `add_columns` adds new nullable top-level fields after the first successful append establishes

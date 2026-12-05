@@ -2,6 +2,7 @@
 
 mod add_columns;
 pub mod append;
+mod compact;
 mod coverage;
 mod create;
 mod open;
@@ -13,11 +14,13 @@ pub(crate) mod update_rewrite;
 mod update_rows;
 mod vacuum;
 
+pub use crate::transaction_log::CheckpointError;
 pub use add_columns::AddColumnsError;
 pub use append::{
     AppendCommitReport, AppendReport, AppendWriter, AppendWriterOptions, ExistingRowPolicy,
     KeepExistingAppendReport, error::AppendError,
 };
+pub use compact::CompactReport;
 pub use coverage::CoverageQueryError;
 pub use create::CreateTableError;
 pub use open::OpenTableError;

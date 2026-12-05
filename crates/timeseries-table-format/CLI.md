@@ -50,7 +50,7 @@ tstable append \
   --table ./my_stocks \
   --parquet ./data/aapl_bars.parquet
 
-# 3. Optionally rewrite mixed-entity segments
+# 3. Optionally split mixed-entity files and compact files per entity
 tstable optimize --table ./my_stocks
 
 # 4. Query with SQL
@@ -167,11 +167,28 @@ Versions with no user metadata show `{}`. Older commits that lack an operation n
 
 ---
 
-### `optimize` - Rewrite mixed-entity segments and remove masked rows
+### `compact` - Merge small Parquet files
 
-Explicitly rewrites each mixed-entity source segment into one replacement segment per complete
-entity identity. After a partial `keep_new` replacement, it also rewrites masked segments
-with only their visible rows. This operation is optional; mixed-entity segments remain valid table data.
+`tstable compact --table ./data/my_table` merges small Parquet files for the same entity.
+It skips mixed-entity files. On tables without entity columns, it groups small files across
+the whole table. The default target is 1 GiB of compressed input per output file. Re-encoding
+can change the output size. This example requests 512 MiB.
+
+```bash
+tstable compact --table ./data/my_table --target-file-size-bytes 536870912
+```
+
+The report includes the starting and committed versions, the number of input files replaced,
+the number of replacements written, and `no_op`. A no-op keeps the current table version.
+
+---
+
+### `optimize` - Split mixed segments and compact files per entity
+
+Splits mixed files by complete entity identity, then compacts the resulting files together
+with existing single-entity files. Both steps publish their final files in one commit.
+The compaction target is 1 GiB. Mixed files are valid and can be queried before optimization.
+After a partial `keep_new` replacement, optimize also rewrites masked files with only their visible rows.
 
 ```bash
 tstable optimize --table ./data/my_table
@@ -199,11 +216,10 @@ A successful no-op prints the same fields with `no_op: true`, equal starting and
 versions, and zero counts. It exits successfully and does not create a table version. Failures
 exit nonzero with table and operation context.
 
-Optimization preserves logical rows, schema, and per-entity coverage. It does not combine small
-files or accept a target file size. Replaced source files may remain on disk until a future vacuum
-operation removes unreferenced files.
-
-Optimization may change physical row order.
+The candidate count covers mixed or masked files. The replaced and written counts cover the live files
+removed and the final files added. Optimization preserves logical rows, schema, and per-entity
+coverage. Physical row order may change. Earlier snapshots can still read their original files.
+Use `tstable compact` to choose a different compaction target.
 
 ---
 
@@ -285,13 +301,15 @@ tstable query \
 |------|----------|-------------|
 | `--table` | Yes | Path to the table |
 | `--sql` | Yes | SQL query to execute |
-| `--max-rows` | | Max rows to display (default: **10**, use `0` for unlimited) |
+| `--max-rows` | | Preview up to this many rows (default 10). Use `0` to hide preview rows. |
 | `--format` | | Output format: `csv` (default) or `jsonl` |
-| `--output` | | Write results to a file instead of stdout |
+| `--output` | | Write all result rows to a file. The preview and summary still appear on stdout. |
 | `--explain` | | Show the query execution plan |
 | `--timing` | | Print elapsed time |
 | `--pager` | | Pipe output through `less -S` for horizontal scrolling |
 | `--backend` | | Query backend; currently `data-fusion` only |
+
+An export replaces the destination file after it finishes writing all rows. On Unix, the exported file has owner-only permissions. If an export is interrupted, retry with the same output path to clean up its temporary files. Cleanup requires permission to list the directory and only removes files the CLI can lock and delete.
 
 **Table name in SQL:**  
 The table is registered under its directory name. For `./data/my_table`, use `my_table` in your SQL.
@@ -312,7 +330,7 @@ WHERE counter >= CAST('9223372036854775808' AS BIGINT UNSIGNED)
 **Examples:**
 
 ```bash
-# Show all data (no row limit)
+# Show the total row count without displaying result rows
 tstable query \
   --table ./stocks \
   --sql "SELECT * FROM stocks" \
@@ -475,7 +493,7 @@ initializer is not a library API.
 
 ## Tips
 
-- **Row limit:** By default, only 10 rows are displayed. Use `--max-rows 0` to see everything, or `--output file.csv` to save full results.
+- To export every row without displaying preview rows, combine `--output file.csv` with `--max-rows 0`.
 
 - **Table names with special characters:** If your table directory has spaces or hyphens, quote it in SQL: `SELECT * FROM "my-table"`.
 

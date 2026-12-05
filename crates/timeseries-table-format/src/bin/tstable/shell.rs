@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -14,22 +14,22 @@ use timeseries_table_format::{
         index::{IndexKind, IndexSpec},
         table::TableMeta,
     },
-    storage::TableLocation,
     table::TimeSeriesTable,
 };
-use tokio::runtime::Handle;
+use tokio::{
+    io::{stderr, stdout},
+    runtime::Handle,
+};
 
 use crate::{
     AppendOptions, AppendStatus, BackendArg, HistoryOptions, IndexTypeArg, OnExisting,
     append_parquet_file,
     engine::{Engine, QuerySession},
-    error::{CliError, CliResult, CreateTableSnafu, OpenTableSnafu, StorageSnafu},
+    error::{CliError, CliResult, CreateTableSnafu, OpenTableSnafu},
     make_engine, open_table, parse_commit_metadata_prefix, parse_integer_index_granularity,
-    parse_time_index_granularity, print_commit_history,
-    query::{
-        OutputFormat, QueryOpts, default_table_name, page_output, preview_message,
-        print_query_result, quote_identifier, render_preview, write_query_summary,
-    },
+    parse_table_root, parse_time_index_granularity, print_commit_history,
+    query::{OutputFormat, QueryOpts, default_table_name, print_query_result, quote_identifier},
+    write_output,
 };
 
 type BoxedEngine = Box<dyn Engine<Error = CliError>>;
@@ -80,9 +80,7 @@ struct StatusInfo {
     timestamp: chrono::DateTime<chrono::Local>,
 }
 
-fn print_help() {
-    println!(
-        r#"commands:
+const HELP: &str = r#"commands:
   refresh
   append [--on-existing reject|keep_existing|keep_new] [--commit-metadata JSON] <parquet_path>
   history [--limit N]
@@ -98,15 +96,8 @@ fn print_help() {
   exit | quit
 notes:
   - use `--` to separate flags from SQL (e.g. SQL with leading `--`)
-"#
-    );
-}
 
-fn clear_screen() {
-    // ANSI clear screen + cursor home; best-effort.
-    print!("\x1b[2J\x1b[H");
-    let _ = std::io::stdout().flush();
-}
+"#;
 
 fn use_color() -> bool {
     std::env::var_os("NO_COLOR").is_none() && std::env::var("TERM").ok().as_deref() != Some("dumb")
@@ -241,13 +232,21 @@ fn prompt_line(prompt: &str) -> CliResult<String> {
             message: format!("failed to read input: {e}"),
             path: None,
         })?;
-    Ok(input.trim().to_string())
+    Ok(input.trim_end_matches(['\r', '\n']).to_string())
 }
 
-fn prompt_non_empty(prompt: &str) -> CliResult<String> {
+fn prompt_path(prompt: &str) -> CliResult<PathBuf> {
     loop {
         let input = prompt_line(prompt)?;
         if !input.trim().is_empty() {
+            return Ok(PathBuf::from(input));
+        }
+    }
+}
+
+fn prompt_trimmed_non_empty(prompt: &str) -> CliResult<String> {
+    loop {
+        if let Some(input) = prompt_optional(prompt)? {
             return Ok(input);
         }
     }
@@ -265,9 +264,9 @@ fn prompt_optional(prompt: &str) -> CliResult<Option<String>> {
 
 async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
     println!("table not found; creating new table...");
-    let index_column = prompt_non_empty("index column name: ")?;
+    let index_column = prompt_trimmed_non_empty("index column name: ")?;
     let index_type = loop {
-        let value = prompt_non_empty("index type (timestamp, int64, uint64): ")?;
+        let value = prompt_trimmed_non_empty("index type (timestamp, int64, uint64): ")?;
         match IndexTypeArg::from_str(&value, false) {
             Ok(index_type) => break index_type,
             Err(_) => {
@@ -278,7 +277,7 @@ async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
     let kind = match index_type {
         IndexTypeArg::Timestamp => {
             let index_granularity = loop {
-                let spec = prompt_non_empty(
+                let spec = prompt_trimmed_non_empty(
                     "index granularity (time interval, e.g. 1ns, 1us, 1ms, 1s, 1m, 1h, 1d): ",
                 )?;
                 match parse_time_index_granularity(&spec) {
@@ -294,7 +293,7 @@ async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
         }
         IndexTypeArg::Int64 | IndexTypeArg::UInt64 => {
             let index_granularity = loop {
-                let spec = prompt_non_empty(
+                let spec = prompt_trimmed_non_empty(
                     "index granularity (positive integer in index-value units): ",
                 )?;
                 match parse_integer_index_granularity(&spec, index_type) {
@@ -325,8 +324,7 @@ async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
         kind,
     };
     let meta = TableMeta::new_time_series(index);
-    let location =
-        TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(table_root)?;
     TimeSeriesTable::create(location, meta)
         .await
         .context(CreateTableSnafu {
@@ -395,12 +393,15 @@ async fn append_shell_input(
 
 async fn append_first_segment(table_root: &Path, table: &mut TimeSeriesTable) -> CliResult<()> {
     loop {
-        let input = prompt_non_empty(
+        let input = prompt_line(
             "first segment parquet path (optional: --on-existing MODE, --commit-metadata JSON): ",
         )?;
+        if input.trim().is_empty() {
+            continue;
+        }
         match append_shell_input(table, table_root, &input).await {
             Ok(status) => {
-                status.print("appended", None);
+                status.print("appended", None).await?;
                 break;
             }
             Err(error) => println!("{error}"),
@@ -415,8 +416,7 @@ async fn build_context(
     backend: BackendArg,
 ) -> CliResult<(ShellContext, String)> {
     // Parse location once.
-    let location =
-        TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(&table_root)?;
 
     // Cached mutable table handle for refresh/append.
     let table = open_table(location, table_root.as_path()).await?;
@@ -794,7 +794,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
     }
 
     if trimmed == "help" {
-        print_help();
+        write_output(stdout(), HELP).await?;
         return Ok(CommandResult {
             action: CommandAction::Continue,
             query_result: None,
@@ -802,7 +802,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
     }
 
     if trimmed == "clear" || trimmed == "cls" {
-        clear_screen();
+        write_output(stdout(), "\x1b[2J\x1b[H").await?;
         return Ok(CommandResult {
             action: CommandAction::Continue,
             query_result: None,
@@ -811,8 +811,8 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 
     if trimmed == "alias" {
         match &ctx.alias {
-            Some(name) => println!("alias: {name}"),
-            None => println!("alias: (default)"),
+            Some(name) => write_output(stdout(), &format!("alias: {name}\n")).await?,
+            None => write_output(stdout(), "alias: (default)\n").await?,
         }
         return Ok(CommandResult {
             action: CommandAction::Continue,
@@ -822,7 +822,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 
     if trimmed == "unalias" || trimmed == "alias --clear" {
         ctx.alias = None;
-        println!("alias: (default)");
+        write_output(stdout(), "alias: (default)\n").await?;
         return Ok(CommandResult {
             action: CommandAction::Continue,
             query_result: None,
@@ -832,12 +832,12 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
     if let Some(rest) = trimmed.strip_prefix("alias ") {
         let name = rest.trim();
         if name.is_empty() {
-            println!("alias requires a name");
+            write_output(stdout(), "alias requires a name\n").await?;
         } else if !is_valid_alias(name) {
-            println!("alias must match [A-Za-z_][A-Za-z0-9_]*");
+            write_output(stdout(), "alias must match [A-Za-z_][A-Za-z0-9_]*\n").await?;
         } else {
             ctx.alias = Some(name.to_string());
-            println!("alias: {name}");
+            write_output(stdout(), &format!("alias: {name}\n")).await?;
         }
         return Ok(CommandResult {
             action: CommandAction::Continue,
@@ -847,7 +847,11 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 
     if trimmed == r"\timing" || trimmed == r"\\timing" {
         ctx.timing = !ctx.timing;
-        println!("timing: {}", if ctx.timing { "on" } else { "off" });
+        write_output(
+            stdout(),
+            &format!("timing: {}\n", if ctx.timing { "on" } else { "off" }),
+        )
+        .await?;
         return Ok(CommandResult {
             action: CommandAction::Continue,
             query_result: None,
@@ -856,7 +860,11 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 
     if trimmed == r"\pager" || trimmed == r"\\pager" {
         ctx.pager = !ctx.pager;
-        println!("pager: {}", if ctx.pager { "on" } else { "off" });
+        write_output(
+            stdout(),
+            &format!("pager: {}\n", if ctx.pager { "on" } else { "off" }),
+        )
+        .await?;
         return Ok(CommandResult {
             action: CommandAction::Continue,
             query_result: None,
@@ -877,15 +885,19 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
                     Err(error) => Err(error),
                 };
                 if let Err(error) = result {
-                    println!("{error}");
+                    write_output(stdout(), &format!("{error}\n")).await?;
                 }
                 let elapsed = start.elapsed();
                 set_status(ctx, "history", Some(elapsed));
                 if ctx.timing {
-                    eprintln!("history elapsed_ms: {}", elapsed.as_millis());
+                    write_output(
+                        stderr(),
+                        &format!("history elapsed_ms: {}\n", elapsed.as_millis()),
+                    )
+                    .await?;
                 }
             }
-            Err(error) => print!("{error}"),
+            Err(error) => write_output(stdout(), &format!("{error}")).await?,
         }
         return Ok(CommandResult {
             action: CommandAction::Continue,
@@ -903,18 +915,22 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
         match changed {
             Ok(changed) => {
                 if ctx.timing {
-                    println!(
-                        "refreshed: {} (elapsed_ms: {})",
-                        changed,
-                        start.elapsed().as_millis()
-                    );
+                    write_output(
+                        stdout(),
+                        &format!(
+                            "refreshed: {} (elapsed_ms: {})\n",
+                            changed,
+                            start.elapsed().as_millis()
+                        ),
+                    )
+                    .await?;
                 } else {
-                    println!("refreshed: {changed}");
+                    write_output(stdout(), &format!("refreshed: {changed}\n")).await?;
                 }
 
                 ctx.refresh_query_session_if_changed(changed).await?;
             }
-            Err(e) => println!("{e}"),
+            Err(e) => write_output(stdout(), &format!("{e}\n")).await?,
         }
 
         set_status(ctx, "refresh", Some(start.elapsed()));
@@ -926,13 +942,15 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 
     if let Some(rest) = trimmed.strip_prefix("append ") {
         let start = Instant::now();
-        match append_shell_input(&mut ctx.table, &ctx.table_root, rest).await {
+        match append_shell_input(&mut ctx.table, &ctx.table_root, rest.trim()).await {
             Ok(status) => {
-                status.print("appended", ctx.timing.then(|| start.elapsed()));
+                status
+                    .print("appended", ctx.timing.then(|| start.elapsed()))
+                    .await?;
                 ctx.session = ctx.engine.prepare_session_from_table(&ctx.table).await?;
             }
 
-            Err(error) => println!("{error}"),
+            Err(error) => write_output(stdout(), &format!("{error}\n")).await?,
         }
 
         set_status(ctx, "append", Some(start.elapsed()));
@@ -944,7 +962,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 
     if let Some(rest) = trimmed.strip_prefix("query") {
         if !rest.is_empty() && !rest.starts_with(' ') {
-            println!("unknown command. type 'help'.");
+            write_output(stdout(), "unknown command. type 'help'.\n").await?;
             return Ok(CommandResult {
                 action: CommandAction::Continue,
                 query_result: None,
@@ -955,7 +973,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
         let (sql, opts) = match parse_sql_command(rest, 10, ctx.timing, true) {
             Ok(res) => res,
             Err(e) => {
-                println!("{e}");
+                write_output(stdout(), &format!("{e}\n")).await?;
                 return Ok(CommandResult {
                     action: CommandAction::Continue,
                     query_result: None,
@@ -972,13 +990,17 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
             }
 
             Err(e) => {
-                println!(
-                    "{}",
-                    CliError::OpenTable {
-                        table: ctx.table_root.display().to_string(),
-                        source: Box::new(e),
-                    }
-                );
+                write_output(
+                    stdout(),
+                    &format!(
+                        "{}\n",
+                        CliError::OpenTable {
+                            table: ctx.table_root.display().to_string(),
+                            source: Box::new(e),
+                        }
+                    ),
+                )
+                .await?;
                 return Ok(CommandResult {
                     action: CommandAction::Continue,
                     query_result: None,
@@ -1005,21 +1027,11 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 
         let res = match run_result {
             Ok(res) => {
-                if ctx.pager {
-                    if let Some(rendered) = render_preview(&res, &opts) {
-                        let _ = page_output(&rendered);
-                    }
-                    if let Some(message) = preview_message(&res, &opts) {
-                        println!("{message}");
-                    }
-                    let _ = write_query_summary(&res, &opts, &mut std::io::stdout());
-                } else {
-                    let _ = print_query_result(&res, &opts);
-                }
+                let _ = print_query_result(&res, &opts, ctx.pager).await;
                 Some(res)
             }
             Err(e) => {
-                println!("{e}");
+                write_output(stdout(), &format!("{e}\n")).await?;
                 None
             }
         };
@@ -1031,7 +1043,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 
     if let Some(rest) = trimmed.strip_prefix("explain") {
         if !rest.is_empty() && !rest.starts_with(' ') {
-            println!("unknown command. type 'help'.");
+            write_output(stdout(), "unknown command. type 'help'.\n").await?;
             return Ok(CommandResult {
                 action: CommandAction::Continue,
                 query_result: None,
@@ -1042,7 +1054,7 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
         let (sql, mut opts) = match parse_sql_command(rest, 1000, ctx.timing, false) {
             Ok(res) => res,
             Err(e) => {
-                println!("{e}");
+                write_output(stdout(), &format!("{e}\n")).await?;
                 return Ok(CommandResult {
                     action: CommandAction::Continue,
                     query_result: None,
@@ -1058,13 +1070,17 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
                 changed
             }
             Err(e) => {
-                println!(
-                    "{}",
-                    CliError::OpenTable {
-                        table: ctx.table_root.display().to_string(),
-                        source: Box::new(e),
-                    }
-                );
+                write_output(
+                    stdout(),
+                    &format!(
+                        "{}\n",
+                        CliError::OpenTable {
+                            table: ctx.table_root.display().to_string(),
+                            source: Box::new(e),
+                        }
+                    ),
+                )
+                .await?;
                 return Ok(CommandResult {
                     action: CommandAction::Continue,
                     query_result: None,
@@ -1095,21 +1111,11 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
 
         let res = match run_result {
             Ok(res) => {
-                if ctx.pager {
-                    if let Some(rendered) = render_preview(&res, &opts) {
-                        let _ = page_output(&rendered);
-                    }
-                    if let Some(message) = preview_message(&res, &opts) {
-                        println!("{message}");
-                    }
-                    let _ = write_query_summary(&res, &opts, &mut std::io::stdout());
-                } else {
-                    let _ = print_query_result(&res, &opts);
-                }
+                let _ = print_query_result(&res, &opts, ctx.pager).await;
                 Some(res)
             }
             Err(e) => {
-                println!("{e}");
+                write_output(stdout(), &format!("{e}\n")).await?;
                 None
             }
         };
@@ -1119,30 +1125,28 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
         });
     }
 
-    println!("unknown command. type 'help'.");
+    write_output(stdout(), "unknown command. type 'help'.\n").await?;
     Ok(CommandResult {
         action: CommandAction::Continue,
         query_result: None,
     })
 }
 
-fn shell_blocking(
-    handle: Handle,
+fn open_shell(
+    handle: &Handle,
     table_root: Option<PathBuf>,
-    history: Option<PathBuf>,
     backend: BackendArg,
-) -> CliResult<()> {
+) -> CliResult<(ShellContext, String)> {
     let table_root = match table_root {
         Some(path) => path,
-        None => PathBuf::from(prompt_non_empty("table root path: ")?),
+        None => prompt_path("table root path: ")?,
     };
 
     if !table_log_exists(&table_root) {
         handle.block_on(create_table_interactive(&table_root))?;
     }
 
-    let location =
-        TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(&table_root)?;
     let mut table = handle.block_on(open_table(location, table_root.as_path()))?;
 
     if table.state().table_meta.logical_schema().is_none() {
@@ -1150,8 +1154,64 @@ fn shell_blocking(
         handle.block_on(append_first_segment(&table_root, &mut table))?;
     }
 
-    let (mut ctx, table_name) = handle.block_on(build_context(table_root, backend))?;
+    handle.block_on(build_context(table_root, backend))
+}
 
+fn append_session_history(
+    rl: &mut DefaultEditor,
+    path: &Path,
+    added: usize,
+) -> rustyline::Result<()> {
+    use rustyline::history::{FileHistory, History};
+
+    if added == 0 {
+        return Ok(());
+    }
+    // Rustyline's append falls back to truncate-before-lock for a missing
+    // file or a full buffer of new entries. Keep both paths non-destructive.
+    #[cfg(unix)]
+    if !path.try_exists()? {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Publish with owner read/write access already set, even under a restrictive umask.
+        // Concurrent first-time savers must append to the same file.
+        let new_history = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        new_history
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        match new_history.persist_noclobber(path) {
+            Ok(_) => (),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.error.into()),
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    if added < rustyline::Config::default().max_history_size() {
+        return rl.append_history(path);
+    }
+
+    let mut history = FileHistory::new();
+    let mut entries = rl.history().iter();
+    if let Some(first) = entries.next() {
+        history.add(first)?;
+        history.append(path)?;
+    }
+    for entry in entries {
+        history.add(entry)?;
+    }
+    history.append(path)
+}
+
+async fn run_shell(
+    mut ctx: ShellContext,
+    table_name: String,
+    history: Option<PathBuf>,
+) -> CliResult<()> {
     let history_path = history.unwrap_or_else(|| ctx.table_root.join(".ts_table_history"));
 
     // rustyline editor
@@ -1160,43 +1220,53 @@ fn shell_blocking(
         path: None,
     })?;
 
-    // history best-effort
     if let Err(e) = rl.load_history(&history_path) {
-        eprintln!(
-            "warning: failed to load history from {}: {e}",
-            history_path.display()
-        );
+        write_output(
+            stderr(),
+            &format!(
+                "warning: failed to load history from {}: {e}\n",
+                history_path.display()
+            ),
+        )
+        .await?;
     }
 
-    println!("ts-table shell");
-    println!("table: {}", ctx.table_root.display());
-    println!(
-        "registered as: {} (quoted: {})",
-        table_name,
-        quote_identifier(&table_name)
-    );
-    println!("type 'help' for commands\n");
+    write_output(
+        stdout(),
+        &format!(
+            "ts-table shell\ntable: {}\nregistered as: {} (quoted: {})\ntype 'help' for commands\n\n",
+            ctx.table_root.display(), table_name, quote_identifier(&table_name)
+        ),
+    )
+    .await?;
 
+    let mut added = 0;
     loop {
         if let Some(line) = format_status_line(&ctx) {
-            println!("{line}");
+            write_output(stdout(), &format!("{line}\n")).await?;
         }
         let prompt = format_prompt();
 
-        let line = match rl.readline(&prompt) {
+        // A redirected display does not need raw terminal input.
+        let line = if io::stdin().is_terminal() && !io::stdout().is_terminal() {
+            read_plain_line(&prompt)
+        } else {
+            rl.readline(&prompt)
+        };
+        let line = match line {
             Ok(l) => l,
             Err(ReadlineError::Interrupted) => {
                 // Ctrl-C
-                println!("^C");
+                write_output(stdout(), "^C\n").await?;
                 break;
             }
             Err(ReadlineError::Eof) => {
                 // Ctrl-D
-                println!("^D");
+                write_output(stdout(), "^D\n").await?;
                 break;
             }
             Err(e) => {
-                println!("readline error: {e}");
+                write_output(stdout(), &format!("readline error: {e}\n")).await?;
                 break;
             }
         };
@@ -1207,50 +1277,62 @@ fn shell_blocking(
         }
 
         // Save to history best-effort
-        let _ = rl.add_history_entry(trimmed);
+        if rl.add_history_entry(trimmed).unwrap_or(false) {
+            added += 1;
+        }
 
-        let result = handle.block_on(process_command(&mut ctx, trimmed))?;
+        let result = process_command(&mut ctx, trimmed).await?;
         if matches!(result.action, CommandAction::Break) {
             break;
         }
     }
 
-    if let Err(e) = rl.save_history(&history_path) {
-        eprintln!(
-            "warning: failed to save history to {}: {e}",
-            history_path.display()
-        );
+    if let Err(e) = append_session_history(&mut rl, &history_path, added) {
+        write_output(
+            stderr(),
+            &format!(
+                "warning: failed to save history to {}: {e}\n",
+                history_path.display()
+            ),
+        )
+        .await?;
     }
 
     Ok(())
 }
 
-/// Run an interactive shell in a blocking thread (rustyline is blocking).
+fn read_plain_line(prompt: &str) -> rustyline::Result<String> {
+    let mut stdout = io::stdout();
+    stdout.write_all(prompt.as_bytes())?;
+    stdout.flush()?;
+    let mut line = String::new();
+    match io::stdin().read_line(&mut line)? {
+        0 => Err(ReadlineError::Eof),
+        _ => Ok(line),
+    }
+}
+
+/// Run blocking terminal input and history operations on a dedicated blocking task.
 pub async fn cmd_shell(
     table_root: Option<PathBuf>,
     history: Option<PathBuf>,
     backend: BackendArg,
 ) -> CliResult<()> {
     let handle = Handle::current();
-
-    // Move everything into the blocking closure.
-    tokio::task::spawn_blocking(move || shell_blocking(handle, table_root, history, backend))
-        .await
-        .map_err(|e| {
-            // JoinError -> treat as internal error
-            CliError::PathInvariantNoSource {
-                message: format!("shell thread failed: {e}"),
-                path: None,
-            }
-        })??;
-
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        let (ctx, table_name) = open_shell(&handle, table_root, backend)?;
+        handle.block_on(run_shell(ctx, table_name, history))
+    })
+    .await
+    .map_err(|error| CliError::PathInvariantNoSource {
+        message: format!("shell thread failed: {error}"),
+        path: None,
+    })?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snafu::ResultExt;
     use tempfile::TempDir;
     use timeseries_table_format::{
         metadata::logical_schema::{
@@ -1276,8 +1358,7 @@ mod tests {
     fn make_status_ctx() -> TestResult<(ShellContext, TempDir)> {
         let tmp = TempDir::new()?;
         let table_root = tmp.path().to_path_buf();
-        let location =
-            TableLocation::parse(table_root.to_string_lossy().as_ref()).context(StorageSnafu)?;
+        let location = parse_table_root(&table_root)?;
         let meta = make_table_meta()?;
 
         let rt = tokio::runtime::Runtime::new()?;

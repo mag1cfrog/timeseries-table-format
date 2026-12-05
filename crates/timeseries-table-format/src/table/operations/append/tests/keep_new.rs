@@ -305,13 +305,17 @@ async fn optimize_materializes_visible_rows_with_and_without_entity_columns() ->
         let files = coverage_files(temp.path())?;
 
         let report = table.optimize().await?;
-        assert_eq!(report.source_segments_replaced, 1);
+        assert_eq!(
+            report.source_segments_replaced,
+            if by_entity { 2 } else { 1 }
+        );
         assert_eq!(report.replacement_segments_written, 1);
         assert_eq!(
             report.distinct_identities_materialized,
             u64::from(by_entity)
         );
-        assert_eq!((report.rows_read, report.rows_written), (2, 2));
+        let rows = if by_entity { 3 } else { 2 };
+        assert_eq!((report.rows_read, report.rows_written), (rows, rows));
         assert_eq!(report.committed_version, incoming.committed_version + 1);
         let reopened = TimeSeriesTable::open(location).await?;
         assert_eq!(reopened.state(), table.state());
@@ -327,10 +331,15 @@ async fn optimize_materializes_visible_rows_with_and_without_entity_columns() ->
             .find(|s| s.path != incoming.segment_path)
             .unwrap();
         assert!(replacement.deletion_vector.is_none());
-        assert_eq!(
-            replacement.coverage_path,
-            masked.state().segments[&old.segment_path].coverage_path
-        );
+        if by_entity {
+            assert_eq!(reopened.state().segments.len(), 1);
+        } else {
+            assert_eq!(
+                replacement.coverage_path,
+                masked.state().segments[&old.segment_path].coverage_path
+            );
+            assert_eq!(coverage_files(temp.path())?, files);
+        }
         let physical = ParquetRecordBatchReaderBuilder::try_new(File::open(
             temp.path().join(&replacement.path),
         )?)?
@@ -338,9 +347,16 @@ async fn optimize_materializes_visible_rows_with_and_without_entity_columns() ->
         .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(
             arrow::compute::concat_batches(&batch.schema(), &physical)?,
-            time_series_batch(vec![120_000, 60_000], vec!["A"; 2], vec![3.0, 2.0])?
+            if by_entity {
+                time_series_batch(
+                    vec![120_000, 60_000, 500],
+                    vec!["A"; 3],
+                    vec![3.0, 2.0, 99.0],
+                )?
+            } else {
+                time_series_batch(vec![120_000, 60_000], vec!["A"; 2], vec![3.0, 2.0])?
+            }
         );
-        assert_eq!(coverage_files(temp.path())?, files);
 
         let start = chrono::DateTime::from_timestamp_millis(0).unwrap();
         let end = chrono::DateTime::from_timestamp_millis(60_000).unwrap();

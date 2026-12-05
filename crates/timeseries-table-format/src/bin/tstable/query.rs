@@ -1,9 +1,10 @@
 use std::{
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::Duration,
 };
+
+use tokio::{io::AsyncWriteExt, process::Command};
 
 use tabled::{
     builder::Builder,
@@ -103,12 +104,7 @@ fn render_table(columns: &[String], rows: &[Vec<String>]) -> String {
     table.to_string()
 }
 
-pub fn print_query_result(res: &QueryResult, opts: &QueryOpts) -> CliResult<()> {
-    let mut stdout = std::io::stdout();
-    write_query_result(res, opts, &mut stdout)
-}
-
-pub fn render_preview(res: &QueryResult, opts: &QueryOpts) -> Option<String> {
+fn render_preview(res: &QueryResult, opts: &QueryOpts) -> Option<String> {
     if !res.preview_rows.is_empty() {
         return Some(render_table(&res.columns, &res.preview_rows));
     }
@@ -120,7 +116,7 @@ pub fn render_preview(res: &QueryResult, opts: &QueryOpts) -> Option<String> {
     None
 }
 
-pub fn preview_message(res: &QueryResult, opts: &QueryOpts) -> Option<String> {
+fn preview_message(res: &QueryResult, opts: &QueryOpts) -> Option<String> {
     if opts.max_rows == 0 && res.total_rows > 0 {
         return Some("(preview suppressed; use --max-rows > 0)".to_string());
     }
@@ -132,54 +128,33 @@ pub fn preview_message(res: &QueryResult, opts: &QueryOpts) -> Option<String> {
     None
 }
 
-pub fn write_query_summary<W: Write>(
-    res: &QueryResult,
-    opts: &QueryOpts,
-    out: &mut W,
-) -> CliResult<()> {
-    let write_err = |e: std::io::Error| CliError::PathInvariantNoSource {
-        message: format!("failed to write output: {e}"),
-        path: None,
-    };
-
-    writeln!(out, "total_rows: {}", res.total_rows).map_err(&write_err)?;
-
-    if let Some(d) = res.elapsed {
-        writeln!(out, "elapsed_ms: {}", d.as_millis()).map_err(&write_err)?;
+pub async fn print_query_result(res: &QueryResult, opts: &QueryOpts, pager: bool) -> CliResult<()> {
+    if let Some(mut rendered) = render_preview(res, opts) {
+        if pager {
+            page_output_with_pager(&rendered, "less", &["-S"]).await?;
+        } else {
+            rendered.push('\n');
+            crate::write_output(tokio::io::stdout(), &rendered).await?;
+        }
     }
-
-    if let Some(path) = &opts.output {
-        writeln!(out, "wrote: {} ({:?})", path.display(), opts.format).map_err(&write_err)?;
-    }
-
-    Ok(())
-}
-
-pub fn write_query_result<W: Write>(
-    res: &QueryResult,
-    opts: &QueryOpts,
-    out: &mut W,
-) -> CliResult<()> {
-    let mut write_err = |e: std::io::Error| CliError::PathInvariantNoSource {
-        message: format!("failed to write output: {e}"),
-        path: None,
-    };
-
-    if let Some(rendered) = render_preview(res, opts) {
-        writeln!(out, "{rendered}").map_err(&mut write_err)?;
-    }
-
+    let mut summary = String::new();
     if let Some(message) = preview_message(res, opts) {
-        writeln!(out, "{message}").map_err(&mut write_err)?;
+        summary.push_str(&message);
+        summary.push('\n');
     }
-
-    write_query_summary(res, opts, out)?;
-    Ok(())
+    summary.push_str(&format!("total_rows: {}\n", res.total_rows));
+    if let Some(d) = res.elapsed {
+        summary.push_str(&format!("elapsed_ms: {}\n", d.as_millis()));
+    }
+    if let Some(path) = &opts.output {
+        summary.push_str(&format!("wrote: {} ({:?})\n", path.display(), opts.format));
+    }
+    crate::write_output(tokio::io::stdout(), &summary).await
 }
 
-fn page_output_with_pager(text: &str, pager: &str, args: &[&str]) -> CliResult<()> {
-    let spawn_err = |e: std::io::Error| CliError::PathInvariantNoSource {
-        message: format!("failed to spawn pager: {e}"),
+async fn page_output_with_pager(text: &str, pager: &str, args: &[&str]) -> CliResult<()> {
+    let wait_err = |e: std::io::Error| CliError::PathInvariantNoSource {
+        message: format!("failed to wait for pager: {e}"),
         path: None,
     };
     let io_err = |e: std::io::Error| CliError::PathInvariantNoSource {
@@ -190,24 +165,32 @@ fn page_output_with_pager(text: &str, pager: &str, args: &[&str]) -> CliResult<(
     let mut child = match Command::new(pager).args(args).stdin(Stdio::piped()).spawn() {
         Ok(child) => child,
         Err(e) => {
-            eprintln!("warning: failed to launch pager '{pager}': {e}");
-            let mut stdout = std::io::stdout();
-            stdout.write_all(text.as_bytes()).map_err(io_err)?;
-            return Ok(());
+            crate::write_output(
+                tokio::io::stderr(),
+                &format!("warning: failed to launch pager '{pager}': {e}\n"),
+            )
+            .await?;
+            return crate::write_output(tokio::io::stdout(), text).await;
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes()).map_err(io_err)?;
-        drop(stdin);
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(text.as_bytes()).await
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(io_err(e));
     }
 
-    child.wait().map_err(spawn_err)?;
+    // Quitting a pager early closes its input while the preview is still being written.
+    let status = child.wait().await.map_err(wait_err)?;
+    if !status.success() {
+        crate::write_output(
+            tokio::io::stderr(),
+            &format!("warning: pager exited with {status}\n"),
+        )
+        .await?;
+    }
     Ok(())
-}
-
-pub fn page_output(text: &str) -> CliResult<()> {
-    page_output_with_pager(text, "less", &["-S"])
 }
 
 #[cfg(test)]
@@ -256,22 +239,14 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn page_output_closes_stdin_to_pager() {
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::Duration;
-
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let result = super::page_output_with_pager("hello\n", "cat", &[]);
-            let _ = tx.send(result);
-        });
-
-        match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => panic!("pager failed: {e}"),
-            Err(_) => panic!("pager did not exit after stdin closed"),
-        }
+    #[tokio::test]
+    async fn page_output_closes_stdin_to_pager() {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::page_output_with_pager("hello\n", "cat", &[]),
+        )
+        .await
+        .expect("pager did not exit after stdin closed")
+        .expect("pager failed");
     }
 }

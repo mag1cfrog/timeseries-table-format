@@ -5,7 +5,7 @@ mod segment_pruning;
 mod tests;
 mod timestamp_pruning;
 
-use crate::storage::file_size;
+use crate::storage::{file_size, normalize_relative_storage_path};
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -35,7 +35,7 @@ use datafusion::datasource::physical_plan::parquet::{
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::{DataFusionError, Result as DFResult};
-use datafusion::execution::object_store::ObjectStoreUrl;
+use object_store::path::Path as ObjectStorePath;
 
 use datafusion::logical_expr::{Expr, Operator};
 
@@ -63,8 +63,6 @@ pub struct TsTableProvider {
     table: Arc<TimeSeriesTable>,
     schema: SchemaRef,
     cache: RwLock<Cache>,
-
-    object_store_url: ObjectStoreUrl,
 }
 
 #[derive(Debug)]
@@ -241,8 +239,6 @@ impl TsTableProvider {
             .arrow_schema_ref()
             .map_err(df_external)?;
 
-        let object_store_url =
-            ObjectStoreUrl::parse(table.location().object_store_url()).map_err(df_external)?;
         let state = table.state().clone();
 
         Ok(Self {
@@ -252,7 +248,6 @@ impl TsTableProvider {
                 version: Some(state.version),
                 state: Some(state),
             }),
-            object_store_url,
         })
     }
 
@@ -434,6 +429,11 @@ impl TableProvider for TsTableProvider {
                 .unwrap_or_else(|| lit(true))
         };
 
+        // Build Parquet scan plan (DataSourceExec + ParquetSource)
+        let (object_store_url, table_prefix) = self
+            .table
+            .location()
+            .scan_object_store(state.runtime_env())?;
         let selected =
             self.prune_segments_by_metadata(segments, &metadata_filters, &pruning_predicate)?;
         span.record("selected_segments", selected.len());
@@ -445,11 +445,9 @@ impl TableProvider for TsTableProvider {
         let mut bitmap_groups = Vec::new();
         for seg in selected {
             let file_size = self.segment_file_size(seg).await?;
-            let location = self
-                .table
-                .location()
-                .object_store_path(Path::new(&seg.path))
-                .map_err(df_external)?;
+            let (key, _) =
+                normalize_relative_storage_path(Path::new(&seg.path)).map_err(df_external)?;
+            let location = ObjectStorePath::parse(format!("{table_prefix}/{key}"))?;
             // Preserve the filesystem path; the string constructor percent-encodes it.
             let pf = PartitionedFile::new_from_meta(object_store::ObjectMeta {
                 location,
@@ -486,14 +484,14 @@ impl TableProvider for TsTableProvider {
             let mut source = ParquetSource::new(Arc::clone(&self.schema))
                 .with_predicate(Arc::clone(&exact_predicate));
             if validate_footer || schema_has_metadata {
-                let store = state.runtime_env().object_store(&self.object_store_url)?;
+                let store = state.runtime_env().object_store(&object_store_url)?;
                 source = source.with_parquet_file_reader_factory(Arc::new(TableReaderFactory {
                     inner: DefaultParquetFileReaderFactory::new(store),
                     table_schema: Arc::clone(&self.schema),
                 }));
             }
             Ok(
-                FileScanConfigBuilder::new(self.object_store_url.clone(), Arc::new(source))
+                FileScanConfigBuilder::new(object_store_url.clone(), Arc::new(source))
                     .with_projection_indices(projection.cloned())?
                     .with_file_groups(groups)
                     .with_limit(limit)

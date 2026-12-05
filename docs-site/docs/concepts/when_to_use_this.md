@@ -20,7 +20,7 @@ Use it when:
   tool such as DuckDB or Polars.
 - You need frequent low-latency point updates or a central database server. Use a database;
   keyed updates here rewrite affected Parquet segments.
-- You need object storage, small-file compaction, column dropping/renaming, automatic schema merging, or merge operations.
+- You need object storage, column dropping/renaming, automatic schema merging, or merge operations.
   Use a lakehouse format designed for those workflows.
 
 The current release supports local filesystems, append ingestion, and explicit keyed updates. If

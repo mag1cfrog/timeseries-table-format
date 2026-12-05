@@ -1,6 +1,9 @@
+#[cfg(feature = "cli")]
+mod export;
+
 #[cfg(test)]
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{LazyLock, Mutex},
 };
 use std::{
@@ -11,9 +14,25 @@ use std::{
 use snafu::{IntoError, ResultExt};
 
 use crate::storage::{
-    FileCleanupGuard, OtherIoSnafu, StorageBackendError, StorageLocation, StorageResult,
-    create_new_file, create_parent_dir, join_local, sync_parent_dir,
+    FileCleanupGuard, OtherIoSnafu, PublicationLock, StorageBackendError, StorageLocation,
+    StorageResult, create_new_file, create_rewrite_file, create_temporary_file, join_local,
+    sync_parent_dir,
 };
+
+#[cfg(test)]
+type WriteHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static FIRST_WRITE_HOOKS: LazyLock<Mutex<HashMap<PathBuf, WriteHook>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn on_first_output_write(path: PathBuf, hook: WriteHook) {
+    FIRST_WRITE_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path, hook);
+}
 
 #[cfg(test)]
 static FINISH_FAILURES: LazyLock<Mutex<HashSet<PathBuf>>> =
@@ -76,54 +95,74 @@ fn take_output_write_failure(path: &Path) -> bool {
 }
 
 enum LocalFinish {
-    Rename(PathBuf),
-    Keep,
+    Rename(PathBuf, FileCleanupGuard),
+    Keep(Option<FileCleanupGuard>),
+    #[cfg(feature = "cli")]
+    Export(export::StagedExport),
 }
 
 /// Local filesystem sink that either renames or keeps its path on finish.
 struct LocalSink {
     path: PathBuf,
-    finish: LocalFinish,
     writer: io::BufWriter<std::fs::File>,
-    guard: FileCleanupGuard,
+    finish: LocalFinish,
+}
+
+#[cfg(feature = "cli")]
+impl Drop for LocalSink {
+    fn drop(&mut self) {
+        if let LocalFinish::Export(staged) = &self.finish {
+            staged.discard(self.writer.get_ref());
+        }
+    }
 }
 
 impl LocalSink {
-    async fn open(location: &StorageLocation, rel_path: &Path) -> StorageResult<Self> {
+    async fn open(
+        location: &StorageLocation,
+        rel_path: &Path,
+        lock: Option<&PublicationLock>,
+    ) -> StorageResult<Self> {
         let final_path = join_local(location, rel_path)?;
-        create_parent_dir(location, &final_path).await?;
+        let (tmp_path, file) = create_temporary_file(location, &final_path, lock).await?;
+        Ok(Self::staged(final_path, tmp_path, file))
+    }
 
-        let tmp_path = final_path.with_extension("tmp");
-
-        // Use std::fs::File because Arrow writers require std::io::Write.
-        let file = std::fs::File::create(&tmp_path)
-            .map_err(StorageBackendError::from)
-            .context(OtherIoSnafu {
-                path: tmp_path.display().to_string(),
-            })?;
-
-        let writer = io::BufWriter::new(file);
-        let guard = FileCleanupGuard::new_armed(tmp_path.clone());
-
-        Ok(Self {
-            path: tmp_path,
-            finish: LocalFinish::Rename(final_path),
-            writer,
-            guard,
-        })
+    fn staged(final_path: PathBuf, path: PathBuf, file: std::fs::File) -> Self {
+        Self {
+            writer: io::BufWriter::new(file),
+            finish: LocalFinish::Rename(final_path, FileCleanupGuard::new_armed(path.clone())),
+            path,
+        }
     }
 
     async fn open_new(location: &StorageLocation, rel_path: &Path) -> StorageResult<Self> {
         let path = join_local(location, rel_path)?;
         let file = create_new_file(location, &path).await?;
-        let writer = io::BufWriter::new(file);
         let guard = FileCleanupGuard::new_armed(path.clone());
-        Ok(Self {
+        Ok(Self::from_new_file(path, file, Some(guard)))
+    }
+
+    fn from_new_file(
+        path: PathBuf,
+        file: std::fs::File,
+        cleanup_on_drop: Option<FileCleanupGuard>,
+    ) -> Self {
+        Self {
             path,
-            finish: LocalFinish::Keep,
-            writer,
-            guard,
-        })
+            finish: LocalFinish::Keep(cleanup_on_drop),
+            writer: io::BufWriter::new(file),
+        }
+    }
+
+    #[cfg(test)]
+    fn destination(&self) -> &Path {
+        match &self.finish {
+            LocalFinish::Rename(path, _) => path,
+            LocalFinish::Keep(_) => &self.path,
+            #[cfg(feature = "cli")]
+            LocalFinish::Export(_) => &self.path,
+        }
     }
 
     fn writer(&mut self) -> &mut dyn Write {
@@ -132,13 +171,23 @@ impl LocalSink {
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         #[cfg(test)]
-        if take_output_write_failure(&self.path) {
+        {
+            let hook = FIRST_WRITE_HOOKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(self.destination());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        #[cfg(test)]
+        if take_output_write_failure(self.destination()) {
             return Err(io::Error::other("injected output write failure"));
         }
         self.writer.write(bytes)
     }
 
-    async fn finish(&mut self) -> StorageResult<()> {
+    fn finish(&mut self) -> StorageResult<()> {
         self.writer
             .flush()
             .map_err(StorageBackendError::from)
@@ -155,7 +204,7 @@ impl LocalSink {
             })?;
 
         #[cfg(test)]
-        if take_output_finish_failure(&self.path) {
+        if take_output_finish_failure(self.destination()) {
             return Err(OtherIoSnafu {
                 path: self.path.display().to_string(),
             }
@@ -164,18 +213,30 @@ impl LocalSink {
             ))));
         }
 
-        if let LocalFinish::Rename(final_path) = &self.finish {
-            std::fs::rename(&self.path, final_path)
+        match &mut self.finish {
+            LocalFinish::Rename(final_path, guard) => {
+                std::fs::rename(&self.path, &*final_path)
+                    .map_err(StorageBackendError::from)
+                    .context(OtherIoSnafu {
+                        path: final_path.display().to_string(),
+                    })?;
+                sync_parent_dir(final_path)?;
+                guard.disarm();
+            }
+            LocalFinish::Keep(guard) => {
+                sync_parent_dir(&self.path)?;
+                if let Some(guard) = guard {
+                    guard.disarm();
+                }
+            }
+            #[cfg(feature = "cli")]
+            LocalFinish::Export(staged) => staged
+                .publish(&self.path, self.writer.get_ref())
                 .map_err(StorageBackendError::from)
                 .context(OtherIoSnafu {
-                    path: final_path.display().to_string(),
-                })?;
-            sync_parent_dir(final_path)?;
-        } else {
-            sync_parent_dir(&self.path)?;
+                    path: self.path.display().to_string(),
+                })?,
         }
-
-        self.guard.disarm();
         Ok(())
     }
 }
@@ -205,8 +266,12 @@ impl OutputSink {
 
     /// Flush, fsync, and commit to final location.
     pub async fn finish(self) -> StorageResult<()> {
+        self.finish_blocking()
+    }
+
+    pub(crate) fn finish_blocking(self) -> StorageResult<()> {
         match self.inner {
-            OutputSinkInner::Local(mut s) => s.finish().await,
+            OutputSinkInner::Local(mut s) => s.finish(),
         }
     }
 }
@@ -243,6 +308,24 @@ pub(crate) async fn open_new_output_sink(
     }
 }
 
+/// The first output exclusively creates the attempt directory. Later outputs reuse it.
+pub(crate) async fn open_new_rewrite_output(
+    location: &StorageLocation,
+    rel_path: &Path,
+    first_output: bool,
+) -> StorageResult<(OutputSink, FileCleanupGuard)> {
+    let path = join_local(location, rel_path)?;
+    let file = create_rewrite_file(location, &path, first_output).await?;
+    let guard = FileCleanupGuard::for_rewrite_output(path.clone());
+    let local = LocalSink::from_new_file(path, file, None);
+    Ok((
+        OutputSink {
+            inner: OutputSinkInner::Local(local),
+        },
+        guard,
+    ))
+}
+
 /// Open a streaming output sink at `location` + `rel_path`.
 ///
 /// The `location` identifies the backend root, while `rel_path` identifies
@@ -254,9 +337,17 @@ pub async fn open_output_sink(
     location: &StorageLocation,
     rel_path: &Path,
 ) -> StorageResult<OutputSink> {
+    open_output_sink_with_lock(location, rel_path, None).await
+}
+
+pub(crate) async fn open_output_sink_with_lock(
+    location: &StorageLocation,
+    rel_path: &Path,
+    lock: Option<&PublicationLock>,
+) -> StorageResult<OutputSink> {
     match location {
         StorageLocation::Local(_) => {
-            let sink = LocalSink::open(location, rel_path).await?;
+            let sink = LocalSink::open(location, rel_path, lock).await?;
             Ok(OutputSink {
                 inner: OutputSinkInner::Local(sink),
             })
@@ -326,6 +417,21 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[tokio::test]
+    async fn dropping_one_sink_preserves_another_writing_to_the_same_destination() -> TestResult {
+        let temp = TempDir::new()?;
+        let location = StorageLocation::local(temp.path());
+        let path = Path::new("query-result.tmp");
+        let mut first = open_output_sink(&location, path).await?;
+        let second = open_output_sink(&location, path).await?;
+        first.write_all(b"complete")?;
+        drop(second);
+        assert!(!temp.path().join(path).exists());
+        first.finish().await?;
+        assert_eq!(std::fs::read(temp.path().join(path))?, b"complete");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn new_output_sink_creates_exclusively_and_finishes() -> TestResult {
         let temp = TempDir::new()?;
         let location = StorageLocation::local(temp.path());
@@ -351,6 +457,27 @@ mod tests {
         };
         assert!(matches!(error, StorageError::AlreadyExists { .. }));
         assert_eq!(tokio::fs::read(temp.path().join(path)).await?, b"existing");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_rewrite_output_cleans_its_attempt_directory_on_sync_failure() -> TestResult {
+        let temp = TempDir::new()?;
+        let location = StorageLocation::local(temp.path());
+        let attempt = Path::new("staged/attempt");
+        let file = attempt.join("0.parquet");
+        crate::storage::inject_parent_sync_failure(temp.path().join(attempt));
+        assert!(
+            open_new_rewrite_output(&location, &file, true)
+                .await
+                .is_err()
+        );
+        assert!(!temp.path().join(attempt).exists());
+
+        let (sink, mut guard) = open_new_rewrite_output(&location, &file, true).await?;
+        drop(sink);
+        guard.remove_staged_file()?;
+        assert!(!temp.path().join(attempt).exists());
         Ok(())
     }
 

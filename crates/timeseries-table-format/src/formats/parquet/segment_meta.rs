@@ -545,7 +545,7 @@ pub(crate) async fn segment_meta_from_parquet(
 
 /// A rewrite can leave only null index values. The source bounds still safely
 /// enclose every visible key and let range scans use the existing metadata format.
-pub(super) async fn inspect_segment(
+pub(crate) async fn inspect_segment(
     location: &TableLocation,
     rel_path: &Path,
     index: &IndexSpec,

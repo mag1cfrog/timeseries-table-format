@@ -7,9 +7,10 @@
 
 use snafu::prelude::*;
 
+use super::compaction::CompactError;
 use super::operations::{
-    AddColumnsError, AppendError, CoverageQueryError, CreateTableError, OpenTableError,
-    OptimizeError, ScanError, TableStateAccessError, UpdateRowsError, VacuumError,
+    AddColumnsError, AppendError, CheckpointError, CoverageQueryError, CreateTableError,
+    OpenTableError, OptimizeError, ScanError, TableStateAccessError, UpdateRowsError, VacuumError,
 };
 
 /// Errors from high-level time-series table operations.
@@ -42,6 +43,14 @@ pub enum TableError {
         /// Complete table creation failure.
         #[snafu(source, backtrace)]
         source: CreateTableError,
+    },
+
+    /// Publishing a table state checkpoint failed.
+    #[snafu(display("Checkpoint failed: {source}"))]
+    Checkpoint {
+        /// Complete checkpoint publication failure.
+        #[snafu(source, backtrace)]
+        source: CheckpointError,
     },
 
     /// A table open operation failed.
@@ -82,6 +91,14 @@ pub enum TableError {
         /// Complete coverage query operation error.
         #[snafu(source, backtrace)]
         source: CoverageQueryError,
+    },
+
+    /// A file compaction operation failed.
+    #[snafu(display("Compaction failed: {source}"))]
+    Compact {
+        /// Complete planning, staging, or publication failure.
+        #[snafu(source, backtrace)]
+        source: CompactError,
     },
 
     /// An entity-layout optimization operation failed.

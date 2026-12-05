@@ -96,7 +96,7 @@ def test_optimize_preserves_an_entity_with_only_a_null_index_after_replacement(
     report = table.optimize()
 
     assert report.replacement_segments_written == 2
-    assert report.rows_written == 2
+    assert report.rows_written == 3
     session = ttf.Session()
     session.register_tstable("series", str(root))
     rows = session.sql("SELECT * FROM series ORDER BY reading")

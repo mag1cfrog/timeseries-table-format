@@ -59,3 +59,22 @@ pub fn commit_rel_path(version: u64) -> PathBuf {
     let file_name = format!("{:0width$}.json", version, width = COMMIT_FILENAME_DIGITS);
     log_rel_dir().join(file_name)
 }
+
+pub(crate) fn checkpoint_rel_dir() -> PathBuf {
+    log_rel_dir().join("checkpoints")
+}
+
+pub(crate) fn checkpoint_rel_path(version: u64) -> PathBuf {
+    checkpoint_rel_dir().join(format!(
+        "{version:0width$}.checkpoint.parquet",
+        width = COMMIT_FILENAME_DIGITS
+    ))
+}
+
+pub(crate) fn latest_checkpoint_rel_path() -> PathBuf {
+    checkpoint_rel_dir().join("LATEST")
+}
+
+pub(crate) fn checkpoint_lock_rel_path() -> PathBuf {
+    checkpoint_rel_dir().join("WRITE_LOCK")
+}
