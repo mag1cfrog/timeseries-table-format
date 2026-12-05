@@ -17,7 +17,7 @@ mod _native {
     use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
     use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 
-    use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
+    use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, SubsecRound, TimeDelta, Utc};
     use datafusion::arrow::datatypes::DataType;
     use datafusion::arrow::datatypes::SchemaRef;
     use datafusion::arrow::error::ArrowError;
@@ -1906,6 +1906,11 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         value.call_method1("astimezone", (utc,))?.extract()
     }
 
+    fn default_vacuum_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
+        // Python callers can replay the report's cutoff only with microsecond precision.
+        now.trunc_subsecs(6) - TimeDelta::days(7)
+    }
+
     /// Local filesystem time-series table rooted at `table_root`.
     ///
     /// Use `TimeSeriesTable` for table lifecycle operations (create/open/append Arrow data). For SQL
@@ -2596,7 +2601,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         ) -> PyResult<VacuumReport> {
             let older_than = older_than
                 .map(|value| datetime_to_utc(value, "older_than"))
-                .transpose()?;
+                .transpose()?
+                .unwrap_or_else(|| default_vacuum_cutoff(Utc::now()));
             let rt = tokio_runner::global_runtime()?;
             let table_root_for_err = self.table_root.clone();
             let entity_columns_for_err = self.inner.index_spec().entity_columns.clone();
@@ -3373,6 +3379,15 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         fn init_python() {
             static ONCE: Once = Once::new();
             ONCE.call_once(Python::initialize);
+        }
+
+        #[test]
+        fn default_vacuum_cutoff_matches_the_reported_python_datetime() {
+            let now = "2026-05-28T20:26:40.123456789Z".parse().unwrap();
+            let expected = "2026-05-21T20:26:40.123456Z"
+                .parse::<super::DateTime<super::Utc>>()
+                .unwrap();
+            assert_eq!(super::default_vacuum_cutoff(now), expected);
         }
 
         fn env_lock() -> &'static Mutex<()> {
