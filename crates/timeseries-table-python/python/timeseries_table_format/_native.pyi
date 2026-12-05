@@ -28,7 +28,10 @@ class TimeseriesTableError(Exception):
     ...
 
 class StorageError(TimeseriesTableError): ...
-class ConflictError(TimeseriesTableError): ...
+
+class ConflictError(TimeseriesTableError):
+    expected: int
+    found: int
 
 class IndexIntervalOverlapError(TimeseriesTableError):
     segment_path: str
