@@ -209,6 +209,16 @@ pub enum PrepareError {
         /// Original IO failure.
         source: std::io::Error,
     },
+    /// Reading or validating the target segment's deletion vector failed.
+    #[snafu(
+        context(false),
+        display("Reading update target deletion vector: {source}")
+    )]
+    DeletionVector {
+        /// Underlying sidecar error.
+        #[snafu(backtrace)]
+        source: crate::coverage::io::CoverageSidecarError,
+    },
     /// Target Parquet decoding failed.
     #[snafu(display("Update target {path}: {source}"))]
     Parquet {
@@ -813,8 +823,7 @@ async fn stage(
         }
         let builder = match segment
             .visible_row_selection(&TableLocation::local(root))
-            .await
-            .map_err(|error| invalid(error.to_string()))?
+            .await?
         {
             Some(selection) => builder.with_row_selection(selection),
             None => builder,
