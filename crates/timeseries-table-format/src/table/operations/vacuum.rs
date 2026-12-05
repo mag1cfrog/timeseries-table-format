@@ -116,6 +116,10 @@ pub struct VacuumArtifact {
 pub struct VacuumReport {
     /// Latest validated transaction-log version used for deletion safety.
     pub table_version: u64,
+    /// Oldest retained snapshot before this vacuum's proposed or applied changes.
+    pub oldest_retained_version_before: u64,
+    /// Oldest snapshot that dry-run would retain or that apply actually retained.
+    pub oldest_retained_version_after: u64,
     /// Required exclusive upper bound on removable file modification times.
     pub older_than: DateTime<Utc>,
     /// Requested vacuum behavior.
@@ -147,6 +151,8 @@ pub struct VacuumReport {
 impl VacuumReport {
     fn new(
         table_version: u64,
+        oldest_retained_version_before: u64,
+        oldest_retained_version_after: u64,
         older_than: DateTime<Utc>,
         mode: VacuumMode,
         artifacts: Vec<VacuumArtifact>,
@@ -185,6 +191,8 @@ impl VacuumReport {
         }
         Self {
             table_version,
+            oldest_retained_version_before,
+            oldest_retained_version_after,
             older_than,
             mode,
             artifacts,
@@ -539,7 +547,7 @@ async fn apply_vacuum_candidates(
             retained_paths(table, older_than, retained).await?
         };
     let table_version = *versions.end();
-    let oldest = *versions.start();
+    let oldest = retained.max(*versions.start());
     let path = storage::layout::oldest_retained_rel_path();
     if oldest > retained {
         storage::write_atomic_with_publication(
@@ -585,24 +593,22 @@ async fn apply_vacuum_candidates(
             }
         }
     }
+    let report = VacuumReport::new(
+        table_version,
+        retained,
+        oldest,
+        older_than,
+        VacuumMode::Apply,
+        artifacts,
+    );
     if let Some((path, source)) = delete_failure {
         return Err(VacuumError::Delete {
             path,
             source,
-            partial_report: Box::new(VacuumReport::new(
-                table_version,
-                older_than,
-                VacuumMode::Apply,
-                artifacts,
-            )),
+            partial_report: Box::new(report),
         });
     }
-    Ok(VacuumReport::new(
-        table_version,
-        older_than,
-        VacuumMode::Apply,
-        artifacts,
-    ))
+    Ok(report)
 }
 
 impl TimeSeriesTable {
@@ -666,12 +672,16 @@ impl TimeSeriesTable {
                 && (*versions.start() > oldest
                     || artifacts
                         .iter()
-                        .any(|file| file.disposition == VacuumArtifactDisposition::Removable))
+                        .any(|file| file.disposition == VacuumArtifactDisposition::Removable)
+                    || self.log.load_oldest_retained_version().await? != oldest
+                    || self.log.load_current_version().await? != *versions.end())
             {
                 return apply_vacuum_candidates(self, older_than, versions, artifacts).await;
             }
             Ok(VacuumReport::new(
                 *versions.end(),
+                oldest,
+                *versions.start(),
                 older_than,
                 mode,
                 artifacts,
@@ -1182,7 +1192,14 @@ mod tests {
             candidate.disposition,
             VacuumArtifactDisposition::AlreadyAbsent
         );
-        let report = VacuumReport::new(1, expired_cutoff(), VacuumMode::Apply, vec![candidate]);
+        let report = VacuumReport::new(
+            1,
+            1,
+            1,
+            expired_cutoff(),
+            VacuumMode::Apply,
+            vec![candidate],
+        );
         assert_eq!(report.deleted_files, 0);
         assert_eq!(report.deleted_bytes, 0);
         assert_eq!(report.already_absent_files, 1);
@@ -1202,14 +1219,32 @@ mod tests {
         }
         let cutoff = old + Duration::days(1);
         let pointer = dir.path().join(layout::oldest_retained_rel_path());
-        table.vacuum(cutoff, VacuumMode::DryRun).await?;
+        let longer_window = table.vacuum(old, VacuumMode::DryRun).await?;
+        let preview = table.vacuum(cutoff, VacuumMode::DryRun).await?;
+        assert_eq!(preview.oldest_retained_version_before, 1);
+        assert_eq!(preview.oldest_retained_version_after, 2);
         assert!(!pointer.exists());
+        let applied = table.vacuum(cutoff, VacuumMode::Apply).await?;
+        assert_eq!(applied.deleted_files, 0);
+        assert_eq!(applied.oldest_retained_version_before, 1);
+        assert_eq!(applied.oldest_retained_version_after, 2);
+
+        // Another vacuum advanced the boundary without advancing CURRENT.
+        let stale_apply = apply_vacuum_candidates(
+            &table,
+            old,
+            longer_window.oldest_retained_version_after..=longer_window.table_version,
+            longer_window.artifacts,
+        )
+        .await?;
+        assert_eq!(stale_apply.oldest_retained_version_before, 2);
+        assert_eq!(stale_apply.oldest_retained_version_after, 2);
+        let no_change = table.vacuum(old, VacuumMode::Apply).await?;
+        assert_eq!(no_change.oldest_retained_version_before, 2);
         assert_eq!(
-            table.vacuum(cutoff, VacuumMode::Apply).await?.deleted_files,
-            0
+            no_change.oldest_retained_version_after,
+            table.oldest_retained_version().await?
         );
-        table.vacuum(old, VacuumMode::Apply).await?;
-        assert_eq!(table.oldest_retained_version().await?, 2);
 
         let orphan = "_coverage/table/orphan.roar";
         write_new(location.as_ref(), Path::new(orphan), b"coverage").await?;
@@ -1237,6 +1272,7 @@ mod tests {
         let path = "_coverage/table/reused.roar";
         write_new(location.as_ref(), Path::new(path), b"coverage").await?;
         mark_expired(&temp.path().join(path))?;
+        set_commit_timestamp(temp.path(), 1, DateTime::UNIX_EPOCH)?;
         let cutoff = expired_cutoff();
         let plan = table.vacuum(cutoff, VacuumMode::DryRun).await?;
         assert_eq!(
@@ -1266,9 +1302,13 @@ mod tests {
                 }],
             )
             .await?;
+        set_commit_timestamp(temp.path(), 2, DateTime::UNIX_EPOCH)?;
         let applied =
             apply_vacuum_candidates(&table, cutoff, 1..=plan.table_version, plan.artifacts).await?;
         assert_eq!(applied.table_version, 2);
+        assert_eq!(plan.oldest_retained_version_after, 1);
+        assert_eq!(applied.oldest_retained_version_before, 1);
+        assert_eq!(applied.oldest_retained_version_after, 2);
         assert_eq!(
             artifact(&applied, path).reason,
             VacuumArtifactReason::ReferencedByCommit { version: 2 }
@@ -1312,6 +1352,8 @@ mod tests {
             panic!("unexpected error: {error:?}");
         };
         assert_eq!(table.oldest_retained_version().await?, 2);
+        assert_eq!(partial_report.oldest_retained_version_before, 1);
+        assert_eq!(partial_report.oldest_retained_version_after, 2);
         assert_eq!(path, failed);
         assert_eq!(
             artifact(&partial_report, first).disposition,

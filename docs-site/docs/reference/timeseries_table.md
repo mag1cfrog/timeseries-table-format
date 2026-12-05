@@ -280,6 +280,11 @@ A handle or scan that still uses an older snapshot can lose access to its files 
 Parquet files elsewhere under `data/` are not vacuum candidates. This includes append source files
 inside the table root.
 
+The report's `oldest_retained_version_before` and `oldest_retained_version_after` give the
+earliest retained snapshot before and after vacuum. Dry-run previews the change. Apply
+reports the actual boundary, including in a partial report if a later file deletion fails.
+A change from 5 to 8 expires versions 5 through 7, even when vacuum deletes zero files.
+
 `VacuumReport.artifacts` contains every regular file considered under `data/` and `_coverage/`.
 Each artifact has a disposition (`retained`, `removable`, `deleted`, or `already_absent`) and a
 reason. `already_absent` means vacuum found a candidate missing before deletion; its last observed

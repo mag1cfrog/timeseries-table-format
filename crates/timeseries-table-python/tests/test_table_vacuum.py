@@ -2,6 +2,7 @@ import os
 from datetime import datetime, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo
 
+import pyarrow as pa
 import pytest
 
 import timeseries_table_format as ttf
@@ -93,3 +94,26 @@ def test_vacuum_defaults_to_dry_run_and_requires_apply_to_delete(tmp_path):
     assert not orphan.exists()
     assert (root / "_timeseries_log" / "CURRENT").read_bytes() == current_before
     assert table.version() == 1
+
+
+def test_vacuum_reports_versions_even_when_no_files_are_removed(tmp_path):
+    table = ttf.TimeSeriesTable.create(
+        table_root=str(tmp_path / "table"),
+        index_column="tick",
+        index_type="int64",
+        index_granularity=1,
+    )
+    table.append(pa.table({"tick": [1]}))
+    cutoff = datetime.now(timezone.utc)
+    preview = table.vacuum(cutoff)
+    applied = table.vacuum(cutoff, apply=True)
+    assert preview.removable_files == applied.deleted_files == 0
+    for report in (preview, applied):
+        assert report.oldest_retained_version_before == 1
+        assert report.oldest_retained_version_after == 2
+    repeat = table.vacuum(cutoff, apply=True)
+    assert (
+        repeat.oldest_retained_version_before
+        == repeat.oldest_retained_version_after
+        == 2
+    )

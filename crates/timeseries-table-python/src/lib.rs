@@ -1753,6 +1753,12 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// Latest transaction-log version used for deletion safety.
         table_version: u64,
         #[pyo3(get)]
+        /// Oldest retained snapshot before the proposed or applied changes.
+        oldest_retained_version_before: u64,
+        #[pyo3(get)]
+        /// Oldest snapshot that dry-run would retain or that apply actually retained.
+        oldest_retained_version_after: u64,
+        #[pyo3(get)]
         /// Exclusive retention cutoff.
         older_than: DateTime<Utc>,
         #[pyo3(get)]
@@ -1808,6 +1814,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         fn from(report: CoreVacuumReport) -> Self {
             Self {
                 table_version: report.table_version,
+                oldest_retained_version_before: report.oldest_retained_version_before,
+                oldest_retained_version_after: report.oldest_retained_version_after,
                 older_than: report.older_than,
                 mode: report.mode.as_str().to_string(),
                 artifacts: report.artifacts.into_iter().map(Into::into).collect(),

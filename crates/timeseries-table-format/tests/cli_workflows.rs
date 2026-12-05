@@ -1119,6 +1119,38 @@ fn cli_vacuum_defaults_to_dry_run_and_requires_apply_to_delete()
 }
 
 #[test]
+fn cli_vacuum_reports_snapshot_expiration_without_deleting_files()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("table");
+    assert_cli_success(&create_command(&root).output()?);
+    let source = tmp.path().join("source.parquet");
+    write_parquet_rows(&source, &[(0, "A", 1.0)])?;
+    let table = root.to_str().unwrap();
+    assert_cli_success(&run_cli(&[
+        "append",
+        "--table",
+        table,
+        "--parquet",
+        source.to_str().unwrap(),
+    ])?);
+    for mode in ["dry_run", "apply"] {
+        let mut args = vec!["vacuum", "--table", table, "--retention-days", "0"];
+        if mode == "apply" {
+            args.push("--apply");
+        }
+        let result = run_cli(&args)?;
+        assert_cli_success(&result);
+        let output = std::str::from_utf8(&result.stdout)?;
+        assert!(output.contains(&format!("mode: {mode}\n")));
+        assert!(output.contains("oldest_retained_version_before: 1\n"));
+        assert!(output.contains("oldest_retained_version_after: 2\n"));
+        assert!(output.contains("deleted_files: 0\n"));
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_vacuum_accepts_rolling_retention_days() -> StdResult<(), Box<dyn std::error::Error>> {
     use chrono::{DateTime, TimeDelta, Utc};
 

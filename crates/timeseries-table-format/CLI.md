@@ -263,6 +263,10 @@ using an older snapshot can fail even though the commit is still listed in histo
 Parquet files elsewhere under `data/` are not vacuum candidates. This includes source files passed
 to `append`, even when the source is inside the table root.
 
+Compare `oldest_retained_version_before` and `oldest_retained_version_after` to see which
+snapshots expire. For example, a change from 5 to 8 expires versions 5, 6, and 7.
+Dry-run shows the proposed change. Apply shows the actual change, even when it deletes zero files.
+
 The report includes file counts, byte counts, and one line per file. Artifact paths are quoted and
 escaped. The reason values are:
 

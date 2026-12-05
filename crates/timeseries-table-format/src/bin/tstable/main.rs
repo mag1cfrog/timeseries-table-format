@@ -549,6 +549,14 @@ fn print_vacuum_report(report: &VacuumReport) {
     println!("table_version: {}", report.table_version);
     println!("older_than: {}", report.older_than.to_rfc3339());
     println!("mode: {}", report.mode.as_str());
+    println!(
+        "oldest_retained_version_before: {}",
+        report.oldest_retained_version_before
+    );
+    println!(
+        "oldest_retained_version_after: {}",
+        report.oldest_retained_version_after
+    );
     println!("considered_files: {}", report.considered_files);
     println!("retained_files: {}", report.retained_files);
     println!("removable_files: {}", report.removable_files);
