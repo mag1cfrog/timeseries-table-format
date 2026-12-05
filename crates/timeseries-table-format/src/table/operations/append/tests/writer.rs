@@ -220,6 +220,66 @@ async fn keep_new_replaces_across_commits_but_rejects_duplicate_input_within_a_c
 }
 
 #[tokio::test]
+async fn keep_existing_commit_conflicts_if_vacuum_expires_its_cached_filter() -> TestResult {
+    use crate::table::{VacuumMode, test_util::set_commit_timestamp};
+
+    let dir = TempDir::new()?;
+    let location = TableLocation::local(dir.path());
+    let mut table = TimeSeriesTable::create(location.clone(), timestamp_only_meta()).await?;
+    for minute in [0, 1] {
+        table
+            .append(timestamp_only_batch_starting_at_minute_offset(minute, 1)?)
+            .await?;
+    }
+    let old_coverage = dir
+        .path()
+        .join(&table.state.table_coverage.as_ref().unwrap().coverage_path);
+    let mut maintenance = table.clone();
+    let fresh = timestamp_only_batch_starting_at_minute_offset(2, 1)?;
+    let mut writer = table.writer_with_policy(
+        fresh.schema(),
+        Default::default(),
+        ExistingRowPolicy::KeepExisting,
+    )?;
+    writer.write(&fresh).await?;
+    maintenance.compact().await?;
+    maintenance
+        .append(timestamp_only_batch_starting_at_minute_offset(3, 1)?)
+        .await?;
+    for version in 1..=maintenance.state().version {
+        set_commit_timestamp(dir.path(), version, DateTime::UNIX_EPOCH)?;
+    }
+    for file in storage::list_files(location.as_ref(), Path::new("_coverage")).await? {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(file.path))?
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+    }
+    let vacuum = maintenance
+        .vacuum(
+            DateTime::UNIX_EPOCH + chrono::Duration::days(1),
+            VacuumMode::Apply,
+        )
+        .await?;
+    assert_eq!(vacuum.oldest_retained_version_after, 5);
+    assert!(!old_coverage.exists());
+    assert!(matches!(
+        writer.commit().await,
+        Err(TableError::Append {
+            source: AppendError::Commit {
+                source: CommitError::Conflict {
+                    expected: 3,
+                    found: 5,
+                    ..
+                }
+            }
+        })
+    ));
+    assert_eq!(maintenance.log.load_current_version().await?, 5);
+    Ok(())
+}
+
+#[tokio::test]
 async fn keep_existing_full_replay_checks_version_but_idle_commit_does_not() -> TestResult {
     let temp = TempDir::new()?;
     let location = TableLocation::local(temp.path());

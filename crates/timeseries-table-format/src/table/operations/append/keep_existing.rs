@@ -26,16 +26,8 @@ pub(super) enum KeepExistingFilter {
 }
 
 impl KeepExistingFilter {
-    async fn check_snapshot_retained(table: &TimeSeriesTable) -> Result<(), AppendError> {
-        if table.state.version < table.log.load_oldest_retained_version().await? {
-            table.log.check_current_version(table.state.version).await?;
-        }
-        Ok(())
-    }
-
     pub(super) async fn load(table: &TimeSeriesTable) -> Result<Self, AppendError> {
-        Self::check_snapshot_retained(table).await?;
-        let filter = if table.index_spec().entity_columns.is_empty() {
+        if table.index_spec().entity_columns.is_empty() {
             table
                 .load_global_coverage_with_recovery::<AppendError>()
                 .await
@@ -51,12 +43,7 @@ impl KeepExistingFilter {
                     stored,
                     seen: BTreeMap::new(),
                 })
-        };
-        if filter.is_err() {
-            // Vacuum can expire the snapshot and unlink its coverage during the read.
-            Self::check_snapshot_retained(table).await?;
         }
-        filter
     }
 
     pub(super) fn retain_uncovered(

@@ -779,7 +779,8 @@ def test_append_retries_compatible_concurrent_appends_by_default(tmp_path):
     }
 
 
-def test_keep_existing_reports_conflict_after_vacuum_removes_stale_coverage(tmp_path):
+@pytest.mark.parametrize("policy", ["keep_existing", "reject", "keep_new"])
+def test_append_reports_conflict_after_vacuum_removes_stale_coverage(tmp_path, policy):
     writer, root = _create_table(tmp_path)
     original = _batch()
     writer.append(original.slice(0, 1))
@@ -805,7 +806,8 @@ def test_keep_existing_reports_conflict_after_vacuum_removes_stale_coverage(tmp_
     assert applied.deleted_files > 0
     remaining = _data_and_coverage_files(root)
     with pytest.raises(ttf.ConflictError) as excinfo:
-        stale.append(original, on_existing="keep_existing")
+        incoming = original if policy == "keep_existing" else _batch(40)
+        stale.append(incoming, on_existing=policy, commit_retries=0)
     assert (excinfo.value.expected, excinfo.value.found) == (3, 5)
     assert stale.version() == 3
     assert _data_and_coverage_files(root) == remaining
