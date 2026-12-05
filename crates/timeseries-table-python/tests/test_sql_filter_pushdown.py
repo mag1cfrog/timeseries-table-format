@@ -132,6 +132,26 @@ def test_bitmap_scan_reports_visible_output(partially_replaced_series, limit):
     assert "output_bytes=0.0 B" in masked_scan
 
 
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("SELECT file_row_index() AS pos FROM series", " AS pos]"),
+        ("SELECT k FROM series LIMIT 12", "limit=12,"),
+    ],
+)
+def test_explain_shows_bitmap_scan_operations(
+    partially_replaced_series, query, expected
+):
+    plans = partially_replaced_series.sql("EXPLAIN " + query)
+    physical_plan = next(
+        row["plan"] for row in plans.to_pylist() if row["plan_type"] == "physical_plan"
+    )
+    (scan,) = (
+        line for line in physical_plan.splitlines() if "Bitmap visibility" in line
+    )
+    assert expected in scan
+
+
 def test_plain_file_keeps_decode_filter_with_a_masked_file(partially_replaced_series):
     session = partially_replaced_series
     where = "FROM series WHERE category LIKE '%1' AND 10 / divisor > 0 ORDER BY k"

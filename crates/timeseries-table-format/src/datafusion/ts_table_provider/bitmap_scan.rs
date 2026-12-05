@@ -44,7 +44,6 @@ pub(super) struct VisibilityMask(pub(super) BooleanBuffer);
 
 #[derive(Debug, Clone)]
 struct BitmapScan {
-    files: Arc<FileScanConfig>,
     parquet: Arc<FileScanConfig>,
     row_number_name: String,
     row_number_index: usize,
@@ -54,11 +53,11 @@ struct BitmapScan {
 }
 
 pub(super) fn plan(
-    files: FileScanConfig,
+    mut parquet: FileScanConfig,
     session: &dyn Session,
     limit: Option<usize>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let schema = files.projected_schema()?;
+    let schema = parquet.projected_schema()?;
     let row_number_index = schema.fields().len();
     let mut row_number_name = "__physical_row_number".to_owned();
     while schema.column_with_name(&row_number_name).is_some() {
@@ -76,7 +75,7 @@ pub(super) fn plan(
             .cloned()
             .chain([ProjectionExpr::new(row_number, &row_number_name)]),
     );
-    let parquet_source = files
+    parquet.file_source = parquet
         .file_source()
         .try_pushdown_projection(&read_projection)?
         .ok_or_else(|| {
@@ -84,10 +83,7 @@ pub(super) fn plan(
                 "Parquet scan requires physical row numbers for deletion vectors".into(),
             )
         })?;
-    let mut parquet = files.clone();
-    parquet.file_source = parquet_source;
     Ok(DataSourceExec::from_data_source(BitmapScan {
-        files: Arc::new(files),
         parquet: Arc::new(parquet),
         row_number_name,
         row_number_index,
@@ -173,7 +169,7 @@ impl DataSource for BitmapScan {
         // The provider creates one partition per segment. Keep that assignment so
         // the mask and physical row numbers always belong to the same file.
         let file = self
-            .files
+            .parquet
             .file_groups
             .get(partition)
             .and_then(|group| group.files().first())
@@ -239,12 +235,23 @@ impl DataSource for BitmapScan {
     }
 
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "Bitmap visibility, ")?;
-        self.files.fmt_as(t, f)
+        let separator = match t {
+            DisplayFormatType::TreeRender => "\n",
+            DisplayFormatType::Default | DisplayFormatType::Verbose => ", ",
+        };
+        write!(
+            f,
+            "Bitmap visibility{separator}output={}{separator}",
+            self.projection
+        )?;
+        if let Some(limit) = self.limit {
+            write!(f, "limit={limit}{separator}")?;
+        }
+        self.parquet.fmt_as(t, f)
     }
 
     fn output_partitioning(&self) -> Partitioning {
-        self.files.output_partitioning()
+        self.parquet.output_partitioning()
     }
 
     fn eq_properties(&self) -> EquivalenceProperties {
