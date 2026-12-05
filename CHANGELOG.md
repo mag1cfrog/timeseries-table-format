@@ -6,6 +6,31 @@ Rust library, CLI, and Python releases.
 
 ## Unreleased
 
+## 0.11.0
+
+
+### Bug Fixes
+
+- Preserve SQL scan paths and add ingestion workflow guides ([#458](https://github.com/mag1cfrog/timeseries-table-format/pull/458)) ([ff9b4b1](https://github.com/mag1cfrog/timeseries-table-format/commit/ff9b4b1d6c7c203f38dfac574ffb2ea15021cde1))
+
+
+### Features
+
+- Bind dates, datetimes, and arrays in Python SQL queries ([#460](https://github.com/mag1cfrog/timeseries-table-format/pull/460)) ([fb77403](https://github.com/mag1cfrog/timeseries-table-format/commit/fb774036fff8a4acb7cca35ad04f7027b6fe3843))
+
+- Support sub-second timestamp index granularity ([#465](https://github.com/mag1cfrog/timeseries-table-format/pull/465)) ([e97cde9](https://github.com/mag1cfrog/timeseries-table-format/commit/e97cde9a2b00639c54501df5de6e9ad16504d99f))
+
+- Add per-commit provenance metadata ([#466](https://github.com/mag1cfrog/timeseries-table-format/pull/466)) ([67a8b8f](https://github.com/mag1cfrog/timeseries-table-format/commit/67a8b8fb2a68a642a77634bb5288de41bfbf701a))
+
+- Merge small Parquet files with compact and optimize ([#467](https://github.com/mag1cfrog/timeseries-table-format/pull/467)) ([823bcb8](https://github.com/mag1cfrog/timeseries-table-format/commit/823bcb89a35741c449f0c572e1afe6c67f4166c1))
+
+- Open tables faster with Parquet checkpoints ([#469](https://github.com/mag1cfrog/timeseries-table-format/pull/469)) ([76fdd53](https://github.com/mag1cfrog/timeseries-table-format/commit/76fdd534f42bf09434c6a58eb5e313579e445803))
+
+- Let appends keep or replace existing rows ([61fbf97](https://github.com/mag1cfrog/timeseries-table-format/commit/61fbf97d7ca6f77392aee697e25d4d9819f8118d))
+
+- Let vacuum reclaim files after snapshot retention expires ([#471](https://github.com/mag1cfrog/timeseries-table-format/pull/471)) ([f7fda7f](https://github.com/mag1cfrog/timeseries-table-format/commit/f7fda7f253f1490c97f19eb343e68cea4a9d7295))
+
+
 - Applying vacuum now permanently expires snapshots outside the retention window,
   even when it deletes no files. Before resuming a scheduled apply job after
   upgrading, run a dry-run with its existing cutoff. Check
