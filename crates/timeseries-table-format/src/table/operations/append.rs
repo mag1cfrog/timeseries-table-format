@@ -690,10 +690,11 @@ impl<S> AppendRequest<S> {
 
     /// Limit additional commit attempts after a confirmed version conflict.
     ///
-    /// The default is three retries across compatible, non-overlapping appends.
-    /// Zero disables retries and requires publication against this handle's
-    /// current version. Use zero when the input depends on values read from
-    /// that snapshot: retrying does not recompute the input.
+    /// By default, a pending segment can retry up to three times across compatible
+    /// concurrent appends. Keep-new can replace keys added by those appends.
+    /// If keep-existing skips every row, it checks this handle's version once
+    /// and returns a conflict if the table has advanced, regardless of the budget.
+    /// Use zero when the input depends on values read from this handle's snapshot.
     /// See [`AppendWriter::commit_with_retry`] for eligibility and cleanup rules.
     pub fn commit_retries(mut self, max_retries: u32) -> Self {
         self.commit_retries = Some(max_retries);
@@ -1411,9 +1412,9 @@ impl TimeSeriesTable {
     /// A covered key keeps its stored values, even if the input payload differs.
     /// Every occurrence of a covered key counts as a skipped row. New keys must be
     /// unique across all input batches, and the ordered index must be non-null.
-    /// A full replay returns the skipped count without publishing a commit.
-    /// An empty source is still an error. As with [`Self::append`], a conflicting
-    /// concurrent write may require refreshing the handle and replaying the input.
+    /// A full replay checks the handle's version once. If it is current, the call
+    /// returns the skipped count without publishing a commit. If the table has
+    /// advanced, refresh the handle and replay the input. An empty source is an error.
     pub async fn append_keep_existing<S, SourceKind>(
         &mut self,
         source: S,

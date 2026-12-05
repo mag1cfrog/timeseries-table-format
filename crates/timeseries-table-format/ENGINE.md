@@ -85,7 +85,10 @@ Log actions:
 writer's lifetime. `KeepExisting` skips every occurrence of a stored key. Each new
 key may appear only once across all batches in a commit. `KeepNew` replaces stored
 rows and requires all input keys to be unique within the commit.
-`writer.commit_with_report()` returns the skipped-row count for that commit. If every row was skipped, it publishes no segment or version.
+`writer.commit_with_report()` returns the skipped-row count for that commit. If every
+row was skipped, the writer checks the handle's version once. A current handle
+reports the skipped count without publishing a commit. A stale handle returns a
+conflict regardless of the retry budget.
 
 `append` and `AppendWriter::commit` retry confirmed version conflicts up to three times
 by default, with bounded backoff using Tokio's timer. Retries reuse the completed Parquet

@@ -535,10 +535,13 @@ class TimeSeriesTable:
     ) -> KeepExistingAppendReport:
         """Skip keys already covered by their entity and index interval, even if payloads differ.
 
-        Writer settings and commit retries follow the same rules as strict append.
         Every occurrence of a stored key counts as skipped. New keys must be unique
         across all input batches, and the index must be non-null.
-        A full replay skips all rows and leaves the table version and history unchanged.
+        If a concurrent append adds a key retained for this commit, a retry raises
+        `IndexIntervalOverlapError`. If every row was skipped, append checks the
+        handle's version once. It returns the skipped count if the version is current
+        or raises `ConflictError` if the table has advanced, regardless of `commit_retries`.
+        A full replay publishes no commit.
         """
         ...
 

@@ -167,8 +167,8 @@ impl<'a> AppendWriter<'a> {
     /// [`Self::commit_with_report`] also returns the number skipped by this commit.
     /// When rows are pending, this finalizes and syncs Parquet, validates coverage and duplicates,
     /// writes sidecars, and tries publication against the handle's current version.
-    /// Confirmed conflicts across compatible, non-overlapping appends are retried
-    /// up to three times. Success includes those concurrent appends in this handle.
+    /// A pending segment can retry up to three times across compatible concurrent
+    /// appends. On success this handle includes those concurrent appends.
     /// Retry backoff requires the current Tokio runtime's timer to be enabled.
     /// Rows become visible and durable only when this method succeeds. Recovery
     /// after a process stops is by reopening the table and querying coverage.
@@ -192,7 +192,9 @@ impl<'a> AppendWriter<'a> {
     /// Zero disables retries and preserves strict version checking. Three is
     /// the default used by [`Self::commit`]. Each retry waits between
     /// 10 and 250 milliseconds, with jitter, using the current Tokio runtime's
-    /// timer. Empty writers still return `None`.
+    /// timer. An idle writer returns `None`. If keep-existing skipped every row,
+    /// the writer checks the handle's version once. It returns `None` if the version
+    /// is current or a conflict if the table has advanced, regardless of `max_retries`.
     ///
     /// Retries require a canonical schema in this handle's initial snapshot.
     /// Every intervening commit must only add segments and update coverage.

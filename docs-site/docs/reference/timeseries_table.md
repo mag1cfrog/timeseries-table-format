@@ -42,7 +42,11 @@ repeated stored key in the input also fails. Matching uses the complete entity i
 and index interval regardless of payload values. See [Reconcile overlapping downloads](../guides/reconcile_overlapping_downloads.md).
 
 Use `commit_metadata` to record string key-value pairs with this append and
-`commit_retries` to set the retry budget for version conflicts.
+`commit_retries` to limit retries across compatible concurrent appends (default 3).
+On retry, `keep_new` can replace a row another writer just added. Use
+`commit_retries=0` if you computed the new values from the handle's original snapshot.
+If `keep_existing` skips every input row, it checks the handle's version once.
+A stale handle raises `ConflictError` regardless of the retry budget.
 The following settings control the physical layout of the new table-owned Parquet segment.
 
 | Setting | Default | Meaning |

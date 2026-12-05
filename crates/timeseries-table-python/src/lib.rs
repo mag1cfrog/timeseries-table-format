@@ -2226,7 +2226,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// `source` must be a `pyarrow.RecordBatch`, `pyarrow.Table`,
         /// `pyarrow.RecordBatchReader`, or another object implementing `__arrow_c_stream__`.
         /// The stream is consumed lazily while the GIL is released.
-        /// Compatible concurrent appends are retried up to three times by default.
+        /// A pending segment can retry up to three times across compatible concurrent appends.
         /// Set `commit_retries=0` for strict version checking against this handle.
         /// `commit_metadata` accepts a dict of string keys and values, up to 64 KiB
         /// of UTF-8 in total. It is recorded with the successful commit.
@@ -2235,10 +2235,12 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// entity and index interval, even if payloads differ. The index must be
         /// non-null. Every occurrence of a stored key counts as skipped. New keys
         /// must be unique across all input batches. A full replay returns
-        /// a KeepExistingAppendReport with no appended segment or new version.
+        /// a KeepExistingAppendReport with no appended segment or new version if this
+        /// handle is current. A stale handle raises ConflictError without retrying.
         /// With `on_existing="keep_new"`, incoming rows replace stored rows with the
         /// same entity and index interval. Input keys must be unique across batches
-        /// and the index non-null. Returns an AppendReport for the incoming segment.
+        /// and the index non-null. A retry can replace rows added by a concurrent
+        /// append. Returns an AppendReport for the incoming segment.
         #[allow(clippy::too_many_arguments)]
         #[pyo3(signature = (source, *, compression=None, max_rows_per_row_group=None, max_bytes_per_row_group=None, commit_retries=None, commit_metadata=None, on_existing="reject"))]
         fn append(
