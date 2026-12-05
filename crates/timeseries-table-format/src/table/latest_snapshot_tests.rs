@@ -65,6 +65,7 @@ async fn load_latest_state_sees_new_commits() -> TestResult {
     // Commit a new segment directly through the log (version 2).
     let log = TransactionLogStore::new(location.clone());
     let seg = SegmentMeta {
+        deletion_vector: None,
         path: "data/seg_0001.parquet".to_string(),
         format: FileFormat::Parquet,
         entity_layout: SegmentEntityLayout::Single(EntityIdentity::try_new(vec!["A".into()])?),

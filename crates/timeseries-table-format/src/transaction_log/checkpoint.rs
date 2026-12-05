@@ -37,7 +37,9 @@ use super::{
 };
 use crate::{
     coverage::serde::{read_entity_identity, write_entity_identity},
-    metadata::protocol::{RawTableProtocolRequirements, SUBSECOND_TIME_GRANULARITY_FEATURE},
+    metadata::protocol::{
+        DELETION_VECTORS_FEATURE, RawTableProtocolRequirements, SUBSECOND_TIME_GRANULARITY_FEATURE,
+    },
 };
 
 // Limit Parquet buffering across Arrow batches, as in the update rewrite writer.
@@ -66,9 +68,9 @@ fn bound_fields() -> Fields {
     .into()
 }
 
-fn schema<O: OffsetSizeTrait>() -> Schema {
+fn schema<O: OffsetSizeTrait>(with_deletion_vectors: bool) -> Schema {
     let bound = DataType::Struct(bound_fields());
-    Schema::new(vec![
+    let mut fields = vec![
         Field::new("path", GenericStringArray::<O>::DATA_TYPE, false),
         Field::new("entity_layout", GenericBinaryArray::<O>::DATA_TYPE, true),
         Field::new("index_min", bound.clone(), false),
@@ -76,7 +78,15 @@ fn schema<O: OffsetSizeTrait>() -> Schema {
         Field::new("row_count", DataType::UInt64, false),
         Field::new("file_size", DataType::UInt64, true),
         Field::new("coverage_path", GenericStringArray::<O>::DATA_TYPE, true),
-    ])
+    ];
+    if with_deletion_vectors {
+        fields.push(Field::new(
+            "deletion_vector",
+            GenericStringArray::<O>::DATA_TYPE,
+            true,
+        ));
+    }
+    Schema::new(fields)
 }
 
 fn encode_bounds<'a>(values: impl Iterator<Item = &'a IndexValue>) -> ArrayRef {
@@ -167,6 +177,8 @@ fn check_parquet_value_size(bytes: usize) -> Result<()> {
 
 fn encode_segment_batch(schema: Arc<Schema>, segments: &[&SegmentMeta]) -> Result<RecordBatch> {
     let mut layouts = LargeBinaryBuilder::new();
+    let with_vectors = schema.column_with_name("deletion_vector").is_some();
+    let mut vectors = arrow::array::LargeStringBuilder::new();
     let mut identity = Vec::new();
     let mut variable_bytes = 0u64;
     for segment in segments.iter().take(4096) {
@@ -175,6 +187,19 @@ fn encode_segment_batch(schema: Arc<Schema>, segments: &[&SegmentMeta]) -> Resul
         identity.clear();
         if let SegmentEntityLayout::Single(value) = &segment.entity_layout {
             write_entity_identity(&mut identity, value).map_err(external)?;
+        }
+        if with_vectors {
+            let vector = segment
+                .deletion_vector
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(external)?;
+            if let Some(value) = &vector {
+                check_parquet_value_size(value.len())?;
+                variable_bytes += value.len() as u64;
+            }
+            vectors.append_option(vector);
         }
         let lengths = [
             segment.path.len(),
@@ -198,32 +223,33 @@ fn encode_segment_batch(schema: Arc<Schema>, segments: &[&SegmentMeta]) -> Resul
     }
     let layouts = layouts.finish();
     let segments = &segments[..layouts.len()];
-    Ok(RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(LargeStringArray::from_iter_values(
-                segments.iter().map(|s| s.path.as_str()),
-            )),
-            Arc::new(layouts),
-            encode_bounds(segments.iter().map(|s| &s.index_min)),
-            encode_bounds(segments.iter().map(|s| &s.index_max)),
-            Arc::new(UInt64Array::from_iter_values(
-                segments.iter().map(|s| s.row_count),
-            )),
-            Arc::new(
-                segments
-                    .iter()
-                    .map(|s| s.file_size)
-                    .collect::<UInt64Array>(),
-            ),
-            Arc::new(
-                segments
-                    .iter()
-                    .map(|s| s.coverage_path.as_deref())
-                    .collect::<LargeStringArray>(),
-            ),
-        ],
-    )?)
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(LargeStringArray::from_iter_values(
+            segments.iter().map(|s| s.path.as_str()),
+        )),
+        Arc::new(layouts),
+        encode_bounds(segments.iter().map(|s| &s.index_min)),
+        encode_bounds(segments.iter().map(|s| &s.index_max)),
+        Arc::new(UInt64Array::from_iter_values(
+            segments.iter().map(|s| s.row_count),
+        )),
+        Arc::new(
+            segments
+                .iter()
+                .map(|s| s.file_size)
+                .collect::<UInt64Array>(),
+        ),
+        Arc::new(
+            segments
+                .iter()
+                .map(|s| s.coverage_path.as_deref())
+                .collect::<LargeStringArray>(),
+        ),
+    ];
+    if with_vectors {
+        columns.push(Arc::new(vectors.finish()));
+    }
+    Ok(RecordBatch::try_new(schema, columns)?)
 }
 
 pub(super) fn validate_checkpoint_state(state: &TableState) -> Result<()> {
@@ -262,6 +288,23 @@ pub(super) fn validate_checkpoint_state(state: &TableState) -> Result<()> {
             )));
         }
         validate_persisted_storage_path(path, "segment path").map_err(external)?;
+        if let Some(vector) = &segment.deletion_vector {
+            if !state
+                .table_meta
+                .required_reader_features()
+                .contains(DELETION_VECTORS_FEATURE)
+                || !state
+                    .table_meta
+                    .required_writer_features()
+                    .contains(DELETION_VECTORS_FEATURE)
+            {
+                return Err(external(
+                    super::TableProtocolError::MissingDeletionVectorFeatures,
+                ));
+            }
+            validate_persisted_storage_path(&vector.path, "deletion vector path")
+                .map_err(external)?;
+        }
         if let Some(path) = &segment.coverage_path {
             validate_persisted_storage_path(path, "segment coverage path").map_err(external)?;
         }
@@ -291,7 +334,12 @@ pub(super) fn encode_checkpoint(state: &TableState, output: impl Write + Send) -
         .set_max_row_group_bytes(Some(CHECKPOINT_ROW_GROUP_BYTES))
         .set_key_value_metadata(Some(vec![KeyValue::new(HEADER_KEY.to_owned(), metadata)]))
         .build();
-    let schema = Arc::new(schema::<i64>());
+    let schema = Arc::new(schema::<i64>(
+        state
+            .table_meta
+            .required_reader_features()
+            .contains(DELETION_VECTORS_FEATURE),
+    ));
     let options = ArrowWriterOptions::new()
         .with_properties(properties)
         .with_skip_arrow_metadata(true);
@@ -345,12 +393,16 @@ pub fn decode_checkpoint(
     }
     // Validate the v1 physical layout before asking Arrow for wider in-memory offsets.
     let on_disk = parquet_to_arrow_schema(footer.file_metadata().schema_descr(), None)?;
-    if on_disk.fields() != schema::<i32>().fields() {
+    let with_vectors = header
+        .table_meta
+        .required_reader_features()
+        .contains(DELETION_VECTORS_FEATURE);
+    if on_disk.fields() != schema::<i32>(with_vectors).fields() {
         return Err(ParquetError::General(
             "invalid checkpoint segment schema".into(),
         ));
     }
-    let options = ArrowReaderOptions::new().with_schema(Arc::new(schema::<i64>()));
+    let options = ArrowReaderOptions::new().with_schema(Arc::new(schema::<i64>(with_vectors)));
     let metadata = ArrowReaderMetadata::try_new(Arc::new(footer), options)?;
     let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(input, metadata);
     let mut segments = HashMap::new();
@@ -361,7 +413,18 @@ pub fn decode_checkpoint(
             let sizes = batch.column(5).as_primitive::<UInt64Type>();
             let paths = batch.column(6).as_string::<i64>();
             let coverage_path = paths.is_valid(row).then(|| paths.value(row));
+            let deletion_vector = if with_vectors {
+                let vectors = batch.column(7).as_string::<i64>();
+                vectors
+                    .is_valid(row)
+                    .then(|| serde_json::from_str(vectors.value(row)))
+                    .transpose()
+                    .map_err(external)?
+            } else {
+                None
+            };
             let segment = SegmentMeta {
+                deletion_vector,
                 path: path.to_owned(),
                 format: FileFormat::Parquet,
                 entity_layout: decode_layout(batch.column(1).as_binary::<i64>(), row)?,
@@ -405,7 +468,7 @@ mod tests {
             EntityIdentity::try_new(vec!["s".repeat(512 * 1024).into()]).map_err(external)?,
         );
         let rows = [&segment; 3];
-        let batch = encode_segment_batch(Arc::new(schema::<i64>()), &rows)?;
+        let batch = encode_segment_batch(Arc::new(schema::<i64>(false)), &rows)?;
         assert_eq!(batch.num_rows(), 2);
         state.segments.clear();
         for i in 0..3 {

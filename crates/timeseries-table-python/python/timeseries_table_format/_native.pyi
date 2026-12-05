@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from datetime import datetime
 from types import ModuleType
-from typing import Literal, Protocol
+from typing import Literal, Protocol, overload
 
 import pyarrow
 
@@ -42,7 +42,7 @@ class IndexIntervalOverlapError(TimeseriesTableError):
 
 class DuplicateIndexIntervalError(TimeseriesTableError):
     segment_path: str
-    """Path to the generated Parquet segment that contains the duplicate."""
+    """Generated segment path, or "append input" for a duplicate found during filtering."""
     example_identity: dict[str, str | int] | None
     """One complete identity, or `None` for a table without entity columns."""
     example_index_interval: str
@@ -117,6 +117,18 @@ class AppendReport:
         """Effective maximum estimated encoded bytes per output row group."""
         ...
 
+class KeepExistingAppendReport:
+    """Outcome of append with on_existing="keep_existing"."""
+
+    @property
+    def rows_skipped(self) -> int:
+        """Number of input rows whose keys were already present."""
+        ...
+    @property
+    def appended_segment(self) -> AppendReport | None:
+        """Committed segment, or None when every input key was already present."""
+        ...
+
 class UpdateRowsReport:
     """Result of assigning selected payload columns by complete row keys."""
 
@@ -184,7 +196,7 @@ class OptimizeReport:
 
     @property
     def candidate_source_segments(self) -> int:
-        """Mixed source segments selected from the starting snapshot."""
+        """Mixed or deletion-marked source segments selected from the starting snapshot."""
         ...
 
     @property
@@ -194,7 +206,7 @@ class OptimizeReport:
 
     @property
     def replacement_segments_written(self) -> int:
-        """Verified single-entity replacement segments written."""
+        """Verified replacement segments written."""
         ...
 
     @property
@@ -214,7 +226,7 @@ class OptimizeReport:
 
     @property
     def no_op(self) -> bool:
-        """Whether neither splitting nor compaction required a replacement."""
+        """Whether no live segments required rewriting."""
         ...
 
 class VacuumArtifact:
@@ -437,6 +449,7 @@ class TimeSeriesTable:
         """Open an existing time-series table at `table_root`."""
         ...
 
+    @overload
     def append(
         self,
         source: pyarrow.RecordBatch
@@ -449,6 +462,7 @@ class TimeSeriesTable:
         max_bytes_per_row_group: int | None = None,
         commit_retries: int | None = None,
         commit_metadata: dict[str, str] | None = None,
+        on_existing: Literal["reject", "keep_new"] = "reject",
     ) -> AppendReport:
         """Append Arrow data and return its commit report.
 
@@ -465,14 +479,18 @@ class TimeSeriesTable:
         max_bytes_per_row_group:
             Maximum estimated encoded bytes per output Parquet row group. `None` uses 128 MiB.
         commit_retries:
-            Maximum additional commit attempts across compatible, non-overlapping concurrent
-            appends. `None` uses three retries. Zero requires the version held by this handle.
-            The value must be between zero and 2**32 - 1.
+            Maximum additional commit attempts across compatible concurrent appends. `None` uses
+            three retries. Zero requires the version held by this handle. The value must be
+            between zero and 2**32 - 1.
         commit_metadata:
             String keys and values to record with the successful commit, for example
             `{"source": "alpaca", "feed": "sip"}`. Their combined UTF-8 size may be at
             most 64 KiB. Omit this argument or pass an empty dict to leave the commit
             unannotated.
+        on_existing:
+            "reject" raises an error for an existing key. "keep_new" replaces stored rows
+            with the same entity and index interval and appends new keys in the same commit.
+            "keep_new" requires a non-null index and unique input keys across all batches.
 
         Returns
         -------
@@ -488,8 +506,9 @@ class TimeSeriesTable:
         apply only to this append.
         Successful retries include intervening appends in this handle and report the successful
         base in `starting_version`. Each append keeps its own `commit_metadata` across retries.
-        Changes to table metadata or schema, rewrites, overlaps, active publishers and uncertain
-        outcomes stop retrying. Input is consumed once and is not recomputed;
+        Changes to table metadata or schema, rewrites, active publishers and uncertain outcomes
+        stop retrying. On retry, "reject" fails on overlapping keys and "keep_new" checks the
+        latest snapshot for rows to replace. Input is consumed once and is not recomputed;
         use `commit_retries=0` when it depends on values read from this snapshot.
 
         Raises
@@ -502,7 +521,7 @@ class TimeSeriesTable:
         OverflowError
             If `commit_retries` is negative or exceeds 2**32 - 1.
         IndexIntervalOverlapError
-            If incoming coverage overlaps committed coverage for the same entity.
+            If on_existing is "reject" and incoming coverage overlaps stored keys.
         DuplicateIndexIntervalError
             If two incoming rows for one entity occupy the same index interval.
         SchemaMismatchError
@@ -510,6 +529,35 @@ class TimeSeriesTable:
         TimeseriesTableError
             For other table, storage, transaction, or stream failures. The exception includes a
             `table_root` attribute.
+        """
+        ...
+
+    @overload
+    def append(
+        self,
+        source: pyarrow.RecordBatch
+        | pyarrow.Table
+        | pyarrow.RecordBatchReader
+        | _ArrowStreamExportable,
+        *,
+        compression: Literal["uncompressed", "snappy", "zstd"] | None = None,
+        max_rows_per_row_group: int | None = None,
+        max_bytes_per_row_group: int | None = None,
+        commit_retries: int | None = None,
+        commit_metadata: dict[str, str] | None = None,
+        on_existing: Literal["keep_existing"],
+    ) -> KeepExistingAppendReport:
+        """Skip keys already covered by their entity and index interval, even if payloads differ.
+
+        Every occurrence of a stored key counts as skipped. New keys must be unique
+        across all input batches, and the index must be non-null.
+        If a concurrent append adds a key retained for this commit, a retry raises
+        `IndexIntervalOverlapError`. Reopen the table and replay the full input
+        with `keep_existing`, using a fresh reader for a stream.
+        If every row was skipped, append checks the handle's version once. It returns
+        the skipped count if the version is current or raises `ConflictError` if the
+        table has advanced, regardless of `commit_retries`.
+        A full replay publishes no commit.
         """
         ...
 
@@ -580,7 +628,7 @@ class TimeSeriesTable:
         ...
 
     def optimize(self) -> OptimizeReport:
-        """Split mixed-entity segments and compact files per entity in one commit (1 GiB target).
+        """Remove masked rows, split mixed segments and compact files per entity in one commit (1 GiB target).
 
         Returns
         -------

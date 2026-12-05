@@ -34,7 +34,12 @@ async fn finished_segment_reuses_its_file_after_a_definite_conflict() -> TestRes
 
     assert!(matches!(
         stale
-            .publish_generated_parquet_segment(&mut finished, 2, &mut telemetry)
+            .publish_generated_parquet_segment(
+                &mut finished,
+                2,
+                ExistingRowPolicy::Reject,
+                &mut telemetry
+            )
             .await,
         Err(AppendError::Commit {
             source: CommitError::Conflict {
@@ -51,7 +56,12 @@ async fn finished_segment_reuses_its_file_after_a_definite_conflict() -> TestRes
 
     let mut candidate = TimeSeriesTable::open(location.clone()).await?;
     let report = candidate
-        .publish_generated_parquet_segment(&mut finished, 3, &mut telemetry)
+        .publish_generated_parquet_segment(
+            &mut finished,
+            3,
+            ExistingRowPolicy::Reject,
+            &mut telemetry,
+        )
         .await?;
     assert_eq!(report.starting_version, 2);
     assert_eq!(report.committed_version, 3);
@@ -108,6 +118,7 @@ async fn dropping_or_cancelling_a_retained_segment_only_removes_its_file() -> Te
                 .publish_generated_parquet_segment(
                     &mut finished,
                     2,
+                    ExistingRowPolicy::Reject,
                     &mut AppendTelemetry::new(false)
                 )
                 .await,
@@ -158,7 +169,12 @@ async fn cancelling_publication_after_a_conflict_preserves_the_winners_artifacts
         .collect::<Vec<_>>();
     assert!(matches!(
         stale
-            .publish_generated_parquet_segment(&mut finished, 2, &mut AppendTelemetry::new(false))
+            .publish_generated_parquet_segment(
+                &mut finished,
+                2,
+                ExistingRowPolicy::Reject,
+                &mut AppendTelemetry::new(false)
+            )
             .await,
         Err(AppendError::Commit {
             source: CommitError::Conflict { .. }
@@ -169,7 +185,12 @@ async fn cancelling_publication_after_a_conflict_preserves_the_winners_artifacts
         storage::pause_atomic_write_before_rename(temp.path().join(layout::current_rel_path()));
     let mut publication = Box::pin(async move {
         candidate
-            .publish_generated_parquet_segment(&mut finished, 3, &mut AppendTelemetry::new(false))
+            .publish_generated_parquet_segment(
+                &mut finished,
+                3,
+                ExistingRowPolicy::Reject,
+                &mut AppendTelemetry::new(false),
+            )
             .await
     });
     tokio::select! {

@@ -6,7 +6,7 @@ description: Build local time-series tables, update values by row key, and query
 # timeseries-table-format
 
 Build local time-series tables with immutable Parquet segments. The Python API
-tracks coverage, rejects overlapping appends, updates selected row values, and queries your tables with
+tracks coverage, handles overlapping downloads, updates selected row values, and queries your tables with
 DataFusion SQL.
 
 !!! note "Project status"
@@ -25,8 +25,8 @@ Follow these pages in order:
 
 1. Create a table root with an ordered index, index granularity, and optional entity
    columns.
-2. Append Parquet files as new segments. The table rejects duplicate or already
-   committed identity and index interval pairs.
+2. Append Arrow data or stream it from a Parquet file. Stored keys raise an error by default.
+   For a retry or a vendor correction, [choose an overlap policy](guides/reconcile_overlapping_downloads.md).
 3. Register the table in a `Session` and query it with SQL. Results are returned
    as `pyarrow.Table` objects.
 

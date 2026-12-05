@@ -148,12 +148,17 @@ impl TransactionLogStore {
                 first_unknown_action_version.get_or_insert(v);
             }
 
+            let mut has_deletion_vector = false;
             let mut commit_has_subsecond_coverage = false;
             for action in commit.actions {
                 observe(v, &action);
                 match action {
                     LogAction::AddSegment(meta) => {
                         validate_persisted_storage_path(&meta.path, "segment path")?;
+                        if let Some(vector) = &meta.deletion_vector {
+                            validate_persisted_storage_path(&vector.path, "deletion vector path")?;
+                            has_deletion_vector = true;
+                        }
                         if let Some(coverage_path) = &meta.coverage_path {
                             validate_persisted_storage_path(
                                 coverage_path,
@@ -201,6 +206,15 @@ impl TransactionLogStore {
                         })
                     }
                 }
+            }
+            if has_deletion_vector
+                && !table_meta.as_ref().is_some_and(|meta| {
+                    let feature = crate::metadata::protocol::DELETION_VECTORS_FEATURE;
+                    meta.required_reader_features().contains(feature)
+                        && meta.required_writer_features().contains(feature)
+                })
+            {
+                return Err(TableProtocolError::MissingDeletionVectorFeatures.into());
             }
             // The feature declaration can follow the coverage pointer in the same commit.
             if commit_has_subsecond_coverage
@@ -374,6 +388,7 @@ mod tests {
 
     fn sample_segment(id: &str) -> SegmentMeta {
         SegmentMeta {
+            deletion_vector: None,
             path: format!("data/{id}.parquet"),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::Single(
@@ -411,6 +426,7 @@ mod tests {
 
     fn segment_with_ts(id: &str, ts_min: i64, ts_max: i64) -> SegmentMeta {
         SegmentMeta {
+            deletion_vector: None,
             path: format!("data/{id}.parquet"),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::Single(

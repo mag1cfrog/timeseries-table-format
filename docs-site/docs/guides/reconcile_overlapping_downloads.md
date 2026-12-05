@@ -1,21 +1,45 @@
 # Reconcile overlapping downloads
 
-Use this workflow when a download contains both stored and new rows, or when a
-vendor revises previously downloaded values. An overlapping `append()` rejects
-the entire append. Skipping that download would also discard its new rows.
+## Retry a download and keep stored values
 
-Compare the download with the stored data before writing:
+Pass the whole Arrow download to `append` with `on_existing="keep_existing"`.
+For example, if Friday's close is already stored and the download contains Friday
+and Monday, this appends only Monday. Friday's stored close wins even if the
+vendor sent a different value for it.
 
-| Incoming row | Action in this example |
-|---|---|
-| Same key and same values | Skip it |
-| Same key with a revised close | Update the stored close |
-| New key | Append it |
+```python
+report = table.append(download, on_existing="keep_existing")
+segment = report.appended_segment
+rows_appended = segment.row_count if segment is not None else 0
+print(f"Appended {rows_appended} rows, skipped {report.rows_skipped}")
+```
 
-Accepting revisions is an application decision. If your dataset must preserve
-the original values, stop and report the revised rows instead of updating them.
+Replaying the same download skips every row and leaves the table version and
+history unchanged. The coverage bitmap matches all configured entity columns
+and the index interval. For an hourly table, two different timestamps within
+the same hour can match. Every occurrence of a stored key counts as skipped.
+A new key appearing twice in the download fails the append, even across batches.
 
-## Run the example
+## Accept the incoming rows as revisions
+
+Use `keep_new` when the download contains the complete row you want to keep for
+each key. If only Friday is stored, this call replaces Friday and adds Monday in
+one commit.
+
+```python
+report = table.append(download, on_existing="keep_new")
+print(f"Committed version {report.committed_version}")
+```
+
+Every input key must be unique. Even an identical replay writes a new version.
+Both keep policies require a non-null ordered index. Plain `table.append(download)`
+uses `reject` and fails the whole append on a stored key.
+
+## Review individual value changes
+
+Compare payloads explicitly when you need to report revisions, reject a changed
+value, or update only selected columns. The example below skips unchanged closes,
+updates revised closes, and appends new keys.
 
 The example uses daily closes keyed by `symbol`, `adjustment`, and `ts`. Both the
 stored data and the download use one canonical UTC-midnight timestamp per day,
@@ -31,7 +55,7 @@ Run it from the repository root with
 It uses a temporary directory and checks that replaying the download does not
 create another version. The documentation tests also exercise this script.
 
-## Compare every key and payload field
+### Compare every key and payload field
 
 Include all configured entity columns in the join. Joining only on symbol and
 timestamp would mix raw and adjusted prices. The example rejects null keys,
@@ -56,7 +80,7 @@ using the configured interval and carry the stored key into the update. Merely
 changing the anti join does not make an incoming timestamp a valid update key.
 See [Index granularity and conflicts](../concepts/index_granularity_and_conflicts.md).
 
-## Retry from the stored state
+### Retry from the stored state
 
 Run this recipe with one writer and keep the download file unchanged throughout
 reconciliation. It captures the table version before reading, passes that version

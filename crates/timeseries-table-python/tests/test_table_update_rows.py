@@ -591,6 +591,35 @@ def test_missing_source_file_preserves_storage_path(tmp_path):
     assert getattr(error.value, "path").endswith(missing.name)
 
 
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "checksum_mismatch"])
+def test_update_reports_deletion_vector_failure(tmp_path, missing):
+    table = create(tmp_path)
+    table.append(batch([row()], SCHEMA.names), on_existing="keep_new")
+    version = table.version()
+    (vector,) = (tmp_path / "_coverage" / "deletions").glob("*.roar")
+    if missing:
+        vector.unlink()
+    else:
+        vector.write_bytes(b"corrupt")
+    before = files(tmp_path)
+
+    with pytest.raises(ttf.TimeseriesTableError) as error:
+        table.update_rows(
+            batch([row(exchange=2, symbol="B")]),
+            columns=["value"],
+            expected_version=version,
+        )
+    if missing:
+        assert isinstance(error.value, ttf.StorageError)
+        assert getattr(error.value, "path") == vector.relative_to(tmp_path).as_posix()
+    else:
+        assert not isinstance(error.value, ttf.SchemaMismatchError)
+        assert "checksum mismatch" in str(error.value)
+        assert vector.relative_to(tmp_path).as_posix() in str(error.value)
+    assert table.version() == version
+    assert files(tmp_path) == before
+
+
 def test_stream_import_failure_releases_interface_and_preserves_cause(tmp_path):
     table = create(tmp_path)
 

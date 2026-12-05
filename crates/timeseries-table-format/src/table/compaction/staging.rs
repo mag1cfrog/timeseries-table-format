@@ -26,7 +26,7 @@ use crate::{
     },
     formats::parquet::{
         INSPECTION_BATCH_SIZE, compute_segment_coverage, compute_segment_entity_coverage,
-        segment_meta::segment_meta_from_parquet,
+        deletion_vector::with_visible_rows, segment_meta::inspect_segment,
     },
     metadata::{
         schema_compat::{SchemaCompatibilityError, require_table_schema, validate_file_metadata},
@@ -172,8 +172,8 @@ async fn read_input_coverage_and_row_count(
 }
 
 fn add_source_coverage(expected: &mut Coverage, source: &Coverage) -> Result<(), CompactError> {
-    if source.is_empty() || expected.intersection_cardinality(source) != 0 {
-        return Err(invalid("empty or overlapping source coverage"));
+    if expected.intersection_cardinality(source) != 0 {
+        return Err(invalid("overlapping source coverage"));
     }
     expected.union_inplace(source);
     Ok(())
@@ -183,10 +183,14 @@ fn validate_source_metadata(
     expected: &SegmentMeta,
     found: &SegmentMeta,
 ) -> Result<(), CompactError> {
-    let (field, expected_value, found_value) = if expected.row_count != found.row_count {
+    let physical_rows = expected
+        .deletion_vector
+        .as_ref()
+        .map_or(expected.row_count, |vector| vector.physical_row_count);
+    let (field, expected_value, found_value) = if physical_rows != found.row_count {
         (
             "row_count",
-            expected.row_count.to_string(),
+            physical_rows.to_string(),
             found.row_count.to_string(),
         )
     } else if expected.index_min != found.index_min {
@@ -249,12 +253,15 @@ async fn stage_group(
     for &source in &group.inputs {
         let source_path = Path::new(&source.path);
         storage::ensure_canonical_relative_storage_path(&source.path)?;
-        let (actual, _) = segment_meta_from_parquet(location, source_path, index).await?;
+        let (actual, _) = inspect_segment(location, source_path, index, Some(source)).await?;
         validate_source_metadata(source, &actual)?;
         let reader = storage::open_parquet_reader(location.as_ref(), source_path).await?;
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
         validate_file_metadata(&schema, builder.schema())?;
-        let mut stream = builder.with_batch_size(INSPECTION_BATCH_SIZE).build()?;
+        let selection = source.visible_row_selection(location).await?;
+        let mut stream =
+            with_visible_rows(builder.with_batch_size(INSPECTION_BATCH_SIZE), selection)?
+                .build()?;
         let alignment = BatchSchemaAlignment::for_historical_segment(
             stream.schema().clone(),
             logical,
@@ -272,7 +279,13 @@ async fn stage_group(
         }
     }
     writer.into_inner()?.finish().await?;
-    let (mut replacement, _) = segment_meta_from_parquet(location, Path::new(&path), index).await?;
+    let (mut replacement, _) = inspect_segment(
+        location,
+        Path::new(&path),
+        index,
+        group.inputs.first().copied(),
+    )
+    .await?;
     if replacement.row_count != rows {
         return Err(invalid("merged row count differs from the inputs"));
     }

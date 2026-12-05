@@ -17,6 +17,7 @@ fn single(values: &[&str]) -> SegmentEntityLayout {
 fn segment(path: &str, minute: u32, size: u64) -> SegmentMeta {
     let time = IndexValue::Timestamp(utc_datetime(2025, 1, 1, 0, minute, 0));
     SegmentMeta {
+        deletion_vector: None,
         path: path.to_owned(),
         format: Default::default(),
         entity_layout: single(&["AAPL"]),

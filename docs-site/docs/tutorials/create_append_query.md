@@ -68,6 +68,7 @@ Calling `optimize()` again in the example returns a successful no-op. Its
 starting and committed versions are equal, so it does not create another table
 version. Vacuum keeps files referenced by any retained commit, so readers
 of the earlier snapshot can still read the original file.
+After a partial replacement, optimize also removes masked rows from the rewritten files.
 
 ## 4. Query with SQL
 

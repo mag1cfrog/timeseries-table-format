@@ -30,14 +30,14 @@
 ## Built for time-series data
 
 `timeseries-table-format` turns Arrow data into managed tables backed by immutable files.
-It tracks which chronological windows exist for each
-entity, rejects overlapping appends, and exposes the result through DataFusion
-SQL.
+It tracks which index intervals each entity occupies and exposes the result through
+DataFusion SQL. Appends reject overlaps by default. For a retried download, choose
+`keep_existing` to skip stored keys or `keep_new` to accept incoming revisions.
 
 Use a Timestamp, Int64, or UInt64 column as the ordered index. The table format
 handles metadata, transactions, coverage, and segment discovery. Index
 granularity defines logical intervals, and each complete entity identity may
-have at most one row per interval, both within and across appends.
+have at most one visible row per interval in a snapshot.
 
 | Need | Built-in support |
 |---|---|

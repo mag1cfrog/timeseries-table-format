@@ -45,7 +45,7 @@ use crate::{
         serde::{coverage_to_bytes, entity_coverage_to_bytes},
     },
     formats::parquet::{
-        coverage::compute_coverage_bitmap_from_stream,
+        coverage::compute_coverage_bitmap_from_stream, deletion_vector::with_visible_rows,
         entity_coverage::compute_entity_coverage_from_stream, measured_file::MeasuredParquetFile,
         segment_meta::segment_meta_from_parquet,
     },
@@ -484,6 +484,8 @@ async fn rewrite_segment(
         .ok_or_else(|| invalid("missing canonical schema"))?;
     crate::metadata::schema_compat::validate_file_metadata(schema, builder.schema())
         .map_err(Box::new)?;
+    let selection = source.visible_row_selection(&staged.location).await?;
+    let builder = with_visible_rows(builder, selection)?;
     let mut reader = builder.with_batch_size(READ_ROWS).build()?;
     // Parquet omits schema metadata from decoded batches; the built reader agrees.
     let alignment = BatchSchemaAlignment::for_historical_segment(
@@ -520,15 +522,16 @@ async fn rewrite_segment(
         let mut pieces = Vec::new();
         let mut start = 0;
         while next.as_ref().is_some_and(|update| {
-            update.segment_index == segment_index && update.row < row + batch.num_rows() as u64
+            update.segment_index == segment_index
+                && update.visible_row_index < row + batch.num_rows() as u64
         }) {
             let update = next
                 .take()
                 .ok_or_else(|| invalid("missing prepared update"))?;
-            if update.row < row + start as u64 {
+            if update.visible_row_index < row + start as u64 {
                 return Err(invalid("duplicate or regressing prepared row"));
             }
-            let offset = (update.row - row) as usize;
+            let offset = (update.visible_row_index - row) as usize;
             if key_at(&key_batch, key_positions.len(), offset)? != update.key {
                 return Err(invalid("prepared key does not match source row"));
             }
@@ -578,8 +581,8 @@ async fn rewrite_segment(
     writer.into_inner()?.finish().await?;
     let (mut meta, _) = segment_meta_from_parquet(&staged.location, Path::new(path), index).await?;
     if meta.row_count != row
-        || meta.index_min != source.index_min
-        || meta.index_max != source.index_max
+        || (source.deletion_vector.is_none()
+            && (meta.index_min != source.index_min || meta.index_max != source.index_max))
     {
         return Err(invalid(
             "replacement row count or index bounds differ from source",

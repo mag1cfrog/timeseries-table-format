@@ -94,6 +94,10 @@ table coverage pointer, including for an empty table. The writer atomically upda
 `LATEST` after the file is complete. Retrying an interrupted publication checks an
 existing file for that version against log replay before reusing it.
 
+Tables with the `deletion_vectors` reader feature also store a nullable `deletion_vector`
+column. Each non-null string contains the same JSON descriptor as the segment's log entry,
+including its sidecar path, physical row count, and checksum.
+
 Keep the full transaction log. Both checkpoint publication and `vacuum` read the history,
 including commits older than the latest checkpoint.
 
@@ -101,17 +105,32 @@ including commits older than the latest checkpoint.
 1. Validate the Arrow reader schema before consuming batches or creating output.
 2. On the first append, preserve and adopt that schema. Otherwise, match fields by name and
    normalize exact or explicitly allowlisted lossless scalar types into registered field order.
-3. Stream normalized non-empty batches into one uniquely named table-owned Parquet segment.
+3. With `KeepExisting`, filter each batch against the snapshot's coverage bitmap and check
+   the remaining keys for duplicates across batches. Stream retained rows into one Parquet
+   segment. If every row was skipped, verify the snapshot version and return the skipped count.
 4. Inspect the finished segment and verify its exact registered `LogicalSchema`.
-5. Compute coverage, reject overlaps, and write attempt-owned coverage sidecars.
-6. Commit `AddSegment` + optional `UpdateTableMeta` + `UpdateTableCoverage`.
+5. Compute coverage, apply the overlap policy (reject by default), and write attempt-owned sidecars.
+6. Publish the segment and table coverage in the transaction log. For `KeepNew`, that commit
+   also removes fully replaced segments and updates partially replaced segments with their
+   deletion-vector sidecars.
+
+`table.writer_with_policy(schema, options, policy)` sets the overlap policy for the
+writer's lifetime. `KeepExisting` skips every occurrence of a stored key. Each new
+key may appear only once across all batches in a commit. `KeepNew` replaces stored
+rows and requires all input keys to be unique within the commit.
+`writer.commit_with_report()` returns the skipped-row count for that commit. If every
+row was skipped, the writer checks the handle's version once. A current handle
+reports the skipped count without publishing a commit. A stale handle returns a
+conflict regardless of the retry budget.
 
 `append` and `AppendWriter::commit` retry confirmed version conflicts up to three times
 by default, with bounded backoff using Tokio's timer. Retries reuse the completed Parquet
 file, metadata, and segment coverage. They require an established canonical schema,
 unchanged table metadata and protocol, and intervening commits that only append segments and
-update coverage. Actual overlap, active publishers, cleanup failures, and uncertain
-publication outcomes stop retrying. Success updates the handle to include intervening
+update coverage. If the finished segment overlaps a concurrent append, `KeepNew`
+recomputes replacements and the other policies return an overlap error. Active
+publishers, cleanup failures, and uncertain publication outcomes also stop retrying.
+Success updates the handle to include intervening
 appends; `AppendReport::starting_version` identifies the successful commit base.
 
 Use `table.append(AppendRequest::new(source).commit_retries(0))` or
@@ -123,11 +142,14 @@ Failed or cancelled commits do not expose a partially refreshed handle.
 ## Coverage and gaps
 - **Index interval IDs**: ordered-index values are mapped to discrete interval IDs using the
   configured index granularity.
-- **Overlap checks**: tables with entity columns reject an existing complete identity/index
-  interval pair; tables without entity columns reject an existing index interval.
+- **Overlap checks** use the complete entity identity and index interval. Tables without
+  entity columns use the index interval alone.
 - **Snapshots**: table coverage snapshots union segment coverage while preserving entity identity.
-- **Recovery**: if the snapshot sidecar is missing/corrupt, it is rebuilt from
-  segment coverage sidecars when possible.
+- **Coverage integrity and recovery**: before using a bitmap for overlap decisions,
+  the reader checks its bytes against the content ID in the log's sidecar path.
+  If the table snapshot is missing or fails validation, the reader rebuilds coverage
+  from the live segments. A segment bitmap with a mismatched ID fails the operation.
+  For legacy paths without an ID, the reader derives coverage from visible Parquet keys.
 - **Read-side metrics**: coverage ratio, missing runs, max gap length, and
   "last fully covered window" are computed against the current snapshot.
 

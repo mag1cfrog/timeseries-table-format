@@ -1,6 +1,6 @@
 # timeseries-table-format
 
-Append-only time-series table format with gap/overlap tracking.
+Time-series tables with immutable Parquet segments and coverage bitmaps for gap and overlap checks.
 
 This is the canonical Rust library. It owns the table engine, storage and
 coverage modules, and its optional DataFusion SQL integration.
@@ -24,6 +24,10 @@ cargo add timeseries-table-format
 ```rust
 use timeseries_table_format::{TableLocation, TimeSeriesTable};
 ```
+
+`table.append(source)` rejects overlaps by default. Use `table.append_keep_existing(source)`
+to retry a download or `table.append_keep_new(source)` to accept incoming replacements.
+For caller-controlled commits, pass an `ExistingRowPolicy` to `table.writer_with_policy`.
 
 The complete engine remains available through canonical module paths such as
 `timeseries_table_format::metadata`, `storage`, `table`, and `transaction_log`.

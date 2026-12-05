@@ -4,6 +4,12 @@ All notable changes to timeseries-table-format are documented here beginning
 with the unified 0.3.0 release. This is the only changelog updated for current
 Rust library, CLI, and Python releases.
 
+## Unreleased
+
+- Rust callers that construct `SegmentMeta` directly must set `deletion_vector: None`
+  for a segment with no hidden rows. Use `..` in struct patterns to ignore the new field.
+  Existing table logs with no deletion vector remain readable.
+
 ## 0.10.0
 
 

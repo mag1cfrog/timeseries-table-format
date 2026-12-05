@@ -476,6 +476,7 @@ mod tests {
         };
 
         let seg_meta = SegmentMeta {
+            deletion_vector: None,
             path: "data/nvda_1h_0001.parquet".to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::Single(

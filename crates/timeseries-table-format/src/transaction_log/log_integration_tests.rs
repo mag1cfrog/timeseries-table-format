@@ -76,6 +76,7 @@ fn sample_table_meta() -> TableMeta {
 
 fn sample_segment(id: &str, ts_hour: u32) -> SegmentMeta {
     SegmentMeta {
+        deletion_vector: None,
         path: format!("data/{id}.parquet"),
         format: FileFormat::Parquet,
         entity_layout: SegmentEntityLayout::Single(

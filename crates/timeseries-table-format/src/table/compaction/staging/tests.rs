@@ -62,6 +62,51 @@ async fn fixture(
 }
 
 #[tokio::test]
+async fn compact_after_checkpoint_writes_only_visible_rows() -> TestResult {
+    let temp = TempDir::new()?;
+    let (mut table, original) = fixture(temp.path()).await?;
+    let mut revision = original.slice(2, 1).columns().to_vec();
+    revision[2] = Arc::new(Float64Array::from(vec![99.0]));
+    table
+        .append_keep_new(RecordBatch::try_new(original.schema(), revision)?)
+        .await?;
+    assert!(
+        table
+            .state()
+            .segments
+            .values()
+            .any(|s| s.deletion_vector.is_some())
+    );
+    table.write_checkpoint().await?;
+    let mut reopened = TimeSeriesTable::open(table.location().clone()).await?;
+    assert_eq!(reopened.state(), table.state());
+
+    reopened.compact().await?;
+    let segments = &reopened.state().segments;
+    assert_eq!(segments.len(), 1);
+    let merged = segments.values().next().unwrap();
+    assert!(merged.deletion_vector.is_none());
+    let reader =
+        storage::open_parquet_reader(reopened.location().as_ref(), Path::new(&merged.path)).await?;
+    let batches: Vec<_> = ParquetRecordBatchStreamBuilder::new(reader)
+        .await?
+        .build()?
+        .try_collect()
+        .await?;
+    let merged = concat_batches(&original.schema(), &batches)?;
+    let mut values = merged
+        .column(2)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    values.sort_by(f64::total_cmp);
+    assert_eq!(values, [10.0, 12.5, 13.5, 99.0]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn planner_merge_preserves_payload_schema_coverage_and_live_snapshot() -> TestResult {
     let temp = TempDir::new()?;
     let (table, expected) = fixture(temp.path()).await?;
