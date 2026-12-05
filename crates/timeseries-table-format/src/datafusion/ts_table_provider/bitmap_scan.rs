@@ -11,9 +11,12 @@ use arrow::{
 };
 use datafusion::{
     catalog::Session,
-    common::{DFSchema, DataFusionError, Result, Statistics, tree_node::TreeNodeRecursion},
+    common::{
+        DFSchema, DataFusionError, Result, Statistics, config::ConfigOptions,
+        tree_node::TreeNodeRecursion,
+    },
     datasource::{
-        physical_plan::FileScanConfig,
+        physical_plan::{FileScanConfig, FileSource, ParquetSource},
         source::{DataSource, DataSourceExec},
     },
     execution::TaskContext,
@@ -21,9 +24,12 @@ use datafusion::{
         expr_fn::file_row_index, file_row_index::FileRowIndexFunc,
         input_file_name::InputFileNameFunc,
     },
+    logical_expr::Operator,
     physical_expr::{
         EquivalenceProperties, Partitioning, PhysicalExpr,
+        expressions::{BinaryExpr, Column, IsNotNullExpr, IsNullExpr, Literal, NotExpr},
         projection::{ProjectionExpr, ProjectionExprs},
+        split_conjunction,
     },
     physical_expr_adapter::rewrite::{
         expr_references_scalar_udf, rewrite_file_row_index_expr,
@@ -50,6 +56,56 @@ struct BitmapScan {
     projection: ProjectionExprs,
     schema: SchemaRef,
     limit: Option<usize>,
+}
+
+pub(super) fn with_predicate(
+    source: ParquetSource,
+    predicate: Arc<dyn PhysicalExpr>,
+    config: &ConfigOptions,
+) -> Result<Arc<dyn FileSource>> {
+    if config.execution.parquet.pushdown_filters {
+        // Both readers inherit this predicate before their projections diverge.
+        // The provider reports Inexact, so the full filter still runs on visible rows.
+        let filters = split_conjunction(&predicate)
+            .into_iter()
+            .filter(|expr| safe_on_deleted_rows(expr.as_ref()))
+            .cloned()
+            .collect();
+        if let Some(source) = source.try_pushdown_filters(filters, config)?.updated_node {
+            return Ok(source);
+        }
+    }
+    // With no decode filter, Parquet can still prune by statistics.
+    Ok(Arc::new(source.with_predicate(predicate)))
+}
+
+fn safe_on_deleted_rows(expr: &dyn PhysicalExpr) -> bool {
+    if expr.is::<Column>() || expr.is::<Literal>() {
+        return true;
+    }
+    // Arithmetic, casts and UDFs can fail or have side effects on a hidden row.
+    let supported = if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
+        matches!(
+            binary.op(),
+            Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+                | Operator::And
+                | Operator::Or
+                | Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom
+        )
+    } else {
+        expr.is::<IsNullExpr>() || expr.is::<IsNotNullExpr>() || expr.is::<NotExpr>()
+    };
+    supported
+        && expr
+            .children()
+            .iter()
+            .all(|child| safe_on_deleted_rows(child.as_ref()))
 }
 
 pub(super) fn plan(

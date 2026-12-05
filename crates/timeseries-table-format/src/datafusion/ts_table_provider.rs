@@ -480,8 +480,7 @@ impl TableProvider for TsTableProvider {
                 .get::<bitmap_scan::VisibilityMask>()
                 .is_some()
         });
-        let mut parquet_source =
-            ParquetSource::new(Arc::clone(&self.schema)).with_predicate(exact_predicate);
+        let mut parquet_source = ParquetSource::new(Arc::clone(&self.schema));
         if has_bitmap
             || !self.schema.metadata().is_empty()
             || self
@@ -498,10 +497,14 @@ impl TableProvider for TsTableProvider {
                 }));
         }
 
-        let mut builder =
-            FileScanConfigBuilder::new(self.object_store_url.clone(), Arc::new(parquet_source))
-                .with_projection_indices(projection.cloned())?
-                .with_limit(if has_bitmap { None } else { limit });
+        let parquet_source = if has_bitmap && !filters.is_empty() {
+            bitmap_scan::with_predicate(parquet_source, exact_predicate, state.config_options())?
+        } else {
+            Arc::new(parquet_source.with_predicate(exact_predicate))
+        };
+        let mut builder = FileScanConfigBuilder::new(self.object_store_url.clone(), parquet_source)
+            .with_projection_indices(projection.cloned())?
+            .with_limit(if has_bitmap { None } else { limit });
 
         if files.is_empty() {
             // An empty scan still needs one partition for downstream sort/aggregate plans.

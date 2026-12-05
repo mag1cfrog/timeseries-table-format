@@ -95,6 +95,49 @@ def test_filter_pushdown_preserves_query_results(tmp_path, registration, streami
             assert actual.cast(expected.schema).equals(expected), (pushdown, query)
 
 
+def test_fragmented_deletion_vector_after_parquet_filter(tmp_path):
+    root = str(tmp_path / "table")
+    table = ttf.TimeSeriesTable.create(
+        table_root=root, index_column="k", index_type="int64", index_granularity=1
+    )
+    keys = range(512)
+    for rows, replacing in ((keys, False), (keys[::2], True)):
+        table.append(
+            pa.table(
+                {
+                    "k": rows,
+                    "q": [k % 3 for k in rows],
+                    "divisor": [1 if replacing else k % 2 for k in rows],
+                }
+            ),
+            max_rows_per_row_group=32,
+            on_existing="keep_new" if replacing else "reject",
+        )
+
+    session = ttf.Session()
+    session.register_tstable("series", root)
+    where = "FROM series WHERE q = 1 AND 10 / divisor > 0 ORDER BY k"
+    matches = keys[1::3]
+    for enabled in (False, True):
+        session.sql(f"SET datafusion.execution.parquet.pushdown_filters = {enabled}")
+        assert session.sql(
+            "SELECT k, file_row_index() AS pos " + where
+        ).to_pydict() == {
+            "k": list(matches),
+            "pos": [k if k % 2 else k // 2 for k in matches],
+        }
+        plan = session.sql("EXPLAIN ANALYZE SELECT k " + where).to_pylist()
+        scan = next(
+            line
+            for row in plan
+            for line in row["plan"].splitlines()
+            if "Bitmap visibility" in line
+        )
+        # Every row group contains all three q values in both files.
+        pruned = sum(k % 3 != 1 for rows in (keys, keys[::2]) for k in rows)
+        assert f"pushdown_rows_pruned={pruned if enabled else 0}," in scan
+
+
 def test_session_enables_filter_pushdown_by_default():
     session = ttf.Session()
     session.sql("SET datafusion.catalog.information_schema = true")
