@@ -85,26 +85,38 @@ impl TimeSeriesTable {
             let read_error = |source| {
                 AppendError::segment_coverage_read_failed(old.path.clone(), path.to_owned(), source)
             };
-            let matched_rows = match coverage {
+            let (stored_keys, matched_rows) = match coverage {
                 IncomingCoverage::Global(keys) => {
                     let old_keys = self
                         .read_global_coverage(Path::new(path), CoverageSource::Segment(old))
                         .await
                         .map_err(read_error)?;
-                    u128::from(keys.intersection_cardinality(&old_keys))
+                    (
+                        u128::from(old_keys.cardinality()),
+                        u128::from(keys.intersection_cardinality(&old_keys)),
+                    )
                 }
                 IncomingCoverage::ByEntity(keys) => {
                     let old_keys = self
                         .read_entity_coverage(Path::new(path), CoverageSource::Segment(old))
                         .await
                         .map_err(read_error)?;
-                    keys.intersection_cardinality(&old_keys)
+                    (
+                        old_keys.cardinality(),
+                        keys.intersection_cardinality(&old_keys),
+                    )
                 }
             };
+            if stored_keys > u128::from(old.row_count) {
+                return Err(AppendError::ReplacementKeysMismatch {
+                    path: old.path.clone(),
+                });
+            }
             if matched_rows == 0 {
                 continue;
             }
             if matched_rows == u128::from(old.row_count) {
+                self.validate_full_replacement(old).await?;
                 plan.removed.push(old.path.clone());
             } else {
                 self.mask_replaced_rows(old, &coverage, matched_rows, &mut plan)
@@ -119,6 +131,32 @@ impl TimeSeriesTable {
             });
         }
         Ok(plan)
+    }
+
+    async fn validate_full_replacement(&self, segment: &SegmentMeta) -> Result<(), AppendError> {
+        // Coverage omits null index values, so matching every key alone cannot prove
+        // that every live physical row will be replaced.
+        let mut file =
+            open_parquet_reader(self.location().as_ref(), Path::new(&segment.path)).await?;
+        let footer =
+            file.get_metadata(None)
+                .await
+                .context(super::error::ReadReplacementKeysSnafu {
+                    path: &segment.path,
+                })?;
+        let physical_rows = match &segment.deletion_vector {
+            Some(vector) => {
+                vector.read(self.location(), segment.row_count).await?;
+                vector.physical_row_count
+            }
+            None => segment.row_count,
+        };
+        if u64::try_from(footer.file_metadata().num_rows()).ok() != Some(physical_rows) {
+            return Err(AppendError::ReplacementKeysMismatch {
+                path: segment.path.clone(),
+            });
+        }
+        Ok(())
     }
 
     async fn mask_replaced_rows(

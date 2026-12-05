@@ -980,6 +980,39 @@ def _coverage_path(root, version, action):
 
 
 @pytest.mark.parametrize("entity_columns", [[], ["symbol"]])
+@pytest.mark.parametrize("second_key", [2, None], ids=["distinct-keys", "null-index"])
+def test_keep_new_rejects_undercounted_segment(tmp_path, entity_columns, second_key):
+    table = ttf.TimeSeriesTable.create(
+        table_root=str(tmp_path),
+        index_column="ts",
+        index_type="int64",
+        index_granularity=1,
+        entity_columns=entity_columns,
+    )
+    original = pa.table({"ts": [1, second_key], "symbol": ["A", "A"]})
+    table.append(original)
+    path = tmp_path / "_timeseries_log" / "0000000002.json"
+    commit = json.loads(path.read_bytes())
+    segment = next(
+        action["AddSegment"] for action in commit["actions"] if "AddSegment" in action
+    )
+    segment["row_count"] = 1
+    path.write_text(json.dumps(commit))
+
+    table = ttf.TimeSeriesTable.open(str(tmp_path))
+    files = _data_and_coverage_files(tmp_path)
+    with pytest.raises(ttf.TimeseriesTableError, match="row count differ"):
+        table.append(original.slice(0, 1), on_existing="keep_new")
+    assert table.version() == ttf.TimeSeriesTable.open(str(tmp_path)).version() == 2
+    assert _data_and_coverage_files(tmp_path) == files
+    session = ttf.Session()
+    session.register_tstable("prices", str(tmp_path))
+    assert session.sql("SELECT ts FROM prices ORDER BY ts NULLS LAST").column(
+        0
+    ).to_pylist() == [1, second_key]
+
+
+@pytest.mark.parametrize("entity_columns", [[], ["symbol"]])
 def test_keep_new_rejects_swapped_segment_coverage(tmp_path, entity_columns):
     table = ttf.TimeSeriesTable.create(
         table_root=str(tmp_path),
