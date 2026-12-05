@@ -198,6 +198,54 @@ def test_keep_new_replaces_rows_in_matching_intervals(tmp_path, start, expected_
     )
 
 
+def test_fragmented_keep_new_sql_scan_across_row_groups_and_schemas(tmp_path):
+    root = str(tmp_path / "table")
+    table = ttf.TimeSeriesTable.create(
+        table_root=root, index_column="k", index_type="int64", index_granularity=1
+    )
+    keys = range(1025)
+    table.append(pa.table({"k": keys, "value": keys}), max_rows_per_row_group=31)
+    table.add_columns(pa.schema([pa.field("label", pa.string())]))
+    even = keys[::2]
+    table.append(
+        pa.table(
+            {"k": even, "value": [-k for k in even], "label": ["new"] * len(even)}
+        ),
+        on_existing="keep_new",
+        max_rows_per_row_group=31,
+    )
+
+    session = ttf.Session()
+    session.register_tstable("series", root)
+    assert session.sql("SELECT COUNT(*) FROM series").column(0).to_pylist() == [
+        len(keys)
+    ]
+    assert session.sql("SELECT COUNT(label) FROM series").column(0).to_pylist() == [
+        len(even)
+    ]
+    result = session.sql(
+        "SELECT label, value FROM series WHERE k BETWEEN 121 AND 190 ORDER BY k LIMIT 7"
+    )
+    assert result.to_pydict() == {
+        "label": [None, "new", None, "new", None, "new", None],
+        "value": [121, -122, 123, -124, 125, -126, 127],
+    }
+
+    physical_rows = session.sql(
+        "SELECT k, file_row_index() AS pos, input_file_name() AS path FROM series "
+        "WHERE k BETWEEN 121 AND 124 ORDER BY k"
+    ).to_pydict()
+    assert physical_rows["pos"] == [121, 61, 123, 62]
+    old_path, new_path = physical_rows["path"][:2]
+    assert old_path != new_path
+    assert physical_rows["path"] == [old_path, new_path, old_path, new_path]
+    limited = session.sql(
+        "SELECT file_row_index(), input_file_name() FROM series LIMIT 1"
+    )
+    assert limited.num_rows == 1
+    assert limited.column(1)[0].as_py() in (old_path, new_path)
+
+
 @pytest.mark.parametrize("on_existing", ["keep_existing", "keep_new"])
 def test_duplicate_new_key_in_stream_preserves_typed_error(tmp_path, on_existing):
     table, root = _create_table(tmp_path)

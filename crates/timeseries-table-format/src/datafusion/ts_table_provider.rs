@@ -1,3 +1,4 @@
+mod bitmap_scan;
 mod segment_pruning;
 #[cfg(test)]
 mod tests;
@@ -87,6 +88,10 @@ impl ParquetFileReaderFactory for TableReaderFactory {
         metrics: &ExecutionPlanMetricsSet,
     ) -> DFResult<Box<dyn AsyncFileReader + Send>> {
         let path = file.object_meta.location.to_string();
+        let expected_rows = file
+            .extensions
+            .get::<bitmap_scan::VisibilityMask>()
+            .map(|mask| mask.0.len());
         let inner = self
             .inner
             .create_reader(partition_index, file, metadata_size_hint, metrics)?;
@@ -94,6 +99,7 @@ impl ParquetFileReaderFactory for TableReaderFactory {
             inner,
             table_schema: Arc::clone(&self.table_schema),
             path,
+            expected_rows,
         }))
     }
 }
@@ -102,6 +108,7 @@ struct TableReader {
     inner: Box<dyn AsyncFileReader + Send>,
     table_schema: SchemaRef,
     path: String,
+    expected_rows: Option<usize>,
 }
 
 impl AsyncFileReader for TableReader {
@@ -123,6 +130,15 @@ impl AsyncFileReader for TableReader {
         async move {
             let metadata = self.inner.get_metadata(options).await?;
             let footer = metadata.file_metadata();
+            if let Some(rows) = self.expected_rows
+                && usize::try_from(footer.num_rows()).ok() != Some(rows)
+            {
+                return Err(ParquetError::General(format!(
+                    "{}: deletion vector specifies {rows} rows, Parquet file has {}",
+                    self.path,
+                    footer.num_rows()
+                )));
+            }
             let file_schema =
                 parquet_to_arrow_schema(footer.schema_descr(), footer.key_value_metadata())?;
             validate_file_metadata(&self.table_schema, &file_schema)
@@ -419,29 +435,6 @@ impl TableProvider for TsTableProvider {
                 .unwrap_or_else(|| lit(true))
         };
 
-        // Build Parquet scan plan (DataSourceExec + ParquetSource)
-        let mut parquet_source = ParquetSource::new(Arc::clone(&self.schema))
-            .with_predicate(Arc::clone(&exact_predicate));
-        if !self.schema.metadata().is_empty()
-            || self
-                .schema
-                .flattened_fields()
-                .iter()
-                .any(|field| !field.metadata().is_empty())
-        {
-            let store = state.runtime_env().object_store(&self.object_store_url)?;
-            parquet_source =
-                parquet_source.with_parquet_file_reader_factory(Arc::new(TableReaderFactory {
-                    inner: DefaultParquetFileReaderFactory::new(store),
-                    table_schema: Arc::clone(&self.schema),
-                }));
-        }
-
-        let mut builder =
-            FileScanConfigBuilder::new(self.object_store_url.clone(), Arc::new(parquet_source))
-                .with_projection_indices(projection.cloned())?
-                .with_limit(limit);
-
         let selected =
             self.prune_segments_by_metadata(segments, &metadata_filters, &pruning_predicate)?;
         span.record("selected_segments", selected.len());
@@ -449,10 +442,7 @@ impl TableProvider for TsTableProvider {
             "pruned_segments",
             total_candidate_segments.saturating_sub(selected.len()),
         );
-        if selected.is_empty() {
-            // An empty scan still needs one partition for downstream sort/aggregate plans.
-            builder = builder.with_file_group(FileGroup::new(vec![]));
-        }
+        let mut files = Vec::with_capacity(selected.len());
         for seg in selected {
             let file_size = self.segment_file_size(seg).await?;
             let location = self
@@ -474,18 +464,58 @@ impl TableProvider for TsTableProvider {
                 .await
                 .map_err(df_external)?
             {
-                Some(selection) => pf.with_extension(
-                    datafusion::datasource::physical_plan::parquet::ParquetRowSelection::new(
-                        selection,
+                Some(selection) => match selection.as_mask() {
+                    Some(mask) => pf.with_extension(bitmap_scan::VisibilityMask(mask.clone())),
+                    None => pf.with_extension(
+                        datafusion::datasource::physical_plan::parquet::ParquetRowSelection::new(
+                            selection,
+                        ),
                     ),
-                ),
+                },
                 None => pf,
             };
-            builder = builder.with_file(pf);
+            files.push(pf);
         }
 
-        // Produce the execution plan
-        let plan = DataSourceExec::from_data_source(builder.build());
-        Ok(plan)
+        let has_bitmap = files.iter().any(|file| {
+            file.extensions
+                .get::<bitmap_scan::VisibilityMask>()
+                .is_some()
+        });
+        let mut parquet_source =
+            ParquetSource::new(Arc::clone(&self.schema)).with_predicate(exact_predicate);
+        if has_bitmap
+            || !self.schema.metadata().is_empty()
+            || self
+                .schema
+                .flattened_fields()
+                .iter()
+                .any(|field| !field.metadata().is_empty())
+        {
+            let store = state.runtime_env().object_store(&self.object_store_url)?;
+            parquet_source =
+                parquet_source.with_parquet_file_reader_factory(Arc::new(TableReaderFactory {
+                    inner: DefaultParquetFileReaderFactory::new(store),
+                    table_schema: Arc::clone(&self.schema),
+                }));
+        }
+
+        let mut builder =
+            FileScanConfigBuilder::new(self.object_store_url.clone(), Arc::new(parquet_source))
+                .with_projection_indices(projection.cloned())?
+                .with_limit(if has_bitmap { None } else { limit });
+
+        if files.is_empty() {
+            // An empty scan still needs one partition for downstream sort/aggregate plans.
+            builder = builder.with_file_group(FileGroup::new(vec![]));
+        }
+        for file in files {
+            builder = builder.with_file(file);
+        }
+        let config = builder.build();
+        if has_bitmap {
+            return bitmap_scan::plan(config, state, limit.filter(|_| filters.is_empty()));
+        }
+        Ok(DataSourceExec::from_data_source(config))
     }
 }
