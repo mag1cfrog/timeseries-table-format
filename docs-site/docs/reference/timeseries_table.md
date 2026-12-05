@@ -305,6 +305,34 @@ Apply mode can remove some files before a later deletion fails. In that case,
 `VacuumApplyError.path` identifies the file that failed. The exception is also a `StorageError`,
 so existing storage-error handlers continue to catch it.
 
+**Recovering from a directory sync failure.** If apply publishes `OLDEST_RETAINED`
+and then fails to sync the log directory, Python raises
+a `StorageError` without a partial report. Earlier snapshots may already be unavailable even
+though this attempt has not deleted any files.
+
+Use the cutoff from the failed call. If you started with a default preview, save
+`cutoff = plan.older_than` before the first apply and pass it to both attempts.
+Run a dry-run to read the oldest snapshot version currently visible.
+
+```python
+preview = table.vacuum(cutoff, apply=False)
+print(preview.oldest_retained_version_before)
+```
+
+The `before` field shows the boundary the dry-run observed. The `after` field shows what
+apply would retain. Once storage is healthy, retry with the same cutoff to confirm the
+boundary is durable and finish deleting eligible files.
+
+```python
+report = table.vacuum(cutoff, apply=True)
+```
+
+If you called `table.vacuum(apply=True)` directly with the default window, the exception
+does not contain the original cutoff. Start a new preview with `plan = table.vacuum()`.
+Read `plan.oldest_retained_version_before` to check the visible boundary. The new cutoff
+may expire additional snapshots, so check `plan.oldest_retained_version_after` and the
+removable files before applying that plan with `table.vacuum(plan.older_than, apply=True)`.
+
 ::: timeseries_table_format.VacuumArtifact
     options:
       members: true
