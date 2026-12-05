@@ -236,16 +236,17 @@ window for a recurring maintenance job, specify the number of days:
 ```bash
 tstable vacuum \
   --table ./data/my_table \
-  --retention-days 30
+  --retention-days 30 | tee vacuum-preview.txt
 ```
 
-Each invocation measures the window from its UTC start time. To apply the exact cutoff
-from a preview, pass the report's `older_than` timestamp:
+Each invocation measures the window from its UTC start time. After reviewing the saved
+preview, use its `older_than` timestamp to apply the same cutoff.
 
 ```bash
+cutoff=$(sed -n 's/^older_than: //p' vacuum-preview.txt)
 tstable vacuum \
   --table ./data/my_table \
-  --older-than 2026-08-01T00:00:00Z \
+  --older-than "$cutoff" \
   --apply
 ```
 
@@ -301,8 +302,7 @@ Run a dry-run with the original cutoff and read `oldest_retained_version_before`
 current boundary. Once storage is healthy, retry apply with the same cutoff.
 
 ```bash
-# Use the timestamp from the original --older-than argument or the saved preview.
-cutoff=2026-08-01T00:00:00Z
+cutoff=$(sed -n 's/^older_than: //p' vacuum-preview.txt)
 tstable vacuum --table ./data/my_table --older-than "$cutoff"
 tstable vacuum --table ./data/my_table --older-than "$cutoff" --apply
 ```
