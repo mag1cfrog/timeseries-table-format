@@ -290,7 +290,9 @@ earliest retained snapshot before and after vacuum. Dry-run previews the change.
 reports the actual boundary, including in a partial report if a later file deletion fails.
 A change from 5 to 8 expires versions 5 through 7, even when vacuum deletes zero files.
 
-`VacuumReport.artifacts` contains every regular file considered under `data/` and `_coverage/`.
+`VacuumReport.artifacts` lists regular files under `data/` and `_coverage/`. If both scans reach
+the same directory entry, vacuum counts it once and reports its table-managed path when available.
+Separate hard links count as separate entries.
 Each artifact has a disposition (`retained`, `removable`, `deleted`, or `already_absent`) and a
 reason. `already_absent` means vacuum found a candidate missing before deletion; its last observed
 size is counted in `already_absent_bytes`, not `deleted_bytes`. The report also provides matching

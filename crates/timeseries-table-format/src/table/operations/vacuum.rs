@@ -124,7 +124,8 @@ pub struct VacuumReport {
     pub older_than: DateTime<Utc>,
     /// Requested vacuum behavior.
     pub mode: VacuumMode,
-    /// Every regular file considered below `data/` and `_coverage/`.
+    /// One artifact per directory entry below `data/` and `_coverage/`.
+    /// When scan paths overlap, a table-managed path takes precedence.
     pub artifacts: Vec<VacuumArtifact>,
     /// Number of files considered by this invocation.
     pub considered_files: usize,
@@ -399,6 +400,52 @@ fn retain_published_additions(paths: &mut HashMap<String, u64>, commit: &Commit)
 }
 
 const VACUUM_DIRECTORIES: [&str; 2] = ["data", "_coverage"];
+
+async fn list_vacuum_files(
+    table: &TimeSeriesTable,
+) -> Result<Vec<StorageFileMetadata>, StorageError> {
+    use std::collections::hash_map::Entry;
+    let location = table.location().as_ref();
+    let mut files: Vec<StorageFileMetadata> = Vec::new();
+    let mut directory_ids = HashMap::new();
+    let mut entries = HashMap::new();
+    for directory in VACUUM_DIRECTORIES {
+        for file in storage::list_files(location, Path::new(directory)).await? {
+            let (parent, name) = file
+                .path
+                .rsplit_once('/')
+                .unwrap_or(("", file.path.as_str()));
+            let id = match directory_ids.entry(parent.to_owned()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(storage::local_object_id(location, Path::new(parent)).await?)
+                }
+            };
+            // Unlink removes a name in a directory. Distinct hard links have separate names.
+            if let Some(id) = id {
+                match entries.entry((id.to_owned(), name.to_owned())) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(files.len());
+                    }
+                    Entry::Occupied(entry) => {
+                        let previous = &mut files[*entry.get()];
+                        let preference =
+                            |path: &str| artifact_kind(path) == ArtifactKind::Unrecognized;
+                        if (preference(&file.path), &file.path)
+                            < (preference(&previous.path), &previous.path)
+                        {
+                            *previous = file;
+                        }
+                        continue;
+                    }
+                }
+            }
+            files.push(file);
+        }
+    }
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
+}
 
 async fn include_retained_file_aliases<'a>(
     table: &TimeSeriesTable,
@@ -720,19 +767,13 @@ impl TimeSeriesTable {
             }
             let oldest = self.log.load_oldest_retained_version().await?;
             let (versions, mut retained) = retained_paths(self, older_than, oldest).await?;
-            let mut files = Vec::new();
-            for directory in VACUUM_DIRECTORIES {
-                files.extend(
-                    storage::list_files(self.location().as_ref(), Path::new(directory)).await?,
-                );
-            }
+            let files = list_vacuum_files(self).await?;
             include_retained_file_aliases(
                 self,
                 &mut retained,
                 files.iter().map(|file| file.path.as_str()),
             )
             .await?;
-            files.sort_by(|left, right| left.path.cmp(&right.path));
 
             let mut artifacts = Vec::with_capacity(files.len());
             for file in files {
@@ -931,6 +972,42 @@ mod tests {
         assert_eq!(applied.deleted_files, 1);
         assert!(!dir.path().join(orphan).exists());
         assert_eq!(fs::read(dir.path().join(referenced))?, b"coverage");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vacuum_counts_each_directory_entry_once_when_scan_roots_overlap() -> TestResult {
+        let dir = TempDir::new()?;
+        let location = TableLocation::local(dir.path());
+        let table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
+        fs::create_dir_all(dir.path().join("data/coverage/table"))?;
+        std::os::unix::fs::symlink("data/coverage", dir.path().join("_coverage"))?;
+        let first = "_coverage/table/first.roar";
+        let second = "_coverage/table/second.roar";
+        write_new(location.as_ref(), Path::new(first), b"old").await?;
+        fs::hard_link(dir.path().join(first), dir.path().join(second))?;
+        mark_expired(&dir.path().join(first))?;
+
+        for mode in [VacuumMode::DryRun, VacuumMode::Apply] {
+            let report = table.vacuum(expired_cutoff(), mode).await?;
+            let paths: Vec<_> = report
+                .artifacts
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect();
+            assert_eq!(paths, [first, second]);
+            assert_eq!((report.considered_files, report.considered_bytes), (2, 6));
+            assert_eq!((report.retained_files, report.retained_bytes), (0, 0));
+            if mode == VacuumMode::DryRun {
+                assert_eq!((report.removable_files, report.removable_bytes), (2, 6));
+            } else {
+                assert_eq!((report.deleted_files, report.deleted_bytes), (2, 6));
+            }
+            for path in paths {
+                assert_eq!(dir.path().join(path).is_file(), mode == VacuumMode::DryRun);
+            }
+        }
         Ok(())
     }
 
