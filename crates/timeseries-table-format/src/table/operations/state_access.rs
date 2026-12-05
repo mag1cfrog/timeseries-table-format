@@ -15,6 +15,17 @@ use crate::{
 #[snafu(module, visibility(pub(crate)))]
 #[non_exhaustive]
 pub enum TableStateAccessError {
+    /// Vacuum expired the snapshot held by this handle.
+    #[snafu(display(
+        "Snapshot version {version} has expired. The oldest retained version is {oldest}."
+    ))]
+    SnapshotExpired {
+        /// Version held by this handle.
+        version: u64,
+        /// Earliest retained table version.
+        oldest: u64,
+    },
+
     /// Latest metadata no longer describes a time-series table.
     #[snafu(display("Latest table kind is {kind:?}, expected a time-series table"))]
     NotTimeSeries {
@@ -39,23 +50,42 @@ fn time_series_index_from_state(state: &TableState) -> Result<IndexSpec, TableSt
 }
 
 impl TimeSeriesTable {
+    /// Return the oldest version still retained by applied vacuum, including on a stale handle.
+    /// An existing table with no published retention boundary starts at version 1.
+    pub async fn oldest_retained_version(&self) -> Result<u64, TableError> {
+        self.log
+            .load_oldest_retained_version()
+            .await
+            .map_err(TableStateAccessError::from)
+            .context(crate::table::error::StateAccessSnafu)
+    }
+
     /// Preview the contiguous range of versions to retain for an inclusive UTC cutoff.
     ///
     /// A version stays in the range until its successor's commit timestamp is strictly
     /// before the cutoff. The first commit at or after the cutoff therefore protects
     /// its predecessor and every later version, even if a writer's clock goes backwards.
-    /// This handle's snapshot version is always retained and is the end of the range.
+    /// The range ends at this handle's version. An expired handle returns a snapshot-expired error.
     /// Call [`Self::refresh`] to include newer commits.
     ///
-    /// Reads commit files only. The result is advisory and does not expire any versions.
+    /// The preview respects the persisted retention boundary and does not expire any versions.
     ///
     /// # Errors
-    /// Returns [`TableError::StateAccess`] if a required commit cannot be read or decoded.
+    /// Returns [`TableError::StateAccess`] if the handle has expired or the retention
+    /// boundary or a required commit cannot be read or decoded.
     pub async fn versions_to_retain_since(
         &self,
         cutoff: DateTime<Utc>,
     ) -> Result<RangeInclusive<u64>, TableError> {
         let latest = self.state.version;
+        let retained = self.oldest_retained_version().await?;
+        if latest < retained {
+            return Err(TableStateAccessError::SnapshotExpired {
+                version: latest,
+                oldest: retained,
+            })
+            .context(crate::table::error::StateAccessSnafu);
+        }
         for version in 1..=latest {
             let commit = self
                 .log
@@ -64,7 +94,7 @@ impl TimeSeriesTable {
                 .map_err(TableStateAccessError::from)
                 .context(crate::table::error::StateAccessSnafu)?;
             if let Some(oldest) = commit.retained_predecessor(cutoff) {
-                return Ok(oldest..=latest);
+                return Ok(oldest.max(retained)..=latest);
             }
         }
         Ok(latest..=latest)

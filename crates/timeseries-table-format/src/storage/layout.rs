@@ -49,6 +49,11 @@ pub fn current_rel_path() -> PathBuf {
     log_rel_dir().join(CURRENT_FILE_NAME)
 }
 
+/// Earliest snapshot still retained after vacuum.
+pub(crate) fn oldest_retained_rel_path() -> PathBuf {
+    log_rel_dir().join("OLDEST_RETAINED")
+}
+
 /// Persistent lock inode shared by local commit and recovery operations.
 pub(crate) fn commit_lock_rel_path() -> PathBuf {
     log_rel_dir().join("WRITE_LOCK")

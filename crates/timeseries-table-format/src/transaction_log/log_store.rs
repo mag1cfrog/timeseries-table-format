@@ -232,6 +232,29 @@ impl TransactionLogStore {
         Ok((commit, unknown_actions))
     }
 
+    pub(crate) async fn load_oldest_retained_version(&self) -> Result<u64, CommitError> {
+        let path = storage::layout::oldest_retained_rel_path();
+        let location = self.location.as_ref();
+        let read_error = |source| CommitError::Storage { source };
+        if !storage::regular_file_exists(location, &path)
+            .await
+            .map_err(read_error)?
+        {
+            return Ok(1);
+        }
+        let contents = storage::read_bounded_string(location, &path, 64)
+            .await
+            .map_err(read_error)?;
+        // Read CURRENT second so a concurrent commit and vacuum can advance both pointers.
+        let current = self.load_current_version().await?;
+        contents
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|version| (1..=current).contains(version))
+            .ok_or(CommitError::InvalidRetentionPointer { contents, current })
+    }
+
     /// Load the CURRENT version pointer.
     ///
     /// Behavior:
@@ -408,6 +431,8 @@ impl TransactionLogStore {
             {
                 return Err(CommitError::ExistingCheckpointPointer);
             }
+            // With CURRENT at zero, a leftover retention pointer cannot belong to this table.
+            self.load_oldest_retained_version().await?;
         }
 
         // No live cooperating writer can own this log while we hold the lock.

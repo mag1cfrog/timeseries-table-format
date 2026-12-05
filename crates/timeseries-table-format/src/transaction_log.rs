@@ -110,6 +110,15 @@ pub enum CommitError {
         current: u64,
     },
 
+    /// The persisted retention boundary is outside committed history or malformed.
+    #[snafu(display("Invalid OLDEST_RETAINED {contents:?} for committed version {current}"))]
+    InvalidRetentionPointer {
+        /// Contents of OLDEST_RETAINED.
+        contents: String,
+        /// Latest committed version.
+        current: u64,
+    },
+
     /// A published checkpoint could not be decoded for the selected version.
     #[snafu(display("Unable to read checkpoint {version}: {source}"))]
     CheckpointDecode {

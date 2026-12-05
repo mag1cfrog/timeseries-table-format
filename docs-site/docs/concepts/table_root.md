@@ -51,6 +51,16 @@ The commit writer and checkpoint writer each reserve a file named `WRITE_LOCK.pe
 beside their respective `WRITE_LOCK`. If a writer stops before renaming its temporary file,
 the next writer to acquire that lock removes the leftover file.
 
+## Snapshot retention
+
+When an applied vacuum expires snapshots, it writes the oldest retained version to
+`_timeseries_log/OLDEST_RETAINED` before deleting any files. For example, a value of
+`6` means versions 1 through 5 have expired. Their commits still appear in history.
+Tables start at version 1 and need no retention file until the boundary advances.
+
+A dry-run leaves the boundary in place. Once vacuum advances it, a longer retention
+window cannot restore the expired versions.
+
 ## Protect the table root
 
 Do not manually edit or delete files inside a table root. Missing segment,

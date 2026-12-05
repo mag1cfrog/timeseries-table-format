@@ -248,7 +248,12 @@ async fn vacuum_reclaims_compaction_inputs_only_after_their_last_snapshot_expire
             assert!(dir.path().join(&file.path).is_file());
         }
     }
+    assert_eq!(before.oldest_retained_version().await?, 1);
     let boundary = before.vacuum(replaced, VacuumMode::Apply).await?;
+    assert_eq!(
+        before.oldest_retained_version().await?,
+        compact.starting_version
+    );
     assert_eq!(boundary.deleted_files, 3); // Only superseded table coverage snapshots.
     let expected_rows = rows(&before).await?;
     assert_eq!(rows(&table).await?, expected_rows);
@@ -267,6 +272,21 @@ async fn vacuum_reclaims_compaction_inputs_only_after_their_last_snapshot_expire
         .unwrap();
     assert_eq!(recent.disposition, VacuumArtifactDisposition::Retained);
     assert_eq!(recent.reason, VacuumArtifactReason::WithinRetention);
+    storage::inject_atomic_write_failure(dir.path().join(layout::oldest_retained_rel_path()));
+    assert!(
+        before
+            .vacuum(later_cutoff, VacuumMode::Apply)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        before.oldest_retained_version().await?,
+        compact.starting_version
+    );
+    assert_eq!(rows(&before).await?, expected_rows);
+    for file in &report.artifacts {
+        assert!(dir.path().join(&file.path).is_file());
+    }
     let applied = before.vacuum(later_cutoff, VacuumMode::Apply).await?;
     assert_eq!(applied.deleted_files, 7);
     assert_eq!(applied.deleted_bytes, report.removable_bytes);
@@ -280,6 +300,18 @@ async fn vacuum_reclaims_compaction_inputs_only_after_their_last_snapshot_expire
     }
     let reopened = TimeSeriesTable::open(table.location().clone()).await?;
     assert_eq!(rows(&reopened).await?, expected_rows);
+    let latest = compact.committed_version;
+    assert_eq!(reopened.oldest_retained_version().await?, latest);
+    assert_eq!(
+        reopened.versions_to_retain_since(old).await?,
+        latest..=latest
+    );
+    assert!(matches!(
+        before.versions_to_retain_since(old).await,
+        Err(TableError::StateAccess {
+            source: crate::TableStateAccessError::SnapshotExpired { version, oldest }
+        }) if version == compact.starting_version && oldest == latest
+    ));
     assert_eq!(
         reopened
             .vacuum(later_cutoff, VacuumMode::Apply)
