@@ -378,11 +378,13 @@ impl TimeSeriesTable {
     /// recovery from segments if needed.
     ///
     /// # Errors
+    /// A failed snapshot retention check returns [`TableError::StateAccess`].
+    ///
     /// Returns [`TableError::CoverageQuery`] containing
     /// [`CoverageQueryError::InvalidRange`] when the endpoints do not match the
     /// table index or `start >= end`, or
     /// [`CoverageQueryError::EntityIdentityRequired`] when the table has entity
-    /// columns. Snapshot and interval mapping failures retain their typed
+    /// columns. Coverage bitmap and interval mapping failures retain their typed
     /// sources in the same operation error.
     ///
     /// # Examples
@@ -422,6 +424,8 @@ impl TimeSeriesTable {
     /// included. A complete identity not present in the table has zero coverage.
     ///
     /// # Errors
+    /// A failed snapshot retention check returns [`TableError::StateAccess`].
+    ///
     /// Returns a typed entity identity error for missing, duplicate, unexpected,
     /// or unconfigured entity columns. Range and sidecar errors retain the same
     /// behavior as [`TimeSeriesTable::coverage_ratio_for_range`].
@@ -476,11 +480,13 @@ impl TimeSeriesTable {
     /// entity columns.
     ///
     /// # Errors
+    /// A failed snapshot retention check returns [`TableError::StateAccess`].
+    ///
     /// Returns [`TableError::CoverageQuery`] containing
     /// [`CoverageQueryError::InvalidRange`] when the endpoints do not match the
     /// table index or `start >= end`, or
     /// [`CoverageQueryError::EntityIdentityRequired`] when the table has entity
-    /// columns. Snapshot and interval mapping failures retain their typed
+    /// columns. Coverage bitmap and interval mapping failures retain their typed
     /// sources in the same operation error.
     ///
     /// # Examples
@@ -521,10 +527,12 @@ impl TimeSeriesTable {
     /// entire requested range.
     ///
     /// # Errors
+    /// A failed snapshot retention check returns [`TableError::StateAccess`].
+    ///
     /// Returns a typed entity identity error for missing, duplicate, unexpected,
     /// or unconfigured entity columns. It returns
     /// [`CoverageQueryError::InvalidRange`] inside [`TableError::CoverageQuery`]
-    /// for invalid half-open range endpoints and retains typed snapshot and
+    /// for invalid half-open range endpoints and retains typed coverage bitmap and
     /// interval mapping sources in the same operation error.
     pub async fn max_gap_len_for_entity_range<S, E>(
         &self,
@@ -561,10 +569,12 @@ impl TimeSeriesTable {
     /// - This identity-free query is only valid for tables without configured entity columns.
     ///
     /// # Errors
+    /// A failed snapshot retention check returns [`TableError::StateAccess`].
+    ///
     /// Returns [`TableError::CoverageQuery`] containing
     /// [`CoverageQueryError::InvalidRange`] when `end` does not match the table
     /// index or [`CoverageQueryError::EntityIdentityRequired`] when the table
-    /// has entity columns. Endpoint mapping and snapshot failures retain their
+    /// has entity columns. Endpoint mapping and coverage bitmap failures retain their
     /// typed sources in the same operation error.
     ///
     /// # Examples
@@ -617,11 +627,13 @@ impl TimeSeriesTable {
     /// `None`, as does a zero-length window.
     ///
     /// # Errors
+    /// A failed snapshot retention check returns [`TableError::StateAccess`].
+    ///
     /// Returns a typed entity identity error for missing, duplicate, unexpected,
     /// or unconfigured entity columns. It returns
     /// [`CoverageQueryError::InvalidRange`] inside [`TableError::CoverageQuery`]
     /// when `end` does not match the table index and retains typed endpoint
-    /// mapping and snapshot sources in the same operation error.
+    /// mapping and coverage bitmap sources in the same operation error.
     pub async fn last_fully_covered_window_for_entity<E>(
         &self,
         entity: &[(&str, EntityValue)],
