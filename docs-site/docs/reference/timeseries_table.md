@@ -242,10 +242,10 @@ read their original files.
 
 ## Vacuum files outside the retention window
 
-An interrupted append can leave an incomplete Parquet file under `data/_managed/append/` without
-adding it to the transaction log. An interrupted entity rewrite can leave files under
-`data/_staged/entity-rewrite/`. `TimeSeriesTable.vacuum(older_than=None, *, apply=False)` finds expired
-files in these reserved directories. Vacuum always keeps the latest snapshot. For a commit
+`TimeSeriesTable.vacuum(older_than=None, *, apply=False)` previews snapshot expiration and
+cleanup of old segments, coverage files, and temporary row-update files. This includes
+segments replaced by compaction or row updates and files left by interrupted writes.
+Vacuum always keeps the latest snapshot. For a commit
 published at or after the cutoff, it also keeps the preceding snapshot and all later snapshots.
 A replaced Parquet file or coverage sidecar can appear as `removable` once its last snapshot
 falls outside this range.
@@ -282,8 +282,8 @@ for newly published references and deleting candidates. It keeps files whose siz
 time changed during planning. Choose a window long enough for active readers and writers to finish.
 A handle or scan that still uses an older snapshot can lose access to its files after vacuum.
 
-Parquet files elsewhere under `data/` are not vacuum candidates. This includes append source files
-inside the table root.
+The table layout lists the [reserved paths](../concepts/table_root.md#files-vacuum-can-remove)
+eligible for cleanup. Keep your own append sources outside those paths.
 
 The report's `oldest_retained_version_before` and `oldest_retained_version_after` give the
 earliest retained snapshot before and after vacuum. Dry-run previews the change. Apply
@@ -300,9 +300,6 @@ Apply mode can remove some files before a later deletion fails. In that case,
 `VacuumApplyError.partial_report` records the completed deletions and the remaining candidates;
 `VacuumApplyError.path` identifies the file that failed. The exception is also a `StorageError`,
 so existing storage-error handlers continue to catch it.
-
-The preview leaves all snapshots readable. Vacuum scans `data/` and `_coverage/`, but
-only reserved Parquet paths and recognized coverage paths can be removed.
 
 ::: timeseries_table_format.VacuumArtifact
     options:

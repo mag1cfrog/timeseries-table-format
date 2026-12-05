@@ -219,10 +219,9 @@ Use `tstable compact` to choose a different compaction target.
 
 ### `vacuum` - Remove expired unreferenced files
 
-An interrupted append can leave an incomplete Parquet file under `data/_managed/append/` without
-committing it to the transaction log. An interrupted entity rewrite can do the same under
-`data/_staged/entity-rewrite/`. Vacuum finds expired files in these reserved directories, along
-with unreferenced coverage artifacts. It is a dry-run unless you pass `--apply`.
+Vacuum previews snapshot expiration and cleanup of old segments, coverage files, and temporary
+row-update files. This includes segments replaced by compaction or row updates and files left
+by interrupted writes. Use `--apply` to expire snapshots and delete eligible files.
 
 Vacuum defaults to seven days on both new and existing tables. To use a longer rolling
 window for a recurring maintenance job, specify the number of days:
@@ -265,8 +264,9 @@ It checks each candidate's size and modification time before deleting it. Choose
 long enough for active readers and writers to finish. Once vacuum removes a file, a scan
 using an older snapshot can fail even though the commit is still listed in history.
 
-Parquet files elsewhere under `data/` are not vacuum candidates. This includes source files passed
-to `append`, even when the source is inside the table root.
+Vacuum scans regular files under `data/` and `_coverage/`. See the
+[reserved paths](../../docs-site/docs/concepts/table_root.md#files-vacuum-can-remove)
+to check which filenames are eligible or where to keep your own append sources.
 
 Compare `oldest_retained_version_before` and `oldest_retained_version_after` to see which
 snapshots expire. For example, a change from 5 to 8 expires versions 5, 6, and 7.
@@ -288,10 +288,6 @@ If apply mode stops on a deletion error, the CLI prints a partial report before 
 Files marked `deleted` were completed before the failure. Files still marked `removable` were not
 deleted and can be retried. `already_absent` means vacuum found a candidate missing before
 deletion; its last observed size is counted in `already_absent_bytes`, not `deleted_bytes`.
-
-The preview leaves all snapshots readable. Vacuum scans regular files under
-`data/` and `_coverage/`, but only the reserved Parquet paths above and recognized coverage paths
-can be removed.
 
 ---
 
