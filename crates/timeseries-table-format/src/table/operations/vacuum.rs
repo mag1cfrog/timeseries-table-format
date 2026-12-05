@@ -755,14 +755,17 @@ async fn apply_vacuum_candidates(
 }
 
 impl TimeSeriesTable {
+    /// Number of whole days retained by default across the vacuum interfaces.
+    pub const DEFAULT_VACUUM_RETENTION_DAYS: u32 = 7;
+
     /// Run vacuum with the default retention window of seven days.
     /// See [`Self::vacuum`] for snapshot expiration and file deletion behavior.
     pub async fn vacuum_with_default_retention(
         &self,
         mode: VacuumMode,
     ) -> Result<VacuumReport, TableError> {
-        self.vacuum(Utc::now() - chrono::TimeDelta::days(7), mode)
-            .await
+        let window = chrono::TimeDelta::days(i64::from(Self::DEFAULT_VACUUM_RETENTION_DAYS));
+        self.vacuum(Utc::now() - window, mode).await
     }
 
     /// Inspect or delete expired files unreachable from retained table history.

@@ -221,7 +221,12 @@ enum Command {
         older_than: Option<DateTime<Utc>>,
 
         /// Keep the last N whole 24-hour periods, measured from invocation time
-        #[arg(long = "retention-days", value_name = "DAYS", default_value = "7", value_parser = parse_retention_days)]
+        #[arg(
+            long = "retention-days",
+            value_name = "DAYS",
+            default_value = TimeSeriesTable::DEFAULT_VACUUM_RETENTION_DAYS.to_string(),
+            value_parser = parse_retention_days
+        )]
         rolling_cutoff: DateTime<Utc>,
 
         /// Permanently expire old snapshots and delete eligible files. Snapshots can expire even when zero files are deleted. Omit for a dry-run.

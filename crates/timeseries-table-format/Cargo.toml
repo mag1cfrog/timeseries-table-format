@@ -52,7 +52,7 @@ blake3 = "1.8.2"
 bytes = "1.11.0"
 chrono = { workspace = true }
 chrono-tz = { workspace = true, optional = true }
-clap = { version = "4.5.54", features = ["derive"], optional = true }
+clap = { version = "4.5.54", features = ["derive", "string"], optional = true }
 datafusion = { workspace = true, optional = true }
 futures = { workspace = true }
 futures-util = { workspace = true, optional = true }

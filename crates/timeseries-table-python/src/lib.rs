@@ -49,9 +49,10 @@ mod _native {
         ParquetCompression,
         datafusion::{TsTableProvider, default_session_config},
         table::{
-            OptimizeReport as CoreOptimizeReport, VacuumArtifact as CoreVacuumArtifact,
-            VacuumArtifactReason as CoreVacuumArtifactReason, VacuumError as CoreVacuumError,
-            VacuumMode as CoreVacuumMode, VacuumReport as CoreVacuumReport,
+            OptimizeReport as CoreOptimizeReport, TimeSeriesTable as CoreTable,
+            VacuumArtifact as CoreVacuumArtifact, VacuumArtifactReason as CoreVacuumArtifactReason,
+            VacuumError as CoreVacuumError, VacuumMode as CoreVacuumMode,
+            VacuumReport as CoreVacuumReport,
         },
         transaction_log::log_store::validate_commit_metadata_size,
     };
@@ -1931,7 +1932,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
     fn default_vacuum_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
         // Python callers can replay the report's cutoff only with microsecond precision.
-        now.trunc_subsecs(6) - TimeDelta::days(7)
+        now.trunc_subsecs(6) - TimeDelta::days(i64::from(CoreTable::DEFAULT_VACUUM_RETENTION_DAYS))
     }
 
     /// Local filesystem time-series table rooted at `table_root`.
