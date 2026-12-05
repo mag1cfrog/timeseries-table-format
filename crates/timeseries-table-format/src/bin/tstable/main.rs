@@ -193,9 +193,9 @@ enum Command {
         #[arg(long, value_name = "RFC3339", conflicts_with = "rolling_cutoff")]
         older_than: Option<DateTime<Utc>>,
 
-        /// Keep the last N whole 24-hour periods, measured from invocation time (default: 7)
-        #[arg(long = "retention-days", value_name = "DAYS", value_parser = parse_retention_days)]
-        rolling_cutoff: Option<DateTime<Utc>>,
+        /// Keep the last N whole 24-hour periods, measured from invocation time
+        #[arg(long = "retention-days", value_name = "DAYS", default_value = "7", value_parser = parse_retention_days)]
+        rolling_cutoff: DateTime<Utc>,
 
         /// Permanently expire old snapshots and delete eligible files. Snapshots can expire even when zero files are deleted. Omit for a dry-run.
         #[arg(long, default_value_t = false)]
@@ -593,7 +593,7 @@ fn parse_retention_days(input: &str) -> Result<DateTime<Utc>, String> {
         .ok_or_else(|| "retention window exceeds the supported date range".into())
 }
 
-async fn cmd_vacuum(table: &Path, older_than: Option<DateTime<Utc>>, apply: bool) -> CliResult<()> {
+async fn cmd_vacuum(table: &Path, older_than: DateTime<Utc>, apply: bool) -> CliResult<()> {
     let location = parse_table_root(table)?;
     let table_handle = open_table(location, table).await?;
     let mode = if apply {
@@ -701,7 +701,7 @@ async fn run() -> CliResult<()> {
             older_than,
             rolling_cutoff,
             apply,
-        } => cmd_vacuum(&table, older_than.or(rolling_cutoff), apply).await,
+        } => cmd_vacuum(&table, older_than.unwrap_or(rolling_cutoff), apply).await,
 
         Command::Query {
             table,
@@ -741,5 +741,25 @@ async fn main() {
     if let Err(e) = run().await {
         eprintln!("{e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vacuum_resolves_both_seven_day_cutoffs_before_opening_the_table() {
+        let week = TimeDelta::days(7);
+        for flags in [&[][..], &["--retention-days", "7"][..]] {
+            let before = Utc::now() - week;
+            let args = ["tstable", "vacuum", "--table", "unused"]
+                .into_iter()
+                .chain(flags.iter().copied());
+            let Command::Vacuum { rolling_cutoff, .. } = Cli::parse_from(args).cmd else {
+                panic!("expected vacuum");
+            };
+            assert!((before..=Utc::now() - week).contains(&rolling_cutoff));
+        }
     }
 }
