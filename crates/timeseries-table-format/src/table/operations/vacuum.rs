@@ -594,8 +594,8 @@ async fn apply_vacuum_candidates(
             || {},
         )
         .await?;
-    } else if retained > 1 {
-        // A previous apply may have published the boundary but failed its directory sync.
+    } else if table_version > 1 {
+        // The boundary or publication time may be visible after a failed log-directory sync.
         storage::sync_file_parent(table.location().as_ref(), &path)?;
     }
     let mut delete_failure = None;
@@ -713,8 +713,8 @@ impl TimeSeriesTable {
             {
                 return apply_vacuum_candidates(self, older_than, versions, artifacts).await;
             }
-            if mode == VacuumMode::Apply && oldest > 1 {
-                // A no-op retry can see the rename from an apply whose directory sync failed.
+            if mode == VacuumMode::Apply && *versions.end() > 1 {
+                // A no-op retry must also persist the boundary and publication time.
                 storage::sync_file_parent(
                     self.location().as_ref(),
                     &storage::layout::oldest_retained_rel_path(),
@@ -1415,6 +1415,39 @@ mod tests {
             artifact(&preview, previous).disposition,
             VacuumArtifactDisposition::Retained
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_syncs_publication_time_before_success_or_deletion() -> TestResult {
+        let dir = TempDir::new()?;
+        let location = TableLocation::local(dir.path());
+        let table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
+        let marker = dir.path().join(layout::publication_time_rel_path(2));
+        storage::inject_atomic_write_failure(marker.clone());
+        table.log.commit_with_expected_version(1, vec![]).await?;
+        let cutoff = expired_cutoff();
+        storage::inject_parent_sync_failure(marker.clone());
+        assert!(table.vacuum(cutoff, VacuumMode::Apply).await.is_err());
+        let observed = fs::read(&marker)?;
+        let pointer = dir.path().join(layout::oldest_retained_rel_path());
+        assert!(!pointer.exists());
+
+        // The marker and retention pointer share the same directory.
+        storage::inject_parent_sync_failure(pointer.clone());
+        assert!(table.vacuum(cutoff, VacuumMode::Apply).await.is_err());
+        let orphan = "_coverage/table/orphan.roar";
+        write_new(location.as_ref(), Path::new(orphan), b"old").await?;
+        mark_expired(&dir.path().join(orphan))?;
+        storage::inject_parent_sync_failure(pointer.clone());
+        assert!(table.vacuum(cutoff, VacuumMode::Apply).await.is_err());
+        assert!(dir.path().join(orphan).is_file());
+
+        let applied = table.vacuum(cutoff, VacuumMode::Apply).await?;
+        assert_eq!(applied.deleted_files, 1);
+        assert_eq!(applied.oldest_retained_version_after, 1);
+        assert!(!pointer.exists());
+        assert_eq!(fs::read(marker)?, observed);
         Ok(())
     }
 
