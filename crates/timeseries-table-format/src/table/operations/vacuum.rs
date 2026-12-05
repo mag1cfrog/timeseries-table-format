@@ -457,6 +457,35 @@ async fn retained_paths(
     Ok((oldest..=state.version, paths))
 }
 
+fn retention_reason(
+    referenced_by: Option<&u64>,
+    kind: ArtifactKind,
+    modified_at: DateTime<Utc>,
+    older_than: DateTime<Utc>,
+) -> Option<VacuumArtifactReason> {
+    if let Some(&version) = referenced_by {
+        Some(VacuumArtifactReason::ReferencedByCommit { version })
+    } else if kind == ArtifactKind::Unrecognized {
+        Some(VacuumArtifactReason::UnrecognizedArtifact)
+    } else if modified_at >= older_than {
+        Some(VacuumArtifactReason::WithinRetention)
+    } else {
+        None
+    }
+}
+
+async fn removal_reason(
+    table: &TimeSeriesTable,
+    path: &str,
+    kind: ArtifactKind,
+) -> VacuumArtifactReason {
+    if kind == ArtifactKind::Parquet && !parquet_footer_is_valid(table, path).await {
+        VacuumArtifactReason::InvalidOrUnreadableParquet
+    } else {
+        VacuumArtifactReason::Unreferenced
+    }
+}
+
 async fn classify_artifact(
     table: &TimeSeriesTable,
     file: StorageFileMetadata,
@@ -465,37 +494,14 @@ async fn classify_artifact(
 ) -> VacuumArtifact {
     let modified_at = DateTime::<Utc>::from(file.modified_at);
     let kind = artifact_kind(&file.path);
-    let (disposition, reason) = if let Some(version) = retained.get(&file.path) {
-        (
-            VacuumArtifactDisposition::Retained,
-            VacuumArtifactReason::ReferencedByCommit { version: *version },
-        )
-    } else if kind == ArtifactKind::Unrecognized {
-        (
-            VacuumArtifactDisposition::Retained,
-            VacuumArtifactReason::UnrecognizedArtifact,
-        )
-    } else if modified_at >= older_than {
-        (
-            VacuumArtifactDisposition::Retained,
-            VacuumArtifactReason::WithinRetention,
-        )
-    } else {
-        match kind {
-            ArtifactKind::Unrecognized => (
-                VacuumArtifactDisposition::Retained,
-                VacuumArtifactReason::UnrecognizedArtifact,
-            ),
-            ArtifactKind::Parquet if !parquet_footer_is_valid(table, &file.path).await => (
+    let (disposition, reason) =
+        match retention_reason(retained.get(&file.path), kind, modified_at, older_than) {
+            Some(reason) => (VacuumArtifactDisposition::Retained, reason),
+            None => (
                 VacuumArtifactDisposition::Removable,
-                VacuumArtifactReason::InvalidOrUnreadableParquet,
+                removal_reason(table, &file.path, kind).await,
             ),
-            ArtifactKind::Parquet | ArtifactKind::Coverage | ArtifactKind::UpdateScratch => (
-                VacuumArtifactDisposition::Removable,
-                VacuumArtifactReason::Unreferenced,
-            ),
-        }
-    };
+        };
     VacuumArtifact {
         path: file.path,
         size_bytes: file.size_bytes,
@@ -505,10 +511,10 @@ async fn classify_artifact(
     }
 }
 
-async fn recheck_planned_file(
+async fn recheck_candidate(
     table: &TimeSeriesTable,
     artifact: &mut VacuumArtifact,
-) -> Result<Option<StorageFileMetadata>, StorageError> {
+) -> Result<bool, StorageError> {
     let fresh =
         match storage::regular_file_metadata(table.location().as_ref(), Path::new(&artifact.path))
             .await
@@ -516,7 +522,7 @@ async fn recheck_planned_file(
             Ok(fresh) => fresh,
             Err(StorageError::NotFound { .. }) => {
                 artifact.disposition = VacuumArtifactDisposition::AlreadyAbsent;
-                return Ok(None);
+                return Ok(false);
             }
             Err(source) => return Err(source),
         };
@@ -528,9 +534,9 @@ async fn recheck_planned_file(
         artifact.modified_at = modified_at;
         artifact.disposition = VacuumArtifactDisposition::Retained;
         artifact.reason = VacuumArtifactReason::ChangedSincePlanning;
-        return Ok(None);
+        return Ok(false);
     }
-    Ok(Some(fresh))
+    Ok(true)
 }
 
 async fn apply_vacuum_candidates(
@@ -549,16 +555,20 @@ async fn apply_vacuum_candidates(
         // Reclassify the whole plan before publishing the boundary, including the entries
         // that a partial report would return if deletion later stops.
         for file in &mut artifacts {
-            if let Some(&version) = paths.get(&file.path) {
+            let kind = artifact_kind(&file.path);
+            if let Some(reason) =
+                retention_reason(paths.get(&file.path), kind, file.modified_at, older_than)
+            {
                 file.disposition = VacuumArtifactDisposition::Retained;
-                file.reason = VacuumArtifactReason::ReferencedByCommit { version };
-            } else {
-                if matches!(file.reason, VacuumArtifactReason::ReferencedByCommit { .. }) {
-                    file.reason = VacuumArtifactReason::Unreferenced;
-                }
-                if let Some(fresh) = recheck_planned_file(table, file).await? {
-                    *file = classify_artifact(table, fresh, older_than, &paths).await;
-                }
+                file.reason = reason;
+                continue;
+            }
+            if matches!(file.reason, VacuumArtifactReason::ReferencedByCommit { .. }) {
+                file.reason = VacuumArtifactReason::Unreferenced;
+            }
+            if recheck_candidate(table, file).await? {
+                file.disposition = VacuumArtifactDisposition::Removable;
+                file.reason = removal_reason(table, &file.path, kind).await;
             }
         }
         versions
@@ -586,9 +596,9 @@ async fn apply_vacuum_candidates(
         if artifact.disposition != VacuumArtifactDisposition::Removable {
             continue;
         }
-        match recheck_planned_file(table, artifact).await {
-            Ok(Some(_)) => {}
-            Ok(None) => continue,
+        match recheck_candidate(table, artifact).await {
+            Ok(true) => {}
+            Ok(false) => continue,
             Err(source) => {
                 delete_failure = Some((artifact.path.clone(), source));
                 break;
@@ -1206,22 +1216,14 @@ mod tests {
             classify_artifact(&table, file, expired_cutoff(), &HashMap::new()).await;
         fs::write(temp.path().join(path), b"new contents")?;
 
-        assert!(
-            recheck_planned_file(&table, &mut candidate)
-                .await?
-                .is_none()
-        );
+        assert!(!recheck_candidate(&table, &mut candidate).await?);
         assert_eq!(candidate.disposition, VacuumArtifactDisposition::Retained);
         assert_eq!(candidate.reason, VacuumArtifactReason::ChangedSincePlanning);
         assert_eq!(candidate.size_bytes, b"new contents".len() as u64);
         assert!(temp.path().join(path).exists());
 
         fs::remove_file(temp.path().join(path))?;
-        assert!(
-            recheck_planned_file(&table, &mut candidate)
-                .await?
-                .is_none()
-        );
+        assert!(!recheck_candidate(&table, &mut candidate).await?);
         assert_eq!(
             candidate.disposition,
             VacuumArtifactDisposition::AlreadyAbsent
@@ -1405,6 +1407,50 @@ mod tests {
         let retry = table.vacuum(expired_cutoff(), VacuumMode::Apply).await?;
         assert_eq!(retry.oldest_retained_version_after, 2);
         assert_eq!(retry.deleted_files, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_writer_cleanup_counts_only_missing_vacuum_candidates() -> TestResult {
+        let tmp = TempDir::new()?;
+        let location = TableLocation::local(tmp.path());
+        let table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
+        let prefix = "data/_staged/update-prepare/00000000-0000-0000-0000-000000000001";
+        let recent = format!("{prefix}/00000000000000000000.run");
+        let unknown = format!("{prefix}/notes");
+        let expired = format!("{prefix}/00000000000000000001.run");
+        for (path, bytes) in [(&recent, "recent"), (&unknown, "notes"), (&expired, "old")] {
+            write_new(location.as_ref(), Path::new(path), bytes.as_bytes()).await?;
+        }
+        mark_expired(&tmp.path().join(&unknown))?;
+        mark_expired(&tmp.path().join(&expired))?;
+        let cutoff = expired_cutoff();
+        let plan = table.vacuum(cutoff, VacuumMode::DryRun).await?;
+        assert_eq!(plan.removable_files, 1);
+
+        // The writer publishes and clears its staging files between planning and apply.
+        table.log.commit_with_expected_version(1, vec![]).await?;
+        for path in [&recent, &unknown, &expired] {
+            fs::remove_file(tmp.path().join(path))?;
+        }
+        let applied =
+            apply_vacuum_candidates(&table, cutoff, 1..=plan.table_version, plan.artifacts).await?;
+        assert_eq!(applied.table_version, 2);
+        assert_eq!(applied.already_absent_files, 1);
+        assert_eq!(applied.already_absent_bytes, 3);
+        assert_eq!(applied.deleted_files, 0);
+        assert_eq!(
+            artifact(&applied, &expired).disposition,
+            VacuumArtifactDisposition::AlreadyAbsent
+        );
+        for (path, reason) in [
+            (&recent, VacuumArtifactReason::WithinRetention),
+            (&unknown, VacuumArtifactReason::UnrecognizedArtifact),
+        ] {
+            let file = artifact(&applied, path);
+            assert_eq!(file.disposition, VacuumArtifactDisposition::Retained);
+            assert_eq!(file.reason, reason);
+        }
         Ok(())
     }
 
