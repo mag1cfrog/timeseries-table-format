@@ -95,7 +95,8 @@ def test_filter_pushdown_preserves_query_results(tmp_path, registration, streami
             assert actual.cast(expected.schema).equals(expected), (pushdown, query)
 
 
-def test_fragmented_deletion_vector_after_parquet_filter(tmp_path):
+@pytest.fixture
+def partially_replaced_series(tmp_path):
     root = str(tmp_path / "table")
     table = ttf.TimeSeriesTable.create(
         table_root=root, index_column="k", index_type="int64", index_granularity=1
@@ -106,7 +107,7 @@ def test_fragmented_deletion_vector_after_parquet_filter(tmp_path):
             pa.table(
                 {
                     "k": rows,
-                    "q": [k % 3 for k in rows],
+                    "category": [f"group{k % 3}" for k in rows],
                     "divisor": [1 if replacing else k % 2 for k in rows],
                 }
             ),
@@ -116,26 +117,44 @@ def test_fragmented_deletion_vector_after_parquet_filter(tmp_path):
 
     session = ttf.Session()
     session.register_tstable("series", root)
-    where = "FROM series WHERE q = 1 AND 10 / divisor > 0 ORDER BY k"
-    matches = keys[1::3]
+    return session
+
+
+def test_plain_file_keeps_decode_filter_with_a_masked_file(partially_replaced_series):
+    session = partially_replaced_series
+    where = "FROM series WHERE category LIKE '%1' AND 10 / divisor > 0 ORDER BY k"
     for enabled in (False, True):
         session.sql(f"SET datafusion.execution.parquet.pushdown_filters = {enabled}")
+        matches = range(1, 512, 3)
         assert session.sql(
             "SELECT k, file_row_index() AS pos " + where
         ).to_pydict() == {
             "k": list(matches),
             "pos": [k if k % 2 else k // 2 for k in matches],
         }
-        plan = session.sql("EXPLAIN ANALYZE SELECT k " + where).to_pylist()
-        scan = next(
+        plan = session.sql("EXPLAIN ANALYZE SELECT k " + where)["plan"][0].as_py()
+        (plain_scan,) = (
             line
-            for row in plan
-            for line in row["plan"].splitlines()
-            if "Bitmap visibility" in line
+            for line in plan.splitlines()
+            if "DataSourceExec:" in line and "Bitmap visibility" not in line
         )
-        # Every row group contains all three q values in both files.
-        pruned = sum(k % 3 != 1 for rows in (keys, keys[::2]) for k in rows)
-        assert f"pushdown_rows_pruned={pruned if enabled else 0}," in scan
+        # Of the 256 replacement rows, 85 match. Hidden old rows have divisor zero.
+        assert f"pushdown_rows_pruned={171 if enabled else 0}," in plain_scan
+
+
+def test_bitmap_scan_uses_full_predicate_for_pruning(partially_replaced_series):
+    session = partially_replaced_series
+    query = (
+        "SELECT k FROM series WHERE category = 'group1' "
+        "AND k IN (100,101,102,103,104,105,106,107,108,109,110,111) ORDER BY k"
+    )
+    assert session.sql(query)["k"].to_pylist() == [100, 103, 106, 109]
+    assert session.sql(query + " LIMIT 2")["k"].to_pylist() == [100, 103]
+    plan = session.sql("EXPLAIN ANALYZE " + query)["plan"][0].as_py()
+    (masked_scan,) = (line for line in plan.splitlines() if "Bitmap visibility" in line)
+    # Category alone retains all 16 old row groups. The IN list needs just one.
+    assert "row_groups_pruned_statistics=16 total \u2192 1 matched" in masked_scan
+    assert "pushdown_rows_pruned=0," in masked_scan
 
 
 def test_session_enables_filter_pushdown_by_default():

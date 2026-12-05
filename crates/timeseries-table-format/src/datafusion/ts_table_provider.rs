@@ -1,4 +1,5 @@
 mod bitmap_scan;
+mod scan_union;
 mod segment_pruning;
 #[cfg(test)]
 mod tests;
@@ -29,7 +30,7 @@ use datafusion::common::DFSchema;
 
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::{
-    DefaultParquetFileReaderFactory, ParquetFileReaderFactory,
+    DefaultParquetFileReaderFactory, ParquetFileReaderFactory, ParquetRowSelection,
 };
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
@@ -440,7 +441,8 @@ impl TableProvider for TsTableProvider {
             "pruned_segments",
             total_candidate_segments.saturating_sub(selected.len()),
         );
-        let mut files = Vec::with_capacity(selected.len());
+        let mut parquet_groups = Vec::new();
+        let mut bitmap_groups = Vec::new();
         for seg in selected {
             let file_size = self.segment_file_size(seg).await?;
             let location = self
@@ -457,66 +459,64 @@ impl TableProvider for TsTableProvider {
                 version: None,
             });
 
-            let pf = match seg
+            let selection = seg
                 .visible_row_selection(self.table.location())
                 .await
-                .map_err(df_external)?
-            {
-                Some(selection) => match selection.as_mask() {
-                    Some(mask) => pf.with_extension(bitmap_scan::VisibilityMask(mask.clone())),
-                    None => pf.with_extension(
-                        datafusion::datasource::physical_plan::parquet::ParquetRowSelection::new(
-                            selection,
-                        ),
-                    ),
-                },
-                None => pf,
+                .map_err(df_external)?;
+            let file = if let Some(selection) = selection {
+                if let Some(mask) = selection.as_mask() {
+                    let file = pf.with_extension(bitmap_scan::VisibilityMask(mask.clone()));
+                    bitmap_groups.push(FileGroup::new(vec![file]));
+                    continue;
+                }
+                pf.with_extension(ParquetRowSelection::new(selection))
+            } else {
+                pf
             };
-            files.push(pf);
+            parquet_groups.push(FileGroup::new(vec![file]));
         }
 
-        let has_bitmap = files.iter().any(|file| {
-            file.extensions
-                .get::<bitmap_scan::VisibilityMask>()
-                .is_some()
-        });
-        let mut parquet_source = ParquetSource::new(Arc::clone(&self.schema));
-        if has_bitmap
-            || !self.schema.metadata().is_empty()
+        let schema_has_metadata = !self.schema.metadata().is_empty()
             || self
                 .schema
                 .flattened_fields()
                 .iter()
-                .any(|field| !field.metadata().is_empty())
-        {
-            let store = state.runtime_env().object_store(&self.object_store_url)?;
-            parquet_source =
-                parquet_source.with_parquet_file_reader_factory(Arc::new(TableReaderFactory {
+                .any(|field| !field.metadata().is_empty());
+        let scan_config = |groups, validate_footer, limit| -> DFResult<_> {
+            let mut source = ParquetSource::new(Arc::clone(&self.schema))
+                .with_predicate(Arc::clone(&exact_predicate));
+            if validate_footer || schema_has_metadata {
+                let store = state.runtime_env().object_store(&self.object_store_url)?;
+                source = source.with_parquet_file_reader_factory(Arc::new(TableReaderFactory {
                     inner: DefaultParquetFileReaderFactory::new(store),
                     table_schema: Arc::clone(&self.schema),
                 }));
-        }
-
-        let parquet_source = if has_bitmap && !filters.is_empty() {
-            bitmap_scan::with_predicate(parquet_source, exact_predicate, state.config_options())?
-        } else {
-            Arc::new(parquet_source.with_predicate(exact_predicate))
+            }
+            Ok(
+                FileScanConfigBuilder::new(self.object_store_url.clone(), Arc::new(source))
+                    .with_projection_indices(projection.cloned())?
+                    .with_file_groups(groups)
+                    .with_limit(limit)
+                    .build(),
+            )
         };
-        let mut builder = FileScanConfigBuilder::new(self.object_store_url.clone(), parquet_source)
-            .with_projection_indices(projection.cloned())?
-            .with_limit(if has_bitmap { None } else { limit });
 
-        if files.is_empty() {
-            // An empty scan still needs one partition for downstream sort/aggregate plans.
-            builder = builder.with_file_group(FileGroup::new(vec![]));
+        let mut scans: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
+        let limit = limit.filter(|_| filters.is_empty());
+        if parquet_groups.is_empty() && bitmap_groups.is_empty() {
+            // Downstream sort and aggregate plans need at least one partition.
+            parquet_groups.push(FileGroup::new(vec![]));
         }
-        for file in files {
-            builder = builder.with_file(file);
+        if !parquet_groups.is_empty() {
+            let config = scan_config(parquet_groups, false, limit)?;
+            scans.push(DataSourceExec::from_data_source(config));
         }
-        let config = builder.build();
-        if has_bitmap {
-            return bitmap_scan::plan(config, state, limit.filter(|_| filters.is_empty()));
+        if !bitmap_groups.is_empty() {
+            // Parquet uses the full predicate for pruning. Row filters and limits
+            // must see only the rows that survive the visibility bitmap.
+            let config = scan_config(bitmap_groups, true, None)?;
+            scans.push(bitmap_scan::plan(config, state, limit)?);
         }
-        Ok(DataSourceExec::from_data_source(config))
+        scan_union::combine(scans)
     }
 }

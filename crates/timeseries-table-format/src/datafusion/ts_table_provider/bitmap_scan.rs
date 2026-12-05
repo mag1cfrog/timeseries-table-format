@@ -11,12 +11,9 @@ use arrow::{
 };
 use datafusion::{
     catalog::Session,
-    common::{
-        DFSchema, DataFusionError, Result, Statistics, config::ConfigOptions,
-        tree_node::TreeNodeRecursion,
-    },
+    common::{DFSchema, DataFusionError, Result, Statistics, tree_node::TreeNodeRecursion},
     datasource::{
-        physical_plan::{FileScanConfig, FileSource, ParquetSource},
+        physical_plan::FileScanConfig,
         source::{DataSource, DataSourceExec},
     },
     execution::TaskContext,
@@ -24,12 +21,9 @@ use datafusion::{
         expr_fn::file_row_index, file_row_index::FileRowIndexFunc,
         input_file_name::InputFileNameFunc,
     },
-    logical_expr::Operator,
     physical_expr::{
         EquivalenceProperties, Partitioning, PhysicalExpr,
-        expressions::{BinaryExpr, Column, IsNotNullExpr, IsNullExpr, Literal, NotExpr},
         projection::{ProjectionExpr, ProjectionExprs},
-        split_conjunction,
     },
     physical_expr_adapter::rewrite::{
         expr_references_scalar_udf, rewrite_file_row_index_expr,
@@ -56,56 +50,6 @@ struct BitmapScan {
     projection: ProjectionExprs,
     schema: SchemaRef,
     limit: Option<usize>,
-}
-
-pub(super) fn with_predicate(
-    source: ParquetSource,
-    predicate: Arc<dyn PhysicalExpr>,
-    config: &ConfigOptions,
-) -> Result<Arc<dyn FileSource>> {
-    if config.execution.parquet.pushdown_filters {
-        // Both readers inherit this predicate before their projections diverge.
-        // The provider reports Inexact, so the full filter still runs on visible rows.
-        let filters = split_conjunction(&predicate)
-            .into_iter()
-            .filter(|expr| safe_on_deleted_rows(expr.as_ref()))
-            .cloned()
-            .collect();
-        if let Some(source) = source.try_pushdown_filters(filters, config)?.updated_node {
-            return Ok(source);
-        }
-    }
-    // With no decode filter, Parquet can still prune by statistics.
-    Ok(Arc::new(source.with_predicate(predicate)))
-}
-
-fn safe_on_deleted_rows(expr: &dyn PhysicalExpr) -> bool {
-    if expr.is::<Column>() || expr.is::<Literal>() {
-        return true;
-    }
-    // Arithmetic, casts and UDFs can fail or have side effects on a hidden row.
-    let supported = if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
-        matches!(
-            binary.op(),
-            Operator::Eq
-                | Operator::NotEq
-                | Operator::Lt
-                | Operator::LtEq
-                | Operator::Gt
-                | Operator::GtEq
-                | Operator::And
-                | Operator::Or
-                | Operator::IsDistinctFrom
-                | Operator::IsNotDistinctFrom
-        )
-    } else {
-        expr.is::<IsNullExpr>() || expr.is::<IsNotNullExpr>() || expr.is::<NotExpr>()
-    };
-    supported
-        && expr
-            .children()
-            .iter()
-            .all(|child| safe_on_deleted_rows(child.as_ref()))
 }
 
 pub(super) fn plan(
@@ -177,6 +121,13 @@ impl VisibilityMask {
     }
 }
 
+pub(super) fn projects_file_name_or_row_index(projection: &ProjectionExprs) -> bool {
+    projection.iter().any(|p| {
+        expr_references_scalar_udf::<FileRowIndexFunc>(&p.expr)
+            || expr_references_scalar_udf::<InputFileNameFunc>(&p.expr)
+    })
+}
+
 impl DataSource for BitmapScan {
     fn open(&self, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         // The provider creates one partition per segment. Keep that assignment so
@@ -191,17 +142,17 @@ impl DataSource for BitmapScan {
                     "missing segment for bitmap scan partition {partition}"
                 ))
             })?;
-        let mask = file.extensions.get::<VisibilityMask>().cloned();
-        let needs_row_numbers = mask.is_some()
-            || self
-                .projection
-                .column_indices()
-                .contains(&self.row_number_index);
-        let stream = if needs_row_numbers {
-            self.parquet.open(partition, ctx)?
-        } else {
-            self.files.open(partition, ctx)?
-        };
+        let mask = file
+            .extensions
+            .get::<VisibilityMask>()
+            .cloned()
+            .ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "missing visibility mask for {}",
+                    file.object_meta.location
+                ))
+            })?;
+        let stream = self.parquet.open(partition, ctx)?;
         let projection = rewrite_input_file_name_in_projection(
             self.projection.clone(),
             file.object_meta.location.as_ref(),
@@ -210,11 +161,7 @@ impl DataSource for BitmapScan {
             projection.make_projector_with_schema_metadata(&stream.schema(), &self.schema)?;
         let row_number_index = self.row_number_index;
         let batches = stream.map(move |result| {
-            let batch = result?;
-            let visible = match &mask {
-                Some(mask) => mask.filter(batch, row_number_index)?,
-                None => batch,
-            };
+            let visible = mask.filter(result?, row_number_index)?;
             projector.project_batch(&visible)
         });
         let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
@@ -238,10 +185,7 @@ impl DataSource for BitmapScan {
     ) -> Result<Option<Arc<dyn DataSource>>> {
         // Source-dependent expressions need the original path and row number.
         // Ordinary computed expressions can stay above the visibility filter.
-        if !projection.iter().any(|p| {
-            expr_references_scalar_udf::<FileRowIndexFunc>(&p.expr)
-                || expr_references_scalar_udf::<InputFileNameFunc>(&p.expr)
-        }) {
+        if !projects_file_name_or_row_index(projection) {
             return Ok(None);
         }
         let schema = Arc::new(projection.project_schema(&self.schema)?);
