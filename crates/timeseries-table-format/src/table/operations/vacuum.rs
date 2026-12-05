@@ -697,6 +697,13 @@ impl TimeSeriesTable {
             {
                 return apply_vacuum_candidates(self, older_than, versions, artifacts).await;
             }
+            if mode == VacuumMode::Apply && oldest > 1 {
+                // A no-op retry can see the rename from an apply whose directory sync failed.
+                storage::sync_file_parent(
+                    self.location().as_ref(),
+                    &storage::layout::oldest_retained_rel_path(),
+                )?;
+            }
             Ok(VacuumReport::new(
                 *versions.end(),
                 oldest,
@@ -1365,6 +1372,39 @@ mod tests {
             artifact(&preview, previous).disposition,
             VacuumArtifactDisposition::Retained
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_candidate_retry_confirms_durable_boundary() -> TestResult {
+        let tmp = TempDir::new()?;
+        let table =
+            TimeSeriesTable::create(TableLocation::local(tmp.path()), make_basic_table_meta())
+                .await?;
+        table.log.commit_with_expected_version(1, vec![]).await?;
+        for version in 1..=2 {
+            set_commit_timestamp(tmp.path(), version, DateTime::UNIX_EPOCH)?;
+        }
+        let pointer = tmp.path().join(layout::oldest_retained_rel_path());
+        storage::inject_parent_sync_failure(pointer.clone());
+        assert!(
+            table
+                .vacuum(expired_cutoff(), VacuumMode::Apply)
+                .await
+                .is_err()
+        );
+        assert_eq!(table.oldest_retained_version().await?, 2);
+        storage::inject_parent_sync_failure(pointer);
+        assert!(
+            table
+                .vacuum(expired_cutoff(), VacuumMode::Apply)
+                .await
+                .is_err(),
+            "retry succeeded without syncing previously published boundary"
+        );
+        let retry = table.vacuum(expired_cutoff(), VacuumMode::Apply).await?;
+        assert_eq!(retry.oldest_retained_version_after, 2);
+        assert_eq!(retry.deleted_files, 0);
         Ok(())
     }
 
