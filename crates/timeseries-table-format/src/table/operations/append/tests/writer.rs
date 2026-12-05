@@ -254,6 +254,43 @@ async fn keep_existing_full_replay_checks_version_but_idle_commit_does_not() -> 
     Ok(())
 }
 
+#[test]
+fn cancelling_full_replay_version_check_preserves_skipped_row_count() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?;
+    runtime.block_on(async {
+        let temp = TempDir::new()?;
+        let mut table =
+            TimeSeriesTable::create(TableLocation::local(temp.path()), timestamp_only_meta())
+                .await?;
+        let batch = timestamp_only_batch(2)?;
+        table.append(batch.clone()).await?;
+        let mut writer = table.writer_with_policy(
+            batch.schema(),
+            Default::default(),
+            ExistingRowPolicy::KeepExisting,
+        )?;
+        writer.write(&batch).await?;
+
+        // Queue the version-file read behind a blocked worker so cancellation is deterministic.
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || wait.recv());
+        let mut commit = Box::pin(writer.commit_with_report());
+        assert!(futures::poll!(&mut commit).is_pending());
+        drop(commit);
+        release.send(())?;
+        worker.await??;
+
+        let replay = writer.commit_with_report().await?;
+        assert_eq!(replay.rows_skipped, 2);
+        assert!(replay.appended_segment.is_none());
+        assert_eq!(writer.commit_with_report().await?.rows_skipped, 0);
+        Ok(())
+    })
+}
+
 #[tokio::test]
 async fn idle_and_zero_row_writers_create_no_artifacts() -> TestResult {
     let temp = TempDir::new()?;

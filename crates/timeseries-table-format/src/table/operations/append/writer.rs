@@ -199,6 +199,8 @@ impl<'a> AppendWriter<'a> {
     /// timer. An idle writer returns `None`. If keep-existing skipped every row,
     /// the writer checks the handle's version once. It returns `None` if the version
     /// is current or a conflict if the table has advanced, regardless of `max_retries`.
+    /// If you cancel this version check, the writer retains its skipped-row count.
+    /// You can retry the commit on the same writer.
     ///
     /// Retries require a canonical schema in this handle's initial snapshot.
     /// Every intervening commit must only add segments and update coverage.
@@ -212,8 +214,8 @@ impl<'a> AppendWriter<'a> {
     /// successful attempt. Failure leaves the handle's original snapshot intact;
     /// end a stale writer and refresh before starting another. Definite failure
     /// discards pending rows. Uncertain publication preserves files and closes
-    /// the writer. Cancelling an in-flight commit closes the writer and attempts
-    /// cleanup of unpublished owned files. Possibly committed files are preserved.
+    /// the writer. If you cancel while a segment is pending, the writer closes and
+    /// attempts to remove its unpublished files. It preserves files that may have been committed.
     pub async fn commit_with_retry(
         &mut self,
         max_retries: u32,
