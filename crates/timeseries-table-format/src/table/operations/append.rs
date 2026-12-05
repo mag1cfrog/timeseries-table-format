@@ -1005,27 +1005,28 @@ impl TimeSeriesTable {
                 ),
             };
 
-            let overlap = segment_cov.intersect(&table_cov);
-            let overlap_count = overlap.cardinality();
             if existing_rows == ExistingRowPolicy::KeepNew {
                 replacements = self
                     .plan_segment_replacements(
                         &segment_meta,
                         keep_new::IncomingCoverage::Global(segment_cov),
-                        u128::from(overlap_count),
+                        u128::from(segment_cov.intersection_cardinality(&table_cov)),
                     )
                     .await?;
-            } else if let Some(example_index_interval_id) = overlap.present().iter().next() {
-                let example_index_interval =
-                    index_interval_for_id(&self.index.kind, example_index_interval_id)
-                        .map_err(AppendError::from)?;
-                return Err(AppendError::PersistedIndexIntervalOverlap {
-                    segment_path: relative_path.to_string(),
-                    overlap_count: u128::from(overlap_count),
-                    example_identity: None,
-                    example_index_interval_id,
-                    example_index_interval: Box::new(example_index_interval),
-                });
+            } else {
+                let overlap = segment_cov.intersect(&table_cov);
+                if let Some(example_index_interval_id) = overlap.present().min() {
+                    let example_index_interval =
+                        index_interval_for_id(&self.index.kind, example_index_interval_id)
+                            .map_err(AppendError::from)?;
+                    return Err(AppendError::PersistedIndexIntervalOverlap {
+                        segment_path: relative_path.to_string(),
+                        overlap_count: u128::from(overlap.cardinality()),
+                        example_identity: None,
+                        example_index_interval_id,
+                        example_index_interval: Box::new(example_index_interval),
+                    });
+                }
             }
 
             let seg_bytes = coverage_to_bytes(segment_cov)
