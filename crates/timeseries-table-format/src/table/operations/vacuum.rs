@@ -566,7 +566,10 @@ async fn apply_vacuum_candidates(
             if matches!(file.reason, VacuumArtifactReason::ReferencedByCommit { .. }) {
                 file.reason = VacuumArtifactReason::Unreferenced;
             }
-            if recheck_candidate(table, file).await? {
+            // An unchanged candidate already has its footer classification from planning.
+            if recheck_candidate(table, file).await?
+                && file.disposition != VacuumArtifactDisposition::Removable
+            {
                 file.disposition = VacuumArtifactDisposition::Removable;
                 file.reason = removal_reason(table, &file.path, kind).await;
             }
@@ -1407,6 +1410,82 @@ mod tests {
         let retry = table.vacuum(expired_cutoff(), VacuumMode::Apply).await?;
         assert_eq!(retry.oldest_retained_version_after, 2);
         assert_eq!(retry.deleted_files, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refreshed_vacuum_plan_reads_footers_only_for_new_candidates() -> TestResult {
+        let tmp = TempDir::new()?;
+        let location = TableLocation::local(tmp.path());
+        let table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
+        let orphan = "data/_managed/append/00000000-0000-0000-0000-000000000001.parquet";
+        let live = "data/_managed/append/00000000-0000-0000-0000-000000000002.parquet";
+        write_test_parquet(&tmp.path().join(orphan), true, false, &[])?;
+        write_new(location.as_ref(), Path::new(live), b"bad footer").await?;
+        for path in [orphan, live] {
+            mark_expired(&tmp.path().join(path))?;
+        }
+        table
+            .log
+            .commit_with_expected_version(
+                1,
+                vec![LogAction::AddSegment(referenced_segment(
+                    live,
+                    "_coverage/segments/live.roar",
+                )?)],
+            )
+            .await?;
+        table
+            .log
+            .commit_with_expected_version(2, vec![LogAction::RemoveSegment { path: live.into() }])
+            .await?;
+        let cutoff = expired_cutoff();
+        for version in 1..=3 {
+            set_commit_timestamp(tmp.path(), version, cutoff)?;
+        }
+        let plan = table.vacuum(cutoff, VacuumMode::DryRun).await?;
+        assert_eq!(
+            artifact(&plan, orphan).reason,
+            VacuumArtifactReason::Unreferenced
+        );
+        assert_eq!(
+            artifact(&plan, live).disposition,
+            VacuumArtifactDisposition::Retained
+        );
+
+        // A competing vacuum expires the old snapshots but stops at its first unlink.
+        inject_cleanup_failure(tmp.path().join(orphan));
+        assert!(matches!(
+            table
+                .vacuum(cutoff + Duration::seconds(1), VacuumMode::Apply)
+                .await,
+            Err(TableError::Vacuum {
+                source: VacuumError::Delete { .. }
+            })
+        ));
+        assert_eq!(table.oldest_retained_version().await?, 3);
+        storage::inject_parquet_read_failure(tmp.path().join(orphan));
+        let applied = apply_vacuum_candidates(
+            &table,
+            cutoff,
+            plan.oldest_retained_version_after..=plan.table_version,
+            plan.artifacts,
+        )
+        .await?;
+        assert_eq!(applied.deleted_files, 2);
+        assert_eq!(
+            artifact(&applied, orphan).reason,
+            VacuumArtifactReason::Unreferenced
+        );
+        assert_eq!(
+            artifact(&applied, live).reason,
+            VacuumArtifactReason::InvalidOrUnreadableParquet
+        );
+        // The one-shot failure is still armed because apply never reopened this file.
+        assert!(matches!(
+            storage::open_parquet_reader(location.as_ref(), Path::new(orphan)).await,
+            Err(StorageError::OtherIo { .. })
+        ));
         Ok(())
     }
 
