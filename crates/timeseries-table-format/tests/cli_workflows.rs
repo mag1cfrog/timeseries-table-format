@@ -895,7 +895,8 @@ fn cli_query_accepts_parent_relative_table_paths() -> StdResult<(), Box<dyn std:
 
 #[cfg(unix)]
 #[test]
-fn cli_compact_and_query_use_the_exact_table_path() -> StdResult<(), Box<dyn std::error::Error>> {
+fn cli_compact_history_and_query_use_the_exact_table_path()
+-> StdResult<(), Box<dyn std::error::Error>> {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     for (requested, alias, neighbor) in [
@@ -934,6 +935,14 @@ fn cli_compact_and_query_use_the_exact_table_path() -> StdResult<(), Box<dyn std
         );
         assert_eq!(open_table_blocking(&requested)?.state().version, 4);
         assert_eq!(open_table_blocking(&neighbor)?.state().version, 3);
+        let history = Command::new(cli_bin())
+            .args(["history", "--limit", "1", "--table"])
+            .arg(&requested)
+            .output()?;
+        assert_cli_success(&history);
+        let commit: serde_json::Value = serde_json::from_slice(&history.stdout)?;
+        assert_eq!(commit["operation"], "compact");
+        assert_eq!(commit["version"], 4);
         let csv = tmp.path().join("result.csv");
         assert_cli_success(
             &Command::new(cli_bin())

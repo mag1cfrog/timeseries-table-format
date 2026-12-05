@@ -448,7 +448,7 @@ async fn cmd_append(
 }
 
 async fn cmd_history(table: &Path, limit: Option<usize>) -> CliResult<()> {
-    let location = TableLocation::parse(table.to_string_lossy().as_ref()).context(StorageSnafu)?;
+    let location = parse_table_root(table)?;
     let handle = open_table(location, table).await?;
     print_commit_history(&handle, table, limit).await
 }
