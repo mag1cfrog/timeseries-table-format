@@ -637,10 +637,17 @@ impl TransactionLogStore {
         }
 
         if version > 1
-            && let Err(error) = self.record_publication_time(version, &commit_lock).await
+            && self
+                .record_publication_time(version, &commit_lock)
+                .await
+                .is_err()
         {
             // CURRENT is durable. A later writer or vacuum can record the observation.
-            tracing::warn!(version, %error, "Could not record commit publication time");
+            tracing::warn!(
+                name: "transaction.publication_time_write_failed",
+                version,
+                "Could not record commit publication time"
+            );
         }
         span.record("committed_version", version);
         span.record("outcome", "succeeded");
@@ -654,7 +661,7 @@ mod tests {
 
     use super::*;
     use crate::storage::layout;
-    use crate::table::test_util::TraceCapture;
+    use crate::table::test_util::{TraceCapture, assert_capture_excludes};
     use serde_json;
     use tempfile::TempDir;
 
@@ -984,8 +991,17 @@ mod tests {
         store.commit_with_expected_version(0, vec![]).await?;
         let marker = dir.path().join(layout::publication_time_rel_path(2));
         storage::inject_atomic_write_failure(marker.clone());
-        store.commit_with_expected_version(1, vec![]).await?;
+        let capture = TraceCapture::default();
+        capture
+            .run(store.commit_with_expected_version(1, vec![]))
+            .await?;
         assert!(!marker.exists());
+        assert!(capture.events().iter().any(|event| {
+            event.name == "transaction.publication_time_write_failed"
+                && event.level == tracing::Level::WARN
+                && event.fields.get("version").map(String::as_str) == Some("2")
+        }));
+        assert_capture_excludes(&capture, &[&dir.path().display().to_string()]);
 
         storage::inject_atomic_write_failure(marker.clone());
         assert!(store.commit_with_expected_version(2, vec![]).await.is_err());
