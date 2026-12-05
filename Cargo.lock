@@ -3423,12 +3423,15 @@ dependencies = [
  "datafusion",
  "futures",
  "futures-util",
+ "libc",
  "log",
+ "nix",
  "object_store",
  "parquet",
  "predicates",
  "rayon",
  "roaring",
+ "rustix",
  "rustyline",
  "serde",
  "serde_json",
@@ -3442,6 +3445,7 @@ dependencies = [
  "tungstenite",
  "ureq",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

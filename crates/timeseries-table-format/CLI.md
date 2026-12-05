@@ -295,13 +295,15 @@ tstable query \
 |------|----------|-------------|
 | `--table` | Yes | Path to the table |
 | `--sql` | Yes | SQL query to execute |
-| `--max-rows` | | Max rows to display (default: **10**, use `0` for unlimited) |
+| `--max-rows` | | Preview up to this many rows (default 10). Use `0` to hide preview rows. |
 | `--format` | | Output format: `csv` (default) or `jsonl` |
-| `--output` | | Write results to a file instead of stdout |
+| `--output` | | Write all result rows to a file. The preview and summary still appear on stdout. |
 | `--explain` | | Show the query execution plan |
 | `--timing` | | Print elapsed time |
 | `--pager` | | Pipe output through `less -S` for horizontal scrolling |
 | `--backend` | | Query backend; currently `data-fusion` only |
+
+An export replaces the destination file after it finishes writing all rows. On Unix, the exported file has owner-only permissions. If an export is interrupted, retry with the same output path to clean up its temporary files. Cleanup requires permission to list the directory and only removes files the CLI can lock and delete.
 
 **Table name in SQL:**  
 The table is registered under its directory name. For `./data/my_table`, use `my_table` in your SQL.
@@ -322,7 +324,7 @@ WHERE counter >= CAST('9223372036854775808' AS BIGINT UNSIGNED)
 **Examples:**
 
 ```bash
-# Show all data (no row limit)
+# Show the total row count without displaying result rows
 tstable query \
   --table ./stocks \
   --sql "SELECT * FROM stocks" \
@@ -485,7 +487,7 @@ initializer is not a library API.
 
 ## Tips
 
-- **Row limit:** By default, only 10 rows are displayed. Use `--max-rows 0` to see everything, or `--output file.csv` to save full results.
+- To export every row without displaying preview rows, combine `--output file.csv` with `--max-rows 0`.
 
 - **Table names with special characters:** If your table directory has spaces or hyphens, quote it in SQL: `SELECT * FROM "my-table"`.
 

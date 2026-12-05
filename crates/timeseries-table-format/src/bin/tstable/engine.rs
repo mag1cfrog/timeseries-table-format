@@ -17,7 +17,7 @@ use snafu::ResultExt;
 use timeseries_table_format::datafusion::pretty::pretty_format_batches_compact_floats;
 use timeseries_table_format::datafusion::{TsTableProvider, default_session_config};
 use timeseries_table_format::{
-    storage::{OutputLocation, OutputSink, open_output_sink},
+    storage::{OutputLocation, OutputSink},
     table::TimeSeriesTable,
 };
 
@@ -92,9 +92,7 @@ impl OutputWriter {
     async fn create_output_writer(path: &Path, format: OutputFormat) -> CliResult<Self> {
         let spec = path.to_string_lossy();
         let out = OutputLocation::parse(&spec).context(StorageSnafu)?;
-        let sink = open_output_sink(&out.storage, &out.rel_path)
-            .await
-            .context(StorageSnafu)?;
+        let sink = out.open_export_sink().await.context(StorageSnafu)?;
 
         let writer = SinkWriter { sink };
 
@@ -279,7 +277,7 @@ impl QuerySession for DataFusionSession {
             let df = self.ctx.sql(&explain_sql).await.context(DataFusionSnafu)?;
             let batches = df.collect().await.context(DataFusionSnafu)?;
             let rendered = pretty_format_batches_compact_floats(&batches).context(ArrowSnafu)?;
-            println!("{rendered}");
+            crate::write_output(tokio::io::stdout(), &format!("{rendered}\n")).await?;
         }
 
         let start = Instant::now();
@@ -620,7 +618,7 @@ mod tests {
         assert_eq!(res.total_rows, total as u64);
         assert_eq!(res.preview_rows.len(), 12);
 
-        print_query_result(&res, &opts)?;
+        print_query_result(&res, &opts, false).await?;
 
         Ok(())
     }

@@ -873,11 +873,7 @@ async fn current_publication_and_rollback_failure_preserve_finished_segment() ->
     let batch = timestamp_only_batch(1)?;
     let mut writer = table.writer(batch.schema())?;
     writer.write(&batch).await?;
-    let current_tmp = temp
-        .path()
-        .join(layout::current_rel_path())
-        .with_extension("tmp");
-    std::fs::create_dir(&current_tmp)?;
+    crate::storage::inject_atomic_write_failure(temp.path().join(layout::current_rel_path()));
     let commit_path = temp.path().join(layout::commit_rel_path(2));
     crate::storage::inject_cleanup_failure(commit_path.clone());
     let error = writer
@@ -920,7 +916,6 @@ async fn current_publication_and_rollback_failure_preserve_finished_segment() ->
     writer.abort().await?;
     assert_eq!(table.state(), &before);
     assert_eq!(TimeSeriesTable::open(location).await?.state(), &before);
-    std::fs::remove_dir(current_tmp)?;
     Ok(())
 }
 

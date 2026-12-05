@@ -1,11 +1,4 @@
-//! Reconstructing the current table state by replaying log commits.
-//!
-//! `TableState` materializes the metadata stored in `_timeseries_log/` and the
-//! [`TransactionLogStore::rebuild_table_state`] helper walks all commits from version 1 up
-//! to the `CURRENT` pointer, applying their actions in order. This keeps read
-//! logic isolated from the append-only write path and documents the invariant
-//! that table readers must see a state consistent with the latest committed
-//! version.
+//! Materialize a committed table state from a checkpoint and subsequent log actions.
 use std::collections::HashMap;
 
 #[cfg(feature = "test-counters")]
@@ -38,7 +31,10 @@ use crate::{
     transaction_log::*,
 };
 
-fn validate_persisted_storage_path(path: &str, description: &str) -> Result<(), CommitError> {
+pub(super) fn validate_persisted_storage_path(
+    path: &str,
+    description: &str,
+) -> Result<(), CommitError> {
     ensure_canonical_relative_storage_path(path).map_err(|source| {
         CommitError::InvalidPersistedPath {
             description: description.to_string(),
@@ -49,7 +45,7 @@ fn validate_persisted_storage_path(path: &str, description: &str) -> Result<(), 
 }
 
 /// Pointer to table coverage metadata including index descriptor, path, and version.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TableCoveragePointer {
     /// Canonical ordered-index coverage descriptor.
     pub index_kind: IndexKind,
@@ -93,29 +89,40 @@ impl TableState {
 }
 
 impl TransactionLogStore {
-    /// Rebuild the current TableState by replaying all commits up to CURRENT.
-    ///
-    /// v0.1 behavior:
-    /// - If CURRENT == 0 (no commits), this returns
-    ///   [`CommitError::UninitializedTableState`].
-    /// - The first commit must include at least one UpdateTableMeta action
-    ///   to bootstrap TableMeta; the last UpdateTableMeta wins.
+    /// Restore the published checkpoint and apply subsequent commits through CURRENT.
+    /// Without a checkpoint, replay starts at version 1. A broken published
+    /// checkpoint or missing subsequent commit is reported as an error.
     pub async fn rebuild_table_state(&self) -> Result<TableState, CommitError> {
-        self.replay_table_state(|_, _| {}).await
+        let (checkpoint, current) = self.load_checkpoint_for_replay().await?;
+        self.replay_commits(checkpoint, current, |_, _| {})
+            .await
+            .map(|(state, _)| state)
     }
 
-    /// Rebuild table state while observing each decoded action once.
-    pub(crate) async fn replay_table_state<F>(
+    /// Replay every commit for callers that need the history. Report the first
+    /// unknown action so checkpoint writers can reject an incomplete snapshot.
+    pub(crate) async fn replay_full_history<F>(
         &self,
+        observe: F,
+    ) -> Result<(TableState, Option<u64>), CommitError>
+    where
+        F: FnMut(u64, &LogAction),
+    {
+        let current = self.load_current_version().await?;
+        self.replay_commits(None, current, observe).await
+    }
+
+    async fn replay_commits<F>(
+        &self,
+        checkpoint: Option<TableState>,
+        current_version: u64,
         mut observe: F,
-    ) -> Result<TableState, CommitError>
+    ) -> Result<(TableState, Option<u64>), CommitError>
     where
         F: FnMut(u64, &LogAction),
     {
         #[cfg(feature = "test-counters")]
         REBUILD_TABLE_STATE_COUNT.with(|c| c.set(c.get() + 1));
-
-        let current_version = self.load_current_version().await?;
 
         if current_version == 0 {
             return Err(CommitError::UninitializedTableState {
@@ -123,15 +130,23 @@ impl TransactionLogStore {
             });
         }
 
-        let mut table_meta: Option<TableMeta> = None;
-        let mut segments: HashMap<String, SegmentMeta> = HashMap::new();
+        let (base_version, mut table_meta, mut segments, mut table_coverage) = match checkpoint {
+            Some(state) if state.version == current_version => return Ok((state, None)),
+            Some(state) => (
+                state.version,
+                Some(state.table_meta),
+                state.segments,
+                state.table_coverage,
+            ),
+            None => (0, None, HashMap::new(), None),
+        };
         let mut persisted_segment_layouts = Vec::new();
-
-        let mut table_coverage: Option<TableCoveragePointer> = None;
-
-        // Replay all commits from 1..=current_version in order
-        for v in 1..=current_version {
-            let commit = self.load_commit(v).await?;
+        let mut first_unknown_action_version = None;
+        for v in (base_version + 1)..=current_version {
+            let (commit, has_unknown_action) = self.load_commit_with_unknown_action_flag(v).await?;
+            if has_unknown_action {
+                first_unknown_action_version.get_or_insert(v);
+            }
 
             let mut commit_has_subsecond_coverage = false;
             for action in commit.actions {
@@ -203,14 +218,35 @@ impl TransactionLogStore {
             backtrace: snafu::Backtrace::capture(),
         })?;
 
-        if let TableKind::TimeSeries(index) = &table_meta.kind {
+        let state = TableState {
+            version: current_version,
+            table_meta,
+            segments,
+            table_coverage,
+        };
+        state.validate_time_series_metadata(
+            persisted_segment_layouts
+                .iter()
+                .map(|(path, layout)| (path.as_str(), layout)),
+        )?;
+        Ok((state, first_unknown_action_version))
+    }
+}
+
+impl TableState {
+    // Replay also validates layouts of segments removed by later commits.
+    pub(super) fn validate_time_series_metadata<'a>(
+        &self,
+        persisted_segment_layouts: impl Iterator<Item = (&'a str, &'a SegmentEntityLayout)>,
+    ) -> Result<(), CommitError> {
+        if let TableKind::TimeSeries(index) = &self.table_meta.kind {
             index
                 .validate()
                 .map_err(|source| CommitError::InvalidIndexSpec {
                     source,
                     backtrace: snafu::Backtrace::capture(),
                 })?;
-            if let Some(pointer) = &table_coverage
+            if let Some(pointer) = &self.table_coverage
                 && pointer.index_kind != index.kind
             {
                 return Err(CommitError::CoverageIndexKindMismatch {
@@ -220,7 +256,7 @@ impl TransactionLogStore {
                     backtrace: Box::new(snafu::Backtrace::capture()),
                 });
             }
-            let schema = table_meta.logical_schema.as_ref();
+            let schema = self.table_meta.logical_schema.as_ref();
             if let Some(schema) = schema {
                 ensure_index_spec_matches_schema(schema, index).map_err(|source| {
                     CommitError::TableSchemaCompatibility {
@@ -228,40 +264,35 @@ impl TransactionLogStore {
                     }
                 })?;
             }
-            if schema.is_none() && !persisted_segment_layouts.is_empty() {
-                return Err(CommitError::MissingLogicalSchemaForSegments {
-                    backtrace: snafu::Backtrace::capture(),
-                });
-            }
             let entity_column_count = index.entity_columns.len();
             for (path, layout) in persisted_segment_layouts {
-                match (&layout, entity_column_count) {
+                let Some(schema) = schema else {
+                    return Err(CommitError::MissingLogicalSchemaForSegments {
+                        backtrace: snafu::Backtrace::capture(),
+                    });
+                };
+                match (layout, entity_column_count) {
                     (SegmentEntityLayout::NotApplicable, 0) | (SegmentEntityLayout::Mixed, 1..) => {
                     }
                     (SegmentEntityLayout::Single(identity), 1..) => {
-                        let Some(schema) = schema else {
-                            return Err(CommitError::MissingLogicalSchemaForSegments {
-                                backtrace: snafu::Backtrace::capture(),
-                            });
-                        };
                         ensure_entity_identity_matches_schema(schema, index, identity).map_err(
                             |source| CommitError::SegmentEntityIdentitySchema {
-                                path: path.clone(),
+                                path: path.to_owned(),
                                 source: Box::new(source),
                             },
                         )?;
                     }
                     _ => {
                         return Err(CommitError::InvalidSegmentEntityLayout {
-                            path,
+                            path: path.to_owned(),
                             entity_column_count,
-                            layout,
+                            layout: layout.clone(),
                             backtrace: snafu::Backtrace::capture(),
                         });
                     }
                 }
             }
-            for segment in segments.values() {
+            for segment in self.segments.values() {
                 segment.validate_bounds(&index.kind).map_err(|source| {
                     CommitError::SegmentMetadata {
                         source: Box::new(source),
@@ -270,12 +301,7 @@ impl TransactionLogStore {
             }
         }
 
-        Ok(TableState {
-            version: current_version,
-            table_meta,
-            segments,
-            table_coverage,
-        })
+        Ok(())
     }
 }
 
@@ -500,7 +526,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_table_state_observes_each_action_once() -> TestResult {
+    async fn replay_full_history_observes_each_action_once() -> TestResult {
         let (_tmp, store) = create_test_log_store();
         let segment = sample_segment("seg1");
         store
@@ -517,8 +543,8 @@ mod tests {
             .await?;
         let mut observed_versions = Vec::new();
 
-        let state = store
-            .replay_table_state(|version, _| observed_versions.push(version))
+        let (state, _) = store
+            .replay_full_history(|version, _| observed_versions.push(version))
             .await?;
 
         assert_eq!(state.version, 2);

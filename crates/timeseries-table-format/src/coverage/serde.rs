@@ -204,6 +204,83 @@ pub fn coverage_from_bytes(bytes: &[u8]) -> Result<Coverage, CoverageCodecError>
     Ok(Coverage::from_treemap(present))
 }
 
+/// Write the canonical typed components shared by coverage and checkpoints.
+pub(crate) fn write_entity_identity(
+    out: &mut Vec<u8>,
+    identity: &EntityIdentity,
+) -> Result<(), CoverageCodecError> {
+    let component_count = u32::try_from(identity.components().len()).map_err(|_| {
+        LengthOverflowSnafu {
+            field: "identity component count",
+        }
+        .build()
+    })?;
+    out.extend_from_slice(&component_count.to_be_bytes());
+
+    for component in identity.components() {
+        match component {
+            EntityValue::Utf8(value) => {
+                out.push(ENTITY_VALUE_UTF8);
+                let component_len = u64::try_from(value.len()).map_err(|_| {
+                    LengthOverflowSnafu {
+                        field: "identity component length",
+                    }
+                    .build()
+                })?;
+                out.extend_from_slice(&component_len.to_be_bytes());
+                out.extend_from_slice(value.as_bytes());
+            }
+            EntityValue::Int32(value) => {
+                out.push(ENTITY_VALUE_INT32);
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+            EntityValue::Int64(value) => {
+                out.push(ENTITY_VALUE_INT64);
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+            EntityValue::UInt64(value) => {
+                out.push(ENTITY_VALUE_UINT64);
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_entity_identity(
+    remaining: &mut &[u8],
+) -> Result<EntityIdentity, CoverageCodecError> {
+    let component_count = read_u32(remaining)? as usize;
+    if component_count > remaining.len() / 5 {
+        return InvalidLengthSnafu {
+            field: "identity component count",
+        }
+        .fail();
+    }
+
+    let mut components = Vec::new();
+    for _ in 0..component_count {
+        let tag = take(remaining, 1)?[0];
+        let component = match tag {
+            ENTITY_VALUE_UTF8 => {
+                let component_len = read_u64(remaining)?;
+                let component_bytes =
+                    take_declared(remaining, component_len, "identity component length")?;
+                let component =
+                    std::str::from_utf8(component_bytes).context(InvalidEntityUtf8Snafu)?;
+                EntityValue::Utf8(component.to_owned())
+            }
+            ENTITY_VALUE_INT32 => EntityValue::Int32(read_i32(remaining)?),
+            ENTITY_VALUE_INT64 => EntityValue::Int64(read_i64(remaining)?),
+            ENTITY_VALUE_UINT64 => EntityValue::UInt64(read_u64(remaining)?),
+            tag => return UnknownEntityValueTagSnafu { tag }.fail(),
+        };
+        components.push(component);
+    }
+
+    EntityIdentity::try_new(components).context(InvalidEntityIdentitySnafu)
+}
+
 /// Serialize entity-scoped coverage in canonical identity order.
 ///
 /// # Errors
@@ -223,41 +300,7 @@ pub fn entity_coverage_to_bytes(coverage: &EntityCoverage) -> Result<Vec<u8>, Co
     out.extend_from_slice(&entity_count.to_be_bytes());
 
     for (identity, nested) in coverage.iter() {
-        let component_count = u32::try_from(identity.components().len()).map_err(|_| {
-            LengthOverflowSnafu {
-                field: "identity component count",
-            }
-            .build()
-        })?;
-        out.extend_from_slice(&component_count.to_be_bytes());
-
-        for component in identity.components() {
-            match component {
-                EntityValue::Utf8(value) => {
-                    out.push(ENTITY_VALUE_UTF8);
-                    let component_len = u64::try_from(value.len()).map_err(|_| {
-                        LengthOverflowSnafu {
-                            field: "identity component length",
-                        }
-                        .build()
-                    })?;
-                    out.extend_from_slice(&component_len.to_be_bytes());
-                    out.extend_from_slice(value.as_bytes());
-                }
-                EntityValue::Int32(value) => {
-                    out.push(ENTITY_VALUE_INT32);
-                    out.extend_from_slice(&value.to_be_bytes());
-                }
-                EntityValue::Int64(value) => {
-                    out.push(ENTITY_VALUE_INT64);
-                    out.extend_from_slice(&value.to_be_bytes());
-                }
-                EntityValue::UInt64(value) => {
-                    out.push(ENTITY_VALUE_UINT64);
-                    out.extend_from_slice(&value.to_be_bytes());
-                }
-            }
-        }
+        write_entity_identity(&mut out, identity)?;
 
         let nested_bytes = canonical_nested_coverage_to_bytes(nested)?;
         let nested_len = u64::try_from(nested_bytes.len()).map_err(|_| {
@@ -288,35 +331,7 @@ pub fn entity_coverage_from_bytes(bytes: &[u8]) -> Result<EntityCoverage, Covera
     let entity_count = read_u32(&mut remaining)? as usize;
     let mut coverage = EntityCoverage::empty();
     for _ in 0..entity_count {
-        let component_count = read_u32(&mut remaining)? as usize;
-        if component_count > remaining.len().saturating_sub(8) / 5 {
-            return InvalidLengthSnafu {
-                field: "identity component count",
-            }
-            .fail();
-        }
-
-        let mut components = Vec::new();
-        for _ in 0..component_count {
-            let tag = take(&mut remaining, 1)?[0];
-            let component = match tag {
-                ENTITY_VALUE_UTF8 => {
-                    let component_len = read_u64(&mut remaining)?;
-                    let component_bytes =
-                        take_declared(&mut remaining, component_len, "identity component length")?;
-                    let component =
-                        std::str::from_utf8(component_bytes).context(InvalidEntityUtf8Snafu)?;
-                    EntityValue::Utf8(component.to_owned())
-                }
-                ENTITY_VALUE_INT32 => EntityValue::Int32(read_i32(&mut remaining)?),
-                ENTITY_VALUE_INT64 => EntityValue::Int64(read_i64(&mut remaining)?),
-                ENTITY_VALUE_UINT64 => EntityValue::UInt64(read_u64(&mut remaining)?),
-                tag => return UnknownEntityValueTagSnafu { tag }.fail(),
-            };
-            components.push(component);
-        }
-
-        let identity = EntityIdentity::try_new(components).context(InvalidEntityIdentitySnafu)?;
+        let identity = read_entity_identity(&mut remaining)?;
         if coverage.get(&identity).is_some() {
             return DuplicateEntityIdentitySnafu { identity }.fail();
         }

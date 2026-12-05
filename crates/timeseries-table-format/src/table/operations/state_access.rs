@@ -1,4 +1,4 @@
-//! Reading and refreshing a table handle's committed state.
+//! Reading, checkpointing and refreshing a table handle's committed state.
 
 use snafu::{ResultExt, Snafu};
 
@@ -67,6 +67,21 @@ impl TimeSeriesTable {
             });
         }
         Ok(entries)
+    }
+
+    /// Publish a Zstandard-compressed Parquet checkpoint and return its table version.
+    ///
+    /// Selects the latest committed state at the start of replay, including when
+    /// this handle is stale. Later commits may proceed while the file is written.
+    /// The checkpoint does not create a table version or refresh the handle.
+    ///
+    /// An interrupted publication can be retried. A complete file left before
+    /// LATEST was published is checked against replay and reused.
+    pub async fn write_checkpoint(&self) -> Result<u64, TableError> {
+        self.log
+            .write_checkpoint()
+            .await
+            .context(crate::table::error::CheckpointSnafu)
     }
 
     /// Load the current log version without mutating the in-memory state.

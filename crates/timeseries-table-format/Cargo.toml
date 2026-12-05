@@ -28,10 +28,14 @@ cli = [
     "dep:clap",
     "dep:futures-util",
     "dep:rustyline",
+    "dep:rustix",
+    "dep:windows-sys",
     "dep:tabled",
     "dep:terminal_size",
+    "dep:tempfile",
     "dep:tracing-subscriber",
     "tokio/macros",
+    "tokio/io-std",
     "tokio/process",
     "tokio/rt-multi-thread",
 ]
@@ -67,6 +71,17 @@ tokio = { version = "1.48.0", features = ["fs", "io-util", "rt", "time"] }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "env-filter", "fmt", "tracing-log"], optional = true }
 uuid = { version = "1.24.0", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+tempfile = { version = "3", optional = true }
+libc = "0.2"
+rustix = { version = "1.1", optional = true, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Storage_FileSystem"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.31", features = ["term"] }
 
 [dev-dependencies]
 arrow-csv = { workspace = true }

@@ -373,8 +373,8 @@ impl TransactionLogStore {
         };
 
         let lock_rel = storage::layout::commit_lock_rel_path();
-        let _commit_lock =
-            match storage::try_acquire_commit_lock(self.location.as_ref(), &lock_rel).await {
+        let commit_lock =
+            match storage::try_acquire_publication_lock(self.location.as_ref(), &lock_rel).await {
                 Ok(Some(lock)) => lock,
                 Ok(None) => {
                     span.record("failure_stage", "commit_lock");
@@ -391,6 +391,17 @@ impl TransactionLogStore {
                 }
             };
         self.check_current_version(expected).await?;
+
+        if expected == 0 {
+            // Creating version 1 must not adopt a previous table's checkpoint on reopen.
+            let latest = storage::layout::latest_checkpoint_rel_path();
+            if storage::regular_file_exists(self.location.as_ref(), &latest)
+                .await
+                .map_err(|source| CommitError::Storage { source })?
+            {
+                return Err(CommitError::ExistingCheckpointPointer);
+            }
+        }
 
         // No live cooperating writer can own this log while we hold the lock.
         // Do not adopt its contents: CURRENT alone determines committed state.
@@ -446,6 +457,7 @@ impl TransactionLogStore {
             self.location.as_ref(),
             &current_rel,
             current_contents.as_bytes(),
+            Some(&commit_lock),
             || {
                 published = true;
                 commit_guard.disarm();
@@ -1135,10 +1147,7 @@ mod tests {
     #[tokio::test]
     async fn current_update_failure_removes_owned_commit_file() -> TestResult {
         let (tmp, store) = create_test_log_store();
-        let current_tmp = tmp
-            .path()
-            .join(layout::current_rel_path().with_extension("tmp"));
-        tokio::fs::create_dir_all(&current_tmp).await?;
+        storage::inject_atomic_write_failure(tmp.path().join(layout::current_rel_path()));
 
         let capture = TraceCapture::default();
         let err = capture
@@ -1166,10 +1175,7 @@ mod tests {
     #[tokio::test]
     async fn current_update_cleanup_failure_records_ambiguous_outcome() -> TestResult {
         let (tmp, store) = create_test_log_store();
-        let current_tmp = tmp
-            .path()
-            .join(layout::current_rel_path().with_extension("tmp"));
-        tokio::fs::create_dir_all(&current_tmp).await?;
+        storage::inject_atomic_write_failure(tmp.path().join(layout::current_rel_path()));
         let commit_path = tmp.path().join(layout::commit_rel_path(1));
         storage::inject_cleanup_failure(commit_path.clone());
         let capture = TraceCapture::default();

@@ -10,6 +10,7 @@ You typically create it with `TimeSeriesTable.create(table_root=...)` and later 
 At a high level, you'll see directories like:
 
 - `_timeseries_log/` - transaction log / table metadata history
+- `_timeseries_log/checkpoints/` - optional table state checkpoints published by the Rust API
 - `data/` - Parquet files, including generated segments under `data/_managed/append/`
 - `_coverage/` - coverage/overlap tracking data (created after appends)
 
@@ -37,6 +38,18 @@ my_table/
     Vacuum does not remove Parquet files elsewhere under `data/`. Exact filenames under
     `_coverage/` are implementation details and may change. Table metadata records paths relative
     to the table root, and the local filesystem resolves those paths, including symlinks.
+
+## Checkpoint files
+
+After the Rust API publishes a checkpoint at version 2, `_timeseries_log/checkpoints/LATEST`
+contains `2` and the corresponding file is `0000000002.checkpoint.parquet` in the same
+directory. Python reads the checkpoint automatically when opening the table, then reads
+any later commits through `_timeseries_log/CURRENT`. Keep the checkpoint files and the
+transaction log together when copying a table root.
+
+The commit writer and checkpoint writer each reserve a file named `WRITE_LOCK.pending.tmp`
+beside their respective `WRITE_LOCK`. If a writer stops before renaming its temporary file,
+the next writer to acquire that lock removes the leftover file.
 
 ## Protect the table root
 

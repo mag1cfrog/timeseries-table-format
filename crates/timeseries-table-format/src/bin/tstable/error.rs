@@ -78,6 +78,9 @@ pub enum CliError {
         source: Box<TableError>,
     },
 
+    #[snafu(display("Failed to write output: {source}"))]
+    WriteOutput { source: std::io::Error },
+
     #[snafu(display("Failed to write commit history: {source}"))]
     WriteHistory { source: std::io::Error },
 

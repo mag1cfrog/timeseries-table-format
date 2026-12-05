@@ -27,12 +27,13 @@ pub(crate) struct StorageFileMetadata {
     pub(crate) modified_at: SystemTime,
 }
 
-/// Backend-owned exclusion for commit publication and crash recovery.
+/// Backend-owned exclusion for writers publishing through the same pointer.
 ///
 /// Dropping the guard releases exclusion. Native handles stay inside storage.
-#[must_use = "hold the commit lock until publication and cleanup finish"]
-pub(crate) struct CommitLock {
+#[must_use = "hold the lock until publication and cleanup finish"]
+pub(crate) struct PublicationLock {
     _local_file: std::fs::File,
+    staging_path: PathBuf,
 }
 
 /// Guard that removes a file on drop unless disarmed.
@@ -150,6 +151,30 @@ fn cleanup_failure(path: &Path, operation: StorageError, cleanup: io::Error) -> 
         operation_error: Box::new(operation),
         cleanup_error: Box::new(cleanup_error),
     }
+}
+
+#[cfg(test)]
+static ATOMIC_WRITE_FAILURES: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(test)]
+pub(crate) fn inject_atomic_write_failure(destination: PathBuf) {
+    ATOMIC_WRITE_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(destination);
+}
+
+#[cfg(test)]
+pub(crate) fn temporary_files_in(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "tmp") {
+            files.push(path);
+        }
+    }
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -493,14 +518,37 @@ pub(super) async fn create_rewrite_file(
     }
 }
 
-/// Acquire commit exclusion without waiting for another publisher.
+/// Locked publications share one staging file per lock. Independent outputs need private names.
+pub(super) async fn create_temporary_file(
+    location: &StorageLocation,
+    destination: &Path,
+    lock: Option<&PublicationLock>,
+) -> StorageResult<(PathBuf, std::fs::File)> {
+    if let Some(lock) = lock {
+        let file = create_new_file(location, &lock.staging_path).await?;
+        return Ok((lock.staging_path.clone(), file));
+    }
+    loop {
+        let path = destination.with_file_name(format!(".tsf-{}.tmp", uuid::Uuid::new_v4()));
+        if path == destination {
+            continue;
+        }
+        match create_new_file(location, &path).await {
+            Ok(file) => return Ok((path, file)),
+            Err(StorageError::AlreadyExists { .. }) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Acquire exclusion on a persistent lock file without waiting for another publisher.
 ///
 /// `None` means another publisher owns it. Each backend must provide exclusion
 /// valid for unpublished-log recovery, or return an error rather than a no-op guard.
-pub(crate) async fn try_acquire_commit_lock(
+pub(crate) async fn try_acquire_publication_lock(
     location: &StorageLocation,
     rel_path: &Path,
-) -> StorageResult<Option<CommitLock>> {
+) -> StorageResult<Option<PublicationLock>> {
     match location {
         StorageLocation::Local(_) => {
             let path = join_local(location, rel_path)?;
@@ -518,13 +566,25 @@ pub(crate) async fn try_acquire_commit_lock(
                     path: path.display().to_string(),
                 })?;
             match file.try_lock() {
-                Ok(()) => Ok(Some(CommitLock { _local_file: file })),
-                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-                Err(std::fs::TryLockError::Error(error)) => Err(StorageBackendError::from(error))
-                    .context(OtherIoSnafu {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(StorageBackendError::from(error)).context(OtherIoSnafu {
                         path: path.display().to_string(),
-                    }),
+                    });
+                }
             }
+            // Only the lock holder can have a live write in this reserved slot.
+            let staging_rel = rel_path.with_added_extension("pending.tmp");
+            match regular_file_metadata(location, &staging_rel).await {
+                Ok(_) => remove_file(location, &staging_rel).await?,
+                Err(StorageError::NotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
+            Ok(Some(PublicationLock {
+                _local_file: file,
+                staging_path: join_local(location, &staging_rel)?,
+            }))
         }
     }
 }
@@ -673,6 +733,11 @@ pub(super) fn sync_parent_dir(path: &Path) -> StorageResult<()> {
     Ok(())
 }
 
+/// Ensure an existing file's directory entry is durable before referencing it.
+pub(crate) fn sync_file_parent(location: &StorageLocation, rel_path: &Path) -> StorageResult<()> {
+    sync_parent_dir(&join_local(location, rel_path)?)
+}
+
 /// Write `contents` to `rel_path` inside `location` using an atomic write.
 ///
 /// This performs a write-then-rename sequence on the local filesystem:
@@ -696,7 +761,7 @@ pub(crate) async fn write_atomic(
     rel_path: &Path,
     contents: &[u8],
 ) -> StorageResult<()> {
-    write_atomic_with_publication(location, rel_path, contents, || {}).await
+    write_atomic_with_publication(location, rel_path, contents, None, || {}).await
 }
 
 /// Replace a file and notify its owner before syncing the directory on Unix.
@@ -707,28 +772,27 @@ pub(crate) async fn write_atomic_with_publication(
     location: &StorageLocation,
     rel_path: &Path,
     contents: &[u8],
+    lock: Option<&PublicationLock>,
     on_published: impl FnOnce(),
 ) -> StorageResult<()> {
     match location {
         StorageLocation::Local(_) => {
             let abs = join_local(location, rel_path)?;
 
-            create_parent_dir(location, &abs).await?;
-
-            let tmp_path = abs.with_extension("tmp");
-            let mut guard = FileCleanupGuard::new_armed(tmp_path.clone());
-
             #[cfg(test)]
-            wait_at_atomic_write_pause(&ATOMIC_WRITE_OPEN_PAUSES, &abs).await;
-
             {
-                // Opening through Tokio would leave a non-cancellable blocking
-                // task able to recreate this path after the future is dropped.
-                let file = std::fs::File::create(&tmp_path)
-                    .map_err(StorageBackendError::from)
-                    .context(OtherIoSnafu {
-                        path: tmp_path.display().to_string(),
-                    })?;
+                wait_at_atomic_write_pause(&ATOMIC_WRITE_OPEN_PAUSES, &abs).await;
+                if ATOMIC_WRITE_FAILURES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&abs)
+                {
+                    return Err(write_failure(&abs));
+                }
+            }
+            let (tmp_path, file) = create_temporary_file(location, &abs, lock).await?;
+            let mut guard = FileCleanupGuard::new_armed(tmp_path.clone());
+            {
                 let mut file = fs::File::from_std(file);
 
                 file.write_all(contents)
@@ -768,6 +832,55 @@ pub(crate) async fn write_atomic_with_publication(
     }
 }
 
+fn open_local_regular_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Opening a FIFO can block before we can inspect its file type.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.read(true).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Open a checked regular file for seekable reads on a blocking worker.
+pub(crate) async fn open_regular_file(
+    location: &StorageLocation,
+    rel_path: &Path,
+) -> StorageResult<std::fs::File> {
+    let path = join_local(location, rel_path)?;
+    let opened = tokio::task::spawn_blocking(move || open_local_regular_file(&path))
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result);
+    let path = rel_path.display().to_string();
+    match opened {
+        Ok(file) => Ok(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(StorageBackendError::from(e)).context(NotFoundSnafu { path })
+        }
+        Err(e) => Err(StorageBackendError::from(e)).context(OtherIoSnafu { path }),
+    }
+}
+
+async fn read_local_regular_file(path: PathBuf, limit: u64) -> io::Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let file = open_local_regular_file(&path)?;
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+    .await?
+}
+
 /// Read the file at `rel_path` within the given `location` and return its
 /// contents as a `String`.
 ///
@@ -778,11 +891,33 @@ pub(crate) async fn read_to_string(
     location: &StorageLocation,
     rel_path: &Path,
 ) -> StorageResult<String> {
+    read_bounded_string(location, rel_path, u64::MAX).await
+}
+
+/// Reject oversized text after reading at most one byte beyond the limit.
+pub(crate) async fn read_bounded_string(
+    location: &StorageLocation,
+    rel_path: &Path,
+    max_bytes: u64,
+) -> StorageResult<String> {
     match location {
         StorageLocation::Local(_) => {
             let abs = join_local(location, rel_path)?;
 
-            match fs::read_to_string(&abs).await {
+            match read_local_regular_file(abs.clone(), max_bytes.saturating_add(1))
+                .await
+                .and_then(|bytes| {
+                    if bytes.len() as u64 > max_bytes {
+                        let prefix = String::from_utf8_lossy(&bytes[..bytes.len() - 1]);
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("file exceeds {max_bytes} bytes (prefix {prefix:?})"),
+                        ));
+                    }
+                    String::from_utf8(bytes).map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidData, error.utf8_error())
+                    })
+                }) {
                 Ok(s) => Ok(s),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Err(StorageBackendError::from(e))
                     .context(NotFoundSnafu {
@@ -873,7 +1008,7 @@ pub(crate) async fn read_all_bytes(
             let abs = join_local(location, rel_path)?;
             let path_str = rel_path.display().to_string();
 
-            match fs::read(&abs).await {
+            match read_local_regular_file(abs, u64::MAX).await {
                 Ok(bytes) => Ok(bytes),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     Err(StorageBackendError::from(e)).context(NotFoundSnafu { path: path_str })
@@ -907,6 +1042,43 @@ pub(crate) async fn file_size(location: &StorageLocation, rel_path: &Path) -> St
             }
         }
     }
+}
+
+/// Check for an optional file. An existing entry must resolve to a regular file.
+pub(crate) async fn regular_file_exists(
+    location: &StorageLocation,
+    rel_path: &Path,
+) -> StorageResult<bool> {
+    let path = join_local(location, rel_path)?;
+    let metadata = match fs::symlink_metadata(&path).await {
+        // A dangling link is an existing, unreadable entry.
+        Ok(entry) if entry.is_symlink() => fs::metadata(&path).await,
+        // A file in place of a parent directory cannot contain the requested entry.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false);
+        }
+        result => result,
+    };
+    metadata
+        .and_then(|entry| {
+            if entry.is_file() {
+                Ok(true)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected a regular file",
+                ))
+            }
+        })
+        .map_err(StorageBackendError::from)
+        .with_context(|_| OtherIoSnafu {
+            path: path.display().to_string(),
+        })
 }
 
 /// Read fresh metadata for one regular file without following symbolic links.
@@ -1116,12 +1288,16 @@ mod tests {
         let path = temp.path().join(&key);
         create_parent_dir(&location, &path).await?;
         std::fs::write(&path, b"persistent lock inode")?;
-        let first = try_acquire_commit_lock(&location, &key)
+        let first = try_acquire_publication_lock(&location, &key)
             .await?
             .expect("first owner");
-        assert!(try_acquire_commit_lock(&location, &key).await?.is_none());
+        assert!(
+            try_acquire_publication_lock(&location, &key)
+                .await?
+                .is_none()
+        );
         drop(first);
-        let second = try_acquire_commit_lock(&location, &key)
+        let second = try_acquire_publication_lock(&location, &key)
             .await?
             .expect("lock released on drop");
         assert_eq!(std::fs::read(path)?, b"persistent lock inode");
@@ -1134,7 +1310,7 @@ mod tests {
         let temp = TempDir::new()?;
         let location = StorageLocation::local(temp.path().join("table"));
         assert!(matches!(
-            try_acquire_commit_lock(&location, Path::new("../outside-lock")).await,
+            try_acquire_publication_lock(&location, Path::new("../outside-lock")).await,
             Err(StorageError::InvalidRelativePath { .. })
         ));
         assert_eq!(std::fs::read_dir(temp.path())?.count(), 0);
@@ -1266,8 +1442,7 @@ mod tests {
         write_atomic(&location, rel_path, b"data").await?;
 
         // The .tmp file should not remain after successful write.
-        let tmp_path = tmp.path().join("clean.tmp");
-        assert!(!tmp_path.exists());
+        assert!(temporary_files_in(tmp.path())?.is_empty());
         Ok(())
     }
 
@@ -1277,7 +1452,6 @@ mod tests {
         let location = StorageLocation::local(tmp.path());
         let rel_path = Path::new("cancelled.txt");
         let abs = tmp.path().join(rel_path);
-        let tmp_path = abs.with_extension("tmp");
         let mut pause = pause_atomic_write_before_open(abs);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1308,7 +1482,7 @@ mod tests {
         })?;
         drop(runtime);
 
-        assert!(!tmp_path.exists());
+        assert!(temporary_files_in(tmp.path())?.is_empty());
         Ok(())
     }
 

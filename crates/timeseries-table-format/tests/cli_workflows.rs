@@ -1,6 +1,8 @@
 #![allow(missing_docs)]
 
 use std::num::NonZeroU64;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -1672,5 +1674,501 @@ fn cli_invalid_timestamp_granularity_reports_user_friendly_error()
         "unexpected stderr: {stderr}"
     );
     assert!(!table_root.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_cleans_up_interrupted_csv_export() -> StdResult<(), Box<dyn std::error::Error>> {
+    check_interrupted_export("csv", libc::SIGINT, "0200")
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_cleans_up_write_only_killed_jsonl_export() -> StdResult<(), Box<dyn std::error::Error>> {
+    check_interrupted_export("jsonl", libc::SIGKILL, "0400")
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_skips_inaccessible_staging_after_killed_export()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    check_interrupted_export("csv", libc::SIGKILL, "0600")
+}
+
+#[cfg(unix)]
+fn check_interrupted_export(
+    format: &str,
+    signal: i32,
+    umask: &str,
+) -> StdResult<(), Box<dyn std::error::Error>> {
+    use std::{
+        fs,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let temp = TempDir::new()?;
+    let table = create_table_with_segment(&temp, "trades")?;
+    let dir = temp.path().join(format);
+    fs::create_dir(&dir)?;
+    let output = dir.join(format!("report.{format}"));
+    let unrelated = dir.join("unrelated.tmp");
+    fs::write(&output, b"previous export")?;
+    fs::write(&unrelated, b"keep")?;
+    let mut query = Command::new(cli_bin());
+    query
+        .arg("query")
+        .arg("--table")
+        .arg(&table)
+        .args([
+            "--sql",
+            "SELECT value FROM range(1, 1000001) AS t(value)",
+            "--max-rows",
+            "0",
+            "--format",
+            format,
+            "--output",
+        ])
+        .arg(&output);
+    // Change the umask only for the interrupted writer. The retry inherits the test environment.
+    let mut writer = Command::new("sh")
+        .args(["-c", "umask \"$1\"; shift; exec \"$@\"", "sh", umask])
+        .arg(query.get_program())
+        .args(query.get_args())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let staging = loop {
+        let mut staged = None;
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                for file in fs::read_dir(path)? {
+                    let path = file?.path();
+                    if fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+                        staged = Some(path);
+                        break;
+                    }
+                }
+            } else if path != output
+                && path != unrelated
+                && fs::metadata(&path).is_ok_and(|m| m.len() > 0)
+            {
+                staged = Some(path);
+            }
+        }
+        if let Some(path) = staged {
+            break path;
+        }
+        if writer.try_wait()?.is_some() || Instant::now() >= deadline {
+            let _ = writer.kill();
+            return Err(
+                format!("export never staged rows: {:?}", writer.wait_with_output()?).into(),
+            );
+        }
+        thread::sleep(Duration::from_millis(2));
+    };
+    // The child is still ours and has written part of the export.
+    assert_eq!(unsafe { libc::kill(writer.id() as libc::pid_t, signal) }, 0);
+    let status = writer.wait()?;
+    assert_eq!(fs::read(&output)?, b"previous export");
+    assert_eq!(status.signal(), Some(signal));
+    if signal == libc::SIGKILL {
+        assert!(
+            staging.is_file(),
+            "expected a partial export for retry to reclaim"
+        );
+    }
+    let inaccessible = umask == "0600"
+        && fs::File::open(&staging).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+    let retry = assert_cmd::Command::from_std(query)
+        .timeout(Duration::from_secs(30))
+        .output()?;
+    assert_cli_success(&retry);
+    assert_eq!(staging.exists(), inaccessible);
+    assert_eq!(fs::read_dir(&dir)?.count(), 2 + usize::from(inaccessible));
+    assert_eq!(fs::read(&unrelated)?, b"keep");
+    let contents = fs::read_to_string(output)?;
+    assert_eq!(
+        contents.lines().count(),
+        1_000_000 + usize::from(format == "csv")
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_honors_sigint_at_the_second_piped_prompt()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let temp = TempDir::new()?;
+    let table = create_table_with_segment(&temp, "trades")?;
+    let mut shell = tokio::process::Command::new(cli_bin())
+        .arg("shell")
+        .arg("--table")
+        .arg(table)
+        .env("TERM", "dumb")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = shell.stdin.take().ok_or("missing shell stdin")?;
+    let mut stdout = BufReader::new(shell.stdout.take().ok_or("missing shell stdout")?);
+    stdin.write_all(b"help\n").await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for _ in 0..2 {
+            let mut text = Vec::new();
+            while !text.ends_with(b">> ") {
+                text.push(stdout.read_u8().await?);
+            }
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    let pid = shell.id().ok_or("shell exited before SIGINT")?;
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
+    // Keep stdin open: EOF would mask an ignored interrupt.
+    let status = tokio::time::timeout(Duration::from_secs(3), shell.wait()).await??;
+    assert_eq!(status.signal(), Some(libc::SIGINT));
+    drop(stdin);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigint_stops_a_blocked_preview_after_export() -> StdResult<(), Box<dyn std::error::Error>>
+{
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::AsyncReadExt;
+
+    let temp = TempDir::new()?;
+    let table = create_table_with_segment(&temp, "trades")?;
+    let output = temp.path().join("report.csv");
+    let mut query = tokio::process::Command::new(cli_bin())
+        .arg("query")
+        .arg("--table")
+        .arg(table)
+        .args([
+            "--sql",
+            "SELECT repeat('x', 256) AS value FROM range(4096)",
+            "--max-rows",
+            "4096",
+            "--output",
+        ])
+        .arg(&output)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdout = query.stdout.take().ok_or("missing query stdout")?;
+    // The first preview byte is emitted only after publication. Keep the pipe open and undrained.
+    tokio::time::timeout(Duration::from_secs(30), stdout.read_u8()).await??;
+    assert_eq!(std::fs::read_to_string(output)?.lines().count(), 4097);
+    let pid = query.id().ok_or("query exited before preview")?;
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
+    let status = tokio::time::timeout(Duration::from_secs(3), query.wait()).await??;
+    assert_eq!(status.signal(), Some(libc::SIGINT));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupt_preserves_terminal_settings_with_redirected_stdout()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    use nix::{
+        pty::openpty,
+        sys::termios::{LocalFlags, tcgetattr},
+    };
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncReadExt, BufReader};
+
+    let temp = TempDir::new()?;
+    let table = create_table_with_segment(&temp, "trades")?;
+    let pty = openpty(None, None)?;
+    let original = tcgetattr(&pty.slave)?;
+    assert!(
+        original
+            .local_flags
+            .contains(LocalFlags::ECHO | LocalFlags::ICANON)
+    );
+    let mut shell = tokio::process::Command::new(cli_bin())
+        .arg("shell")
+        .arg("--table")
+        .arg(table)
+        .env("TERM", "xterm")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::from(pty.slave.try_clone()?))
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdout = BufReader::new(shell.stdout.take().ok_or("missing shell stdout")?);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut text = Vec::new();
+        while !text.ends_with(b">> ") {
+            text.push(stdout.read_u8().await?);
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    let pid = shell.id().ok_or("shell exited before interrupt")?;
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
+    let status = tokio::time::timeout(Duration::from_secs(3), shell.wait()).await??;
+    assert_eq!(status.signal(), Some(libc::SIGINT));
+    assert_eq!(tcgetattr(&pty.slave)?, original);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigint_stops_shell_builtin_with_blocked_output()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let temp = TempDir::new()?;
+    let table = create_table_with_segment(&temp, "trades")?;
+    let mut shell = tokio::process::Command::new(cli_bin())
+        .arg("shell")
+        .arg("--table")
+        .arg(table)
+        .env("TERM", "dumb")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = shell.stdin.take().ok_or("missing shell stdin")?;
+    let mut stdout = BufReader::new(shell.stdout.take().ok_or("missing shell stdout")?);
+    // A single builtin response exceeds the pipe capacity. Its prefix proves
+    // the shell is already writing, independent of how quickly it reads stdin.
+    let command = format!("alias {}\n", "a".repeat(4 * 1024 * 1024));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        stdin.write_all(command.as_bytes()).await?;
+        let mut banner = Vec::new();
+        while !banner.ends_with(b"alias: ") {
+            banner.push(stdout.read_u8().await?);
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    let pid = shell.id().ok_or("shell exited during builtin output")?;
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
+    // Leave stdout undrained and stdin open until the child exits.
+    let status = tokio::time::timeout(Duration::from_secs(3), shell.wait()).await??;
+    assert_eq!(status.signal(), Some(libc::SIGINT));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_saves_new_history_under_restrictive_umasks() -> StdResult<(), Box<dyn std::error::Error>> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let tmp = TempDir::new()?;
+    let table = create_table_with_segment(&tmp, "trades")?;
+    for mask in ["0277", "0477"] {
+        let history = tmp.path().join(format!("history-{mask}"));
+        let run = |input: &str| {
+            assert_cmd::Command::new("sh")
+                .args([
+                    "-c",
+                    "umask \"$1\"; shift; exec \"$@\"",
+                    "sh",
+                    mask,
+                    cli_bin(),
+                    "shell",
+                    "--table",
+                ])
+                .arg(&table)
+                .arg("--history")
+                .arg(&history)
+                .env("TERM", "dumb")
+                .write_stdin(input)
+                .timeout(std::time::Duration::from_secs(10))
+                .output()
+        };
+        let first = run("help\nexit\n")?;
+        assert_cli_success(&first);
+        let stderr = String::from_utf8_lossy(&first.stderr);
+        assert!(!stderr.contains("failed to save history"), "{stderr}");
+        assert_eq!(fs::metadata(&history)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&history)?, "#V2\nhelp\nexit\n");
+
+        assert_cli_success(&run("alias next\nexit\n")?);
+        assert_eq!(
+            fs::read_to_string(&history)?,
+            "#V2\nhelp\nexit\nalias next\nexit\n"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigint_stops_shell_while_the_history_file_is_locked()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    use std::{fs, process::Stdio, time::Duration};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let temp = TempDir::new()?;
+    let table = create_table_with_segment(&temp, "trades")?;
+    let path = temp.path().join("history");
+    let original = b"#V2\nhelp\n";
+    fs::write(&path, original)?;
+    for loading in [true, false] {
+        let lock = fs::File::options().read(true).write(true).open(&path)?;
+        if loading {
+            lock.lock()?;
+        } else {
+            // Shared access allows startup to complete, then blocks the writer.
+            lock.lock_shared()?;
+        }
+        let mut shell = tokio::process::Command::new(cli_bin())
+            .arg("shell")
+            .arg("--table")
+            .arg(&table)
+            .arg("--history")
+            .arg(&path)
+            .env("TERM", "dumb")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        if !loading {
+            let mut stdout = BufReader::new(shell.stdout.take().ok_or("missing shell stdout")?);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut banner = Vec::new();
+                while !banner.ends_with(b">> ") {
+                    banner.push(stdout.read_u8().await?);
+                }
+                Ok::<_, io::Error>(())
+            })
+            .await??;
+            // Fill the editor history as well as exercising the normal exit command.
+            let mut commands = String::new();
+            for i in 0..rustyline::Config::default().max_history_size() {
+                commands.push_str(&format!("alias a{i}\n"));
+            }
+            commands.push_str("exit\n");
+            tokio::spawn(async move { tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await });
+            shell
+                .stdin
+                .as_mut()
+                .ok_or("missing shell stdin")?
+                .write_all(commands.as_bytes())
+                .await?;
+        }
+        let pid = shell
+            .id()
+            .ok_or("shell exited before the history operation")?;
+        let fds = format!("/proc/{pid}/fd");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if fs::read_dir(&fds)?
+                    .flatten()
+                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|p| p == path))
+                {
+                    return Ok::<_, io::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
+        let status = tokio::time::timeout(Duration::from_secs(3), shell.wait()).await??;
+        assert_eq!(status.signal(), Some(libc::SIGINT));
+        assert_eq!(fs::read(&path)?, original);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_reports_export_after_pager_quits_early() -> StdResult<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new()?;
+    let table = create_table_with_segment(&tmp, "trades")?;
+    let pager = tmp.path().join("less");
+    for code in [0, 1] {
+        std::fs::write(&pager, format!("#!/bin/sh\nexit {code}\n"))?;
+        std::fs::set_permissions(&pager, std::fs::Permissions::from_mode(0o700))?;
+        let export = tmp.path().join(format!("export-{code}.csv"));
+        let input = format!(
+            "\\pager\nquery --max-rows 4096 --output {} -- SELECT repeat('x', 256) AS value FROM range(4096)\nexit\n",
+            export.display()
+        );
+        let output = assert_cmd::Command::new(cli_bin())
+            .args(["shell", "--table"])
+            .arg(&table)
+            .env("TERM", "dumb")
+            .env("PATH", tmp.path())
+            .write_stdin(input)
+            .timeout(std::time::Duration::from_secs(30))
+            .output()?;
+        assert_cli_success(&output);
+        assert_eq!(std::fs::read_to_string(&export)?.lines().count(), 4097);
+        let stdout = String::from_utf8(output.stdout)?;
+        assert!(stdout.contains("total_rows: 4096"), "{stdout}");
+        assert!(
+            stdout.contains(&format!("wrote: {} (Csv)", export.display())),
+            "{stdout}"
+        );
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(
+            stderr.contains("warning: pager exited"),
+            code != 0,
+            "{stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn export_obeys_directory_access_and_umask() -> StdResult<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new()?;
+    let table = create_table_with_segment(&tmp, "trades")?;
+    let dir = tmp.path().join("exports");
+    let dest = dir.join("report.csv");
+    let export = || {
+        Command::new("sh")
+            .args([
+                "-c",
+                "umask 002; exec \"$@\"",
+                "sh",
+                cli_bin(),
+                "query",
+                "--table",
+            ])
+            .arg(&table)
+            .args(["--sql", "SELECT 1 AS x", "--output"])
+            .arg(&dest)
+            .output()
+    };
+    assert_cli_success(&export()?);
+    assert_eq!(std::fs::read_to_string(&dest)?, "x\n1\n");
+    assert_eq!(dir.metadata()?.permissions().mode() & 0o777, 0o775);
+
+    // Write and search permission suffice even when old attempts cannot be listed.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300))?;
+    let result = export();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    assert_cli_success(&result?);
+    if unsafe { libc::geteuid() } != 0 {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))?;
+        let result = export();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        assert!(!result?.status.success());
+        assert_eq!(std::fs::read_to_string(dest)?, "x\n1\n");
+    }
     Ok(())
 }
