@@ -1,5 +1,8 @@
 //! Reading, checkpointing and refreshing a table handle's committed state.
 
+use std::ops::RangeInclusive;
+
+use chrono::{DateTime, Utc};
 use snafu::{ResultExt, Snafu};
 
 use crate::{
@@ -36,6 +39,39 @@ fn time_series_index_from_state(state: &TableState) -> Result<IndexSpec, TableSt
 }
 
 impl TimeSeriesTable {
+    /// Preview the contiguous range of versions to retain for an inclusive UTC cutoff.
+    ///
+    /// A version stays in the range until its successor's commit timestamp is strictly
+    /// before the cutoff. The first commit at or after the cutoff therefore protects
+    /// its predecessor and every later version, even if a writer's clock goes backwards.
+    /// This handle's snapshot version is always retained and is the end of the range.
+    /// Call [`Self::refresh`] to include newer commits.
+    ///
+    /// Reads commit files only. The result is advisory and does not expire any versions.
+    ///
+    /// # Errors
+    /// Returns [`TableError::StateAccess`] if a required commit cannot be read or decoded.
+    pub async fn versions_to_retain_since(
+        &self,
+        cutoff: DateTime<Utc>,
+    ) -> Result<RangeInclusive<u64>, TableError> {
+        let latest = self.state.version;
+        let mut oldest = 1;
+        for version in 1..=latest {
+            let commit = self
+                .log
+                .load_commit(version)
+                .await
+                .map_err(TableStateAccessError::from)
+                .context(crate::table::error::StateAccessSnafu)?;
+            if commit.timestamp >= cutoff {
+                break;
+            }
+            oldest = version;
+        }
+        Ok(oldest..=latest)
+    }
+
     /// Return published versions in this handle's snapshot, newest first.
     ///
     /// Read at most `limit` commit files, or all versions when `limit` is `None`.
@@ -176,7 +212,8 @@ mod tests {
             OptimizeError,
             test_util::{
                 TestResult, TraceCapture, assert_capture_excludes, assert_debug_span,
-                assert_no_event, captured_span, make_basic_table_meta, utc_datetime,
+                assert_no_event, captured_span, make_basic_table_meta, set_commit_timestamp,
+                utc_datetime,
             },
         },
         transaction_log::{
@@ -186,6 +223,44 @@ mod tests {
     };
     use futures::StreamExt;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn retention_keeps_a_contiguous_range_when_commit_times_repeat_or_go_backwards()
+    -> TestResult {
+        let dir = TempDir::new()?;
+        let mut table =
+            TimeSeriesTable::create(TableLocation::local(dir.path()), make_basic_table_meta())
+                .await?;
+        let early = utc_datetime(2025, 1, 1, 0, 0, 0);
+        let cutoff = utc_datetime(2025, 2, 1, 0, 0, 0);
+        set_commit_timestamp(dir.path(), 1, early)?;
+        for (base, timestamp) in [(1, early), (2, cutoff), (3, cutoff), (4, early)] {
+            let version = table.log.commit_with_expected_version(base, vec![]).await?;
+            set_commit_timestamp(dir.path(), version, timestamp)?;
+        }
+
+        assert_eq!(table.versions_to_retain_since(cutoff).await?, 1..=1);
+        table.refresh().await?;
+        assert_eq!(table.versions_to_retain_since(early).await?, 1..=5);
+        assert_eq!(table.versions_to_retain_since(cutoff).await?, 2..=5);
+        assert_eq!(
+            table
+                .versions_to_retain_since(cutoff + chrono::Duration::nanoseconds(1))
+                .await?,
+            5..=5
+        );
+
+        std::fs::write(dir.path().join(layout::commit_rel_path(2)), b"{}")?;
+        assert!(matches!(
+            table.versions_to_retain_since(cutoff).await,
+            Err(TableError::StateAccess {
+                source: TableStateAccessError::Commit {
+                    source: CommitError::CommitDeserialization { version: 2, .. }
+                }
+            })
+        ));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn schema_add_columns_is_a_reader_feature_only() -> TestResult {

@@ -4,7 +4,9 @@ use crate::{
     coverage::layout::SEGMENT_COVERAGE_DIR,
     metadata::logical_schema::LogicalTimestampUnit,
     storage::{self, layout},
-    table::test_util::{collect_scan_rows, make_table_meta_with_unit, utc_datetime},
+    table::test_util::{
+        collect_scan_rows, make_table_meta_with_unit, set_commit_timestamp, utc_datetime,
+    },
     transaction_log::CommitError,
 };
 use arrow::array::{Float64Array, RecordBatch, StringArray, TimestampMillisecondArray};
@@ -123,6 +125,56 @@ async fn merges_publish_all_groups_and_keep_old_snapshots_readable() -> TestResu
     assert_eq!(table.log.load_current_version().await?, v + 1);
     assert_eq!(table.compact_with_target_size(NonZeroU64::MIN).await?, noop);
     assert_eq!(artifacts(&table).await?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_gives_old_compaction_inputs_the_full_window_after_replacement() -> TestResult {
+    use chrono::Duration;
+
+    let (dir, mut table) = populated().await?;
+    let before = table.clone();
+    let old = utc_datetime(2025, 1, 1, 0, 0, 0);
+    let replaced = utc_datetime(2025, 6, 1, 0, 0, 0);
+    for version in 1..=before.state().version {
+        set_commit_timestamp(dir.path(), version, old)?;
+    }
+    for path in artifacts(&before).await? {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(path))?
+            .set_modified(old.into())?;
+    }
+
+    let report = table.compact().await?;
+    assert_eq!(report.source_segments_replaced, 4);
+    assert!(
+        before
+            .state()
+            .segments
+            .keys()
+            .all(|path| !table.state().segments.contains_key(path))
+    );
+    set_commit_timestamp(dir.path(), report.committed_version, replaced)?;
+
+    let window = Duration::days(7);
+    let expires = replaced + window;
+    let tick = Duration::nanoseconds(1);
+    let files = artifacts(&table).await?;
+    for now in [replaced, expires - tick, expires] {
+        assert_eq!(
+            table.versions_to_retain_since(now - window).await?,
+            report.starting_version..=report.committed_version,
+        );
+    }
+    assert_eq!(
+        table
+            .versions_to_retain_since(expires + tick - window)
+            .await?,
+        report.committed_version..=report.committed_version,
+    );
+    assert_eq!(artifacts(&table).await?, files);
+    assert_eq!(rows(&before).await?, rows(&table).await?);
     Ok(())
 }
 
