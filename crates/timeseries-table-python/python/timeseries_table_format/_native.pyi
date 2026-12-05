@@ -538,9 +538,11 @@ class TimeSeriesTable:
         Every occurrence of a stored key counts as skipped. New keys must be unique
         across all input batches, and the index must be non-null.
         If a concurrent append adds a key retained for this commit, a retry raises
-        `IndexIntervalOverlapError`. If every row was skipped, append checks the
-        handle's version once. It returns the skipped count if the version is current
-        or raises `ConflictError` if the table has advanced, regardless of `commit_retries`.
+        `IndexIntervalOverlapError`. Reopen the table and replay the full input
+        with `keep_existing`, using a fresh reader for a stream.
+        If every row was skipped, append checks the handle's version once. It returns
+        the skipped count if the version is current or raises `ConflictError` if the
+        table has advanced, regardless of `commit_retries`.
         A full replay publishes no commit.
         """
         ...

@@ -45,8 +45,13 @@ Use `commit_metadata` to record string key-value pairs with this append and
 `commit_retries` to limit retries across compatible concurrent appends (default 3).
 On retry, `keep_new` can replace a row another writer just added. Use
 `commit_retries=0` if you computed the new values from the handle's original snapshot.
-If `keep_existing` skips every input row, it checks the handle's version once.
+
+With `keep_existing`, if another writer commits a key this append planned to insert,
+the retry raises `IndexIntervalOverlapError`. Reopen the table and replay the full
+input with `keep_existing`. Supply a fresh reader if the source was a stream.
+If every input row was skipped, append checks the handle's version once.
 A stale handle raises `ConflictError` regardless of the retry budget.
+
 The following settings control the physical layout of the new table-owned Parquet segment.
 
 | Setting | Default | Meaning |

@@ -2234,9 +2234,12 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// With `on_existing="keep_existing"`, skip keys already covered by their
         /// entity and index interval, even if payloads differ. The index must be
         /// non-null. Every occurrence of a stored key counts as skipped. New keys
-        /// must be unique across all input batches. A full replay returns
-        /// a KeepExistingAppendReport with no appended segment or new version if this
-        /// handle is current. A stale handle raises ConflictError without retrying.
+        /// must be unique across all input batches. If another writer commits a key
+        /// this append planned to insert, the retry raises IndexIntervalOverlapError.
+        /// Reopen the table and replay the full input with keep_existing, using a
+        /// fresh reader for a stream. If every row was skipped, a current handle
+        /// returns a KeepExistingAppendReport with no appended segment or new version.
+        /// In that case a stale handle raises ConflictError without retrying.
         /// With `on_existing="keep_new"`, incoming rows replace stored rows with the
         /// same entity and index interval. Input keys must be unique across batches
         /// and the index non-null. A retry can replace rows added by a concurrent

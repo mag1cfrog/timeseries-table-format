@@ -777,6 +777,40 @@ def test_append_retries_compatible_concurrent_appends_by_default(tmp_path):
     }
 
 
+def test_keep_existing_replay_after_concurrent_overlap(tmp_path):
+    writer, root = _create_table(tmp_path)
+    original = _batch()
+    writer.append(original.slice(0, 1))
+    stale = ttf.TimeSeriesTable.open(root)
+    writer.append(original.slice(1, 1))
+
+    incoming = pa.table(
+        {"ts": [0, 10, 20], "symbol": ["A"] * 3, "value": [9.0, 9.0, 9.0]}
+    )
+    files_before = _data_and_coverage_files(root)
+    with pytest.raises(ttf.IndexIntervalOverlapError) as excinfo:
+        stale.append(incoming.to_reader(), on_existing="keep_existing")
+    assert excinfo.value.conflict_count == 1
+    assert excinfo.value.example_index_interval == "[10, 20)"
+    assert stale.version() == 2
+    reopened = ttf.TimeSeriesTable.open(root)
+    assert reopened.version() == 3
+    assert _data_and_coverage_files(root) == files_before
+    _assert_default_rows(root)
+
+    report = reopened.append(incoming.to_reader(), on_existing="keep_existing")
+    assert report.rows_skipped == 2
+    assert report.appended_segment is not None
+    assert report.appended_segment.row_count == 1
+    assert report.appended_segment.committed_version == 4
+    session = ttf.Session()
+    session.register_tstable("series", root)
+    assert session.sql("SELECT ts, value FROM series ORDER BY ts").to_pydict() == {
+        "ts": [0, 10, 20],
+        "value": [1.0, 2.0, 9.0],
+    }
+
+
 def test_append_zero_retries_preserves_strict_version_checking(tmp_path):
     winner, root = _create_table(tmp_path)
     winner.append(_batch())
