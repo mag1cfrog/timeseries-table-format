@@ -1,9 +1,13 @@
 import gc
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from retention_helpers import set_commit_times
 
 import timeseries_table_format as ttf
 from timeseries_table_format import _native
@@ -577,6 +581,52 @@ def test_ambiguous_target_uses_key_error_not_append_interval_error(tmp_path):
     }
     assert table.version() == version
     assert files(tmp_path) == before
+
+
+@pytest.mark.parametrize("missing", ["data", "coverage"])
+def test_update_reports_conflict_if_vacuum_reclaims_snapshot_inputs(tmp_path, missing):
+    table = ttf.TimeSeriesTable.create(
+        table_root=str(tmp_path),
+        index_column="idx",
+        index_type="int64",
+        index_granularity=1,
+        entity_columns=["exchange", "symbol"],
+    )
+    for idx in [0, 1]:
+        table.append(batch([row(idx)], SCHEMA.names))
+    version = table.version()
+    data = list(tmp_path.rglob("*.parquet"))
+    # Preparation reads Parquet. Staging also needs the source coverage sidecar.
+    sidecars = list((tmp_path / "_coverage/segments").glob("*.roar"))
+    inputs = data if missing == "data" else sidecars
+    for path in inputs:
+        os.utime(path, (0, 0))
+    source = batch([row(value=99)])
+
+    def expire_snapshot():
+        writer = ttf.TimeSeriesTable.open(str(tmp_path))
+        writer.compact()
+        set_commit_times(tmp_path, "2000-01-01T00:00:00Z")
+        writer.vacuum(datetime(2001, 1, 1, tzinfo=timezone.utc), apply=True)
+
+    def batches():
+        yield source
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(expire_snapshot).result()
+
+    with pytest.raises(ttf.ConflictError) as error:
+        table.update_rows(
+            pa.RecordBatchReader.from_batches(source.schema, batches()),
+            columns=["value"],
+            expected_version=version,
+        )
+    assert (error.value.expected, error.value.found) == (3, 4)
+    assert inputs and all(not path.exists() for path in inputs)
+    if missing == "coverage":
+        assert all(path.exists() for path in data)
+    assert not list((tmp_path / "data/_staged/update-rewrite").rglob("*.parquet"))
+    assert table.version() == 3
+    assert ttf.TimeSeriesTable.open(str(tmp_path)).version() == 4
 
 
 def test_missing_source_file_preserves_storage_path(tmp_path):

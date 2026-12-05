@@ -785,20 +785,17 @@ impl TimeSeriesTable {
         &self,
         read: impl Future<Output = Result<T, AppendError>>,
     ) -> Result<T, AppendError> {
-        self.check_append_snapshot_retained().await?;
+        self.log
+            .check_writer_snapshot_retained(self.state.version)
+            .await?;
         let result = read.await;
         if result.is_err() {
             // Vacuum can expire this snapshot and unlink its files during the read.
-            self.check_append_snapshot_retained().await?;
+            self.log
+                .check_writer_snapshot_retained(self.state.version)
+                .await?;
         }
         result
-    }
-
-    async fn check_append_snapshot_retained(&self) -> Result<(), AppendError> {
-        if self.state.version < self.log.load_oldest_retained_version().await? {
-            self.log.check_current_version(self.state.version).await?;
-        }
-        Ok(())
     }
 
     async fn rollback_created_artifacts(

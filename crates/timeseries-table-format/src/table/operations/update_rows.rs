@@ -9,7 +9,9 @@ use super::{
     update_rewrite::{RewriteError, StagedUpdates, stage_update_replacements},
 };
 use crate::{
+    coverage::io::CoverageSidecarError,
     metadata::protocol::TableProtocolError,
+    storage::{StorageError, StorageLocation},
     table::{TableError, TimeSeriesTable},
     transaction_log::{CommitError, LogAction, checked_next_version},
 };
@@ -169,7 +171,53 @@ impl TimeSeriesTable {
             }
         }
         .await;
+        if let Err(error) = &result
+            && self.update_snapshot_input_missing(error)
+            && let Err(conflict @ CommitError::Conflict { .. }) = self
+                .log
+                .check_writer_snapshot_retained(expected_version)
+                .await
+        {
+            return Err(UpdateRowsError::from(conflict))
+                .context(crate::table::error::UpdateRowsSnafu);
+        }
         result.context(crate::table::error::UpdateRowsSnafu)
+    }
+
+    fn update_snapshot_input_missing(&self, error: &UpdateRowsError) -> bool {
+        let missing_segment = |path: &std::path::Path, source: &std::io::Error| {
+            let StorageLocation::Local(root) = self.location().storage();
+            source.kind() == std::io::ErrorKind::NotFound
+                && path.strip_prefix(root).is_ok_and(|relative| {
+                    self.state
+                        .segments
+                        .keys()
+                        .any(|key| std::path::Path::new(key) == relative)
+                })
+        };
+        // These sidecar reads use the source segment's coverage or deletion vector.
+        let missing_sidecar = |error: &CoverageSidecarError| {
+            matches!(
+                error,
+                CoverageSidecarError::Storage {
+                    source: StorageError::NotFound { .. }
+                }
+            )
+        };
+        match error {
+            UpdateRowsError::Preparation {
+                source: PrepareError::Io { path, source },
+            } => missing_segment(path, source),
+            UpdateRowsError::Preparation {
+                source: PrepareError::DeletionVector { source },
+            } => missing_sidecar(source),
+            UpdateRowsError::Rewrite { source } => match source.as_ref() {
+                RewriteError::Io { path, source } => missing_segment(path, source),
+                RewriteError::Sidecar { source } => missing_sidecar(source),
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     async fn check_update_version(&self, expected: u64) -> Result<(), UpdateRowsError> {

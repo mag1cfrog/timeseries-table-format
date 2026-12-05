@@ -187,6 +187,17 @@ impl TransactionLogStore {
             })
     }
 
+    /// An expired writer must report a version conflict even if vacuum already removed its inputs.
+    pub(crate) async fn check_writer_snapshot_retained(
+        &self,
+        version: u64,
+    ) -> Result<(), CommitError> {
+        if version < self.load_oldest_retained_version().await? {
+            self.check_current_version(version).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn check_current_version(&self, expected: u64) -> Result<(), CommitError> {
         let span = tracing::Span::current();
         let current = self.load_current_version().await.inspect_err(|_| {
