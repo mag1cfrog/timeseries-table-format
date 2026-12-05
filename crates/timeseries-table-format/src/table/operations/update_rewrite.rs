@@ -15,11 +15,7 @@ use parquet::{
         ArrowWriter, ProjectionMask,
         arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder},
     },
-    file::{
-        metadata::FooterTail,
-        properties::WriterProperties,
-        reader::{ChunkReader, Length},
-    },
+    file::{metadata::FooterTail, properties::WriterProperties, reader::ChunkReader},
 };
 use snafu::Snafu;
 use std::{
@@ -282,15 +278,19 @@ fn reader_builder(
     location: &TableLocation,
     path: &str,
     bytes: Arc<AtomicU64>,
-) -> Result<ParquetRecordBatchReaderBuilder<MeasuredParquetFile>> {
+) -> Result<(ParquetRecordBatchReaderBuilder<MeasuredParquetFile>, u64)> {
     storage::ensure_canonical_relative_storage_path(path)?;
     let StorageLocation::Local(root) = location.as_ref();
-    let file = File::open(root.join(path)).map_err(|source| RewriteError::Io {
-        path: root.join(path),
+    let absolute = root.join(path);
+    let io_error = |source| RewriteError::Io {
+        path: absolute.clone(),
         source,
-    })?;
+    };
+    let file = File::open(&absolute).map_err(io_error)?;
+    // Vacuum can unlink this snapshot path while the reader still holds the file open.
+    let file_size = file.metadata().map_err(io_error)?.len();
     let input = MeasuredParquetFile { file, bytes };
-    let tail = input.get_bytes(input.len().saturating_sub(8), 8)?;
+    let tail = input.get_bytes(file_size.saturating_sub(8), 8)?;
     let footer_bytes = FooterTail::try_from(tail.as_ref())?.metadata_length();
     if footer_bytes > MAX_FOOTER_BYTES {
         return Err(RewriteError::Resource {
@@ -328,7 +328,7 @@ fn reader_builder(
             });
         }
     }
-    Ok(builder)
+    Ok((builder, file_size))
 }
 
 fn project_and_hash_keys(
@@ -463,6 +463,11 @@ async fn rewrite(
     Ok(())
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static SOURCE_READER_OPENED: Arc<tokio::sync::Barrier>;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn rewrite_segment(
     staged: &mut StagedUpdates,
@@ -477,7 +482,13 @@ async fn rewrite_segment(
     index: &IndexSpec,
 ) -> Result<()> {
     let source_bytes = Arc::new(AtomicU64::new(0));
-    let builder = reader_builder(&staged.location, &source.path, source_bytes.clone())?;
+    let (builder, source_size) =
+        reader_builder(&staged.location, &source.path, source_bytes.clone())?;
+    #[cfg(test)]
+    if let Ok(barrier) = SOURCE_READER_OPENED.try_with(Arc::clone) {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
     let logical = state
         .table_meta
         .logical_schema()
@@ -495,7 +506,6 @@ async fn rewrite_segment(
         MissingColumnPolicy::from_table_requirements(&state.table_meta),
     )
     .map_err(Box::new)?;
-    let source_size = storage::file_size(staged.location.as_ref(), Path::new(&source.path)).await?;
     if source
         .file_size
         .is_some_and(|expected| expected != source_size)
@@ -589,7 +599,7 @@ async fn rewrite_segment(
         ));
     }
     let verification_bytes = Arc::new(AtomicU64::new(0));
-    let builder = reader_builder(&staged.location, path, verification_bytes.clone())?;
+    let (builder, _) = reader_builder(&staged.location, path, verification_bytes.clone())?;
     if builder.schema() != schema {
         return Err(invalid("replacement canonical schema mismatch"));
     }
