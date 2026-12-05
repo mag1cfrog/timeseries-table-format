@@ -135,7 +135,7 @@ async fn vacuum_preserves_compaction_inputs_until_a_missing_publication_has_aged
 
     let (dir, mut table) = populated().await?;
     let before = table.clone();
-    let cutoff = Utc::now() - Duration::days(7);
+    let cutoff = utc_datetime(2020, 1, 1, 0, 0, 0);
     let early = cutoff - Duration::minutes(1);
     for version in 1..=before.state().version {
         set_commit_timestamp(dir.path(), version, early)?;
@@ -187,16 +187,18 @@ async fn vacuum_preserves_compaction_inputs_until_a_missing_publication_has_aged
     assert_eq!(repaired.oldest_retained_version_after, *retained.start());
     assert_eq!(rows(&before).await?, rows(&table).await?);
 
-    // At the end of seven days the exclusive cutoff equals the repaired observation.
-    let at_boundary = table.vacuum(observed, VacuumMode::Apply).await?;
+    // Move the repaired observation into the past to exercise both sides of its boundary.
+    let aged = cutoff + Duration::days(7);
+    std::fs::write(&marker, aged.to_rfc3339())?;
+    let at_boundary = table.vacuum(aged, VacuumMode::Apply).await?;
     assert_eq!(at_boundary.oldest_retained_version_after, *retained.start());
     assert_eq!(
         std::fs::read_to_string(marker)?.parse::<chrono::DateTime<Utc>>()?,
-        observed
+        aged
     );
     assert_eq!(rows(&before).await?, rows(&table).await?);
     let expired = table
-        .vacuum(observed + Duration::nanoseconds(1), VacuumMode::Apply)
+        .vacuum(aged + Duration::nanoseconds(1), VacuumMode::Apply)
         .await?;
     assert_eq!(expired.oldest_retained_version_after, latest);
     assert!(

@@ -1635,16 +1635,20 @@ mod tests {
         assert_eq!(applied.oldest_retained_version_after, 1);
         let observed: DateTime<Utc> = fs::read_to_string(path)?.parse()?;
         assert!(observed >= cutoff);
+        // Age the fixture so both sides of the cutoff are in the past on a fixed clock.
+        let aged = utc_datetime(2020, 1, 1, 0, 0, 0);
+        set_commit_timestamp(dir.path(), 1, DateTime::UNIX_EPOCH)?;
+        set_commit_timestamp(dir.path(), 2, aged)?;
         assert_eq!(
             table
-                .vacuum(observed, VacuumMode::DryRun)
+                .vacuum(aged, VacuumMode::DryRun)
                 .await?
                 .oldest_retained_version_after,
             1
         );
         assert_eq!(
             table
-                .vacuum(Utc::now(), VacuumMode::Apply)
+                .vacuum(aged + Duration::nanoseconds(1), VacuumMode::Apply)
                 .await?
                 .oldest_retained_version_after,
             2
