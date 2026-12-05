@@ -66,9 +66,10 @@ impl VacuumArtifactDisposition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VacuumArtifactReason {
-    /// A retained snapshot uses this path, possibly through an earlier commit.
+    /// A retained snapshot references this path or a possible alias of it.
     ReferencedByCommit {
-        /// First retained snapshot that uses the path.
+        /// First retained snapshot with a matching reference. If vacuum cannot distinguish
+        /// hard links to the same file, the snapshot may use a different link.
         version: u64,
     },
     /// The file modification time is at or after the required cutoff.

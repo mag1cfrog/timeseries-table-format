@@ -1747,7 +1747,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         disposition: String,
         /// Stable snake-case classification reason.
         reason: String,
-        /// First retained snapshot that uses the path.
+        /// First retained snapshot with a matching reference. If vacuum cannot distinguish
+        /// hard links to the same file, the snapshot may use a different link.
         referenced_by_commit_version: Option<u64>,
     }
 

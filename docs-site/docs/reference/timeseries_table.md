@@ -329,8 +329,10 @@ size is counted in `already_absent_bytes`, not `deleted_bytes`. The report also 
 file and byte totals.
 
 For `reason == "referenced_by_commit"`, `referenced_by_commit_version` is the first retained
-snapshot that uses the file. For example, if version 2 added the file and version 3 still
-uses it, the field reports 3 once version 3 is the oldest retained snapshot.
+snapshot with a matching file reference. For example, if version 2 added the file and version 3
+still uses it, the field reports 3 once version 3 is the oldest retained snapshot.
+If vacuum cannot tell which hard link a snapshot uses, it keeps each possible match.
+The reported version may use a different name for the same file.
 
 Apply mode can remove some files before a later deletion fails. In that case,
 `VacuumApplyError.partial_report` records the completed deletions and the remaining candidates;

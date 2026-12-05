@@ -284,7 +284,7 @@ escaped. The reason values are:
 
 | Reason | Meaning |
 |--------|---------|
-| `referenced_by_commit` | `referenced_by_commit_version` is the first retained snapshot that uses the file, including files inherited from an earlier version |
+| `referenced_by_commit` | `referenced_by_commit_version` is the first retained snapshot with a matching file reference. If vacuum cannot distinguish hard links, the snapshot may use a different name for the same file. |
 | `within_retention` | The file is not older than the cutoff |
 | `changed_since_planning` | The file's size or modification time differed from planning |
 | `unrecognized_artifact` | The file is inside a scanned directory but its path is not reserved |
