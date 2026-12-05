@@ -78,15 +78,15 @@ pub enum CompactError {
     )]
     Inspection {
         /// Original segment inspection failure.
-        #[snafu(backtrace)]
-        source: SegmentError,
+        #[snafu(source(from(SegmentError, Box::new)), backtrace)]
+        source: Box<SegmentError>,
     },
     /// Exact entity coverage could not be computed.
     #[snafu(context(false), display("Compaction coverage error: {source}"))]
     Coverage {
         /// Original coverage failure.
-        #[snafu(backtrace)]
-        source: SegmentCoverageError,
+        #[snafu(source(from(SegmentCoverageError, Box::new)), backtrace)]
+        source: Box<SegmentCoverageError>,
     },
     /// A coverage sidecar could not be read or written.
     #[snafu(context(false), display("Compaction sidecar error: {source}"))]
