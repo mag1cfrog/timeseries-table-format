@@ -262,7 +262,7 @@ also keeps the preceding snapshot and all later snapshots. A replaced file can a
 
 If a publication timestamp is missing, dry-run keeps the preceding snapshot, even when
 later commits exist. `--apply` records any missing observations that still protect snapshots.
-The retention window for each predecessor starts at that observation. See [Snapshot retention](../../docs-site/docs/concepts/table_root.md#snapshot-retention).
+The retention window for each predecessor starts at that observation. See [Snapshot retention](https://mag1cfrog.github.io/timeseries-table-format/concepts/table_root/#snapshot-retention).
 
 Both modes keep files modified at or after the cutoff and files outside the reserved path shapes.
 Apply takes the commit lock and rechecks retained references if the table advanced during planning.
@@ -271,7 +271,7 @@ long enough for active readers and writers to finish. Once vacuum removes a file
 using an older snapshot can fail even though the commit is still listed in history.
 
 Vacuum scans regular files under `data/` and `_coverage/`. See the
-[reserved paths](../../docs-site/docs/concepts/table_root.md#files-vacuum-can-remove)
+[reserved paths](https://mag1cfrog.github.io/timeseries-table-format/concepts/table_root/#files-vacuum-can-remove)
 to check which filenames are eligible or where to keep your own append sources.
 
 Compare `oldest_retained_version_before` and `oldest_retained_version_after` to see which
