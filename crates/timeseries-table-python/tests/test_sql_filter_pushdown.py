@@ -120,6 +120,18 @@ def partially_replaced_series(tmp_path):
     return session
 
 
+@pytest.mark.parametrize("limit", ["", " LIMIT 513"])
+def test_bitmap_scan_reports_visible_output(partially_replaced_series, limit):
+    session = partially_replaced_series
+    query = f"SELECT COUNT(*) AS n FROM (SELECT k FROM series{limit})"
+    assert session.sql(query)["n"].to_pylist() == [512]
+    plan = session.sql("EXPLAIN ANALYZE " + query)["plan"][0].as_py()
+    (masked_scan,) = (line for line in plan.splitlines() if "Bitmap visibility" in line)
+    # COUNT(*) requests no columns. The physical row numbers are internal.
+    assert "output_rows=256," in masked_scan
+    assert "output_bytes=0.0 B" in masked_scan
+
+
 def test_plain_file_keeps_decode_filter_with_a_masked_file(partially_replaced_series):
     session = partially_replaced_series
     where = "FROM series WHERE category LIKE '%1' AND 10 / divisor > 0 ORDER BY k"

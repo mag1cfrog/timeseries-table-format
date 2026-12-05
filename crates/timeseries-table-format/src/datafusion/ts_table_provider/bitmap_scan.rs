@@ -13,7 +13,7 @@ use datafusion::{
     catalog::Session,
     common::{DFSchema, DataFusionError, Result, Statistics, tree_node::TreeNodeRecursion},
     datasource::{
-        physical_plan::FileScanConfig,
+        physical_plan::{FileScanConfig, FileStreamBuilder},
         source::{DataSource, DataSourceExec},
     },
     execution::TaskContext,
@@ -31,8 +31,9 @@ use datafusion::{
     },
     physical_plan::{
         DisplayFormatType, ExecutionPlan, SendableRecordBatchStream, apply_expression_roots,
+        coop::cooperative,
         limit::LimitStream,
-        metrics::{BaselineMetrics, ExecutionPlanMetricsSet},
+        metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricValue},
         stream::RecordBatchStreamAdapter,
     },
 };
@@ -44,7 +45,7 @@ pub(super) struct VisibilityMask(pub(super) BooleanBuffer);
 #[derive(Debug, Clone)]
 struct BitmapScan {
     files: Arc<FileScanConfig>,
-    parquet: Arc<dyn DataSource>,
+    parquet: Arc<FileScanConfig>,
     row_number_name: String,
     row_number_index: usize,
     projection: ProjectionExprs,
@@ -75,16 +76,19 @@ pub(super) fn plan(
             .cloned()
             .chain([ProjectionExpr::new(row_number, &row_number_name)]),
     );
-    let parquet = files
-        .try_swapping_with_projection(&read_projection)?
+    let parquet_source = files
+        .file_source()
+        .try_pushdown_projection(&read_projection)?
         .ok_or_else(|| {
             DataFusionError::Internal(
                 "Parquet scan requires physical row numbers for deletion vectors".into(),
             )
         })?;
+    let mut parquet = files.clone();
+    parquet.file_source = parquet_source;
     Ok(DataSourceExec::from_data_source(BitmapScan {
         files: Arc::new(files),
-        parquet,
+        parquet: Arc::new(parquet),
         row_number_name,
         row_number_index,
         projection,
@@ -128,6 +132,42 @@ pub(super) fn projects_file_name_or_row_index(projection: &ProjectionExprs) -> b
     })
 }
 
+impl BitmapScan {
+    fn open_parquet(
+        &self,
+        partition: usize,
+        ctx: &TaskContext,
+    ) -> Result<SendableRecordBatchStream> {
+        let config = &self.parquet;
+        let store = ctx.runtime_env().object_store(&config.object_store_url)?;
+        let batch_size = config
+            .batch_size
+            .unwrap_or_else(|| ctx.session_config().batch_size());
+        let source = config.file_source().with_batch_size(batch_size);
+        let morselizer = source.create_morselizer(store, config, partition)?;
+
+        // FileStream measures batches before masking and projection. Keep its
+        // scan timings and let the visible stream report its own output.
+        let file_metrics = ExecutionPlanMetricsSet::new();
+        let stream = FileStreamBuilder::new(config)
+            .with_partition(partition)
+            .with_morselizer(morselizer)
+            .with_metrics(&file_metrics)
+            .build()?;
+        for metric in file_metrics.clone_inner().iter() {
+            if !matches!(
+                metric.value(),
+                MetricValue::OutputRows(_)
+                    | MetricValue::OutputBatches(_)
+                    | MetricValue::OutputBytes(_)
+            ) {
+                source.metrics().register(Arc::clone(metric));
+            }
+        }
+        Ok(Box::pin(cooperative(stream)))
+    }
+}
+
 impl DataSource for BitmapScan {
     fn open(&self, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         // The provider creates one partition per segment. Keep that assignment so
@@ -152,7 +192,7 @@ impl DataSource for BitmapScan {
                     file.object_meta.location
                 ))
             })?;
-        let stream = self.parquet.open(partition, ctx)?;
+        let stream = self.open_parquet(partition, &ctx)?;
         let projection = rewrite_input_file_name_in_projection(
             self.projection.clone(),
             file.object_meta.location.as_ref(),
@@ -168,15 +208,12 @@ impl DataSource for BitmapScan {
             Arc::clone(&self.schema),
             batches,
         ));
-        Ok(match self.limit {
-            Some(limit) => Box::pin(LimitStream::new(
-                stream,
-                0,
-                Some(limit),
-                BaselineMetrics::new(&self.metrics(), partition),
-            )),
-            None => stream,
-        })
+        Ok(Box::pin(LimitStream::new(
+            stream,
+            0,
+            self.limit,
+            BaselineMetrics::new(&self.metrics(), partition),
+        )))
     }
 
     fn try_swapping_with_projection(
