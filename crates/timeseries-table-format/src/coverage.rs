@@ -420,9 +420,15 @@ impl EntityCoverage {
 
     /// Count overlapping `(entity identity, index interval ID)` pairs.
     pub fn intersection_cardinality(&self, other: &Self) -> u128 {
-        self.iter()
+        let (smaller, larger) = if self.identity_count() <= other.identity_count() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        smaller
+            .iter()
             .filter_map(|(identity, coverage)| {
-                other.get(identity).map(|other_coverage| {
+                larger.get(identity).map(|other_coverage| {
                     u128::from(coverage.intersection_cardinality(other_coverage))
                 })
             })
@@ -643,11 +649,13 @@ mod tests {
         let mut right = EntityCoverage::empty();
         right.union_coverage(a.clone(), [2, 7].into_iter().collect());
         right.union_coverage(b.clone(), [1].into_iter().collect());
+        right.union_coverage(identity(&["C"]), [1, 2].into_iter().collect());
 
         let intersection = left.intersect(&right);
         assert_eq!(intersection.identity_count(), 2);
         assert_eq!(intersection.cardinality(), 1);
         assert_eq!(left.intersection_cardinality(&right), 1);
+        assert_eq!(right.intersection_cardinality(&left), 1);
         assert_eq!(
             intersection
                 .get(&a)

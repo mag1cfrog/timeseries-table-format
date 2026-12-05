@@ -416,6 +416,7 @@ fn reads_fixed_parquet_v1_checkpoint() -> TestResult {
     table_meta.protocol_version = 7;
 
     let a = SegmentMeta {
+        deletion_vector: None,
         path: "data/a.parquet".into(),
         format: FileFormat::Parquet,
         entity_layout: SegmentEntityLayout::Single(EntityIdentity::try_new(vec!["XYZ".into()])?),
@@ -426,6 +427,7 @@ fn reads_fixed_parquet_v1_checkpoint() -> TestResult {
         coverage_path: Some("_coverage/segments/a.roar".into()),
     };
     let b = SegmentMeta {
+        deletion_vector: None,
         path: "data/b.parquet".into(),
         format: FileFormat::Parquet,
         entity_layout: SegmentEntityLayout::Mixed,

@@ -21,7 +21,8 @@ use crate::{
     coverage::{
         EntityCoverage, EntityIdentity,
         io::{
-            CoverageSidecarError, read_entity_coverage_sidecar, write_coverage_sidecar_new_bytes,
+            CoverageSidecarError, read_coverage_sidecar, read_entity_coverage_sidecar,
+            write_coverage_sidecar_new_bytes,
         },
         layout::{
             coverage_file_id_for_attempt, segment_coverage_key, segment_entity_coverage_id_v1,
@@ -29,10 +30,12 @@ use crate::{
         serde::{CoverageCodecError, entity_coverage_to_bytes},
     },
     formats::parquet::{
-        INSPECTION_BATCH_SIZE, SegmentCoverageError, compute_segment_entity_coverage,
+        INSPECTION_BATCH_SIZE, SegmentCoverageError, compute_segment_coverage,
+        compute_segment_entity_coverage,
+        deletion_vector::with_visible_rows,
         entity_coverage::{entity_arrays, entity_identity_at},
         logical_schema_from_parquet,
-        segment_meta::segment_meta_from_parquet,
+        segment_meta::{inspect_segment, segment_meta_from_parquet},
     },
     metadata::{
         index::{IndexSpec, IndexSpecError},
@@ -72,7 +75,7 @@ pub struct StagedEntityRewrite {
     pub source_path: String,
     /// Verified single-entity replacements in canonical identity order.
     pub replacements: Vec<StagedEntityReplacement>,
-    /// Physical rows read across all bounded source scans.
+    /// Visible source rows read, counted again on each per-identity scan.
     pub rows_read: u64,
     /// Logical source rows written across all replacements.
     pub rows_written: u64,
@@ -277,15 +280,16 @@ pub(crate) fn cleanup_split_files(files: &mut SplitFileGuards) -> Vec<StorageErr
     errors
 }
 
-async fn stage_identity_data(
+async fn write_visible_rows(
     location: &TableLocation,
-    source_path: &str,
+    source: &SegmentMeta,
     index: &IndexSpec,
-    identity: &EntityIdentity,
+    identity_filter: Option<&EntityIdentity>,
     output_path: &str,
     created_paths: &mut SplitFileGuards,
     alignment: Option<&BatchSchemaAlignment>,
 ) -> Result<(u64, u64), EntityRewriteError> {
+    let source_path = source.path.as_str();
     let source_rel = Path::new(source_path);
     let mut metadata_file = open_parquet_reader(location.as_ref(), source_rel)
         .await
@@ -315,9 +319,13 @@ async fn stage_identity_data(
     let source_file = open_parquet_reader(location.as_ref(), source_rel)
         .await
         .map_err(|source| EntityRewriteError::Storage { source })?;
-    let mut reader = ParquetRecordBatchStreamBuilder::new_with_metadata(source_file, metadata)
-        .with_batch_size(INSPECTION_BATCH_SIZE)
-        .build()
+    let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(source_file, metadata);
+    let selection = source
+        .visible_row_selection(location)
+        .await
+        .map_err(|source| EntityRewriteError::CoverageSidecar { source })?;
+    let mut reader = with_visible_rows(builder.with_batch_size(INSPECTION_BATCH_SIZE), selection)
+        .and_then(|builder| builder.build())
         .map_err(|source| EntityRewriteError::Parquet {
             path: source_path.to_string(),
             source,
@@ -351,26 +359,30 @@ async fn stage_identity_data(
             source,
             backtrace: Backtrace::capture(),
         })?;
-        let entities = entity_arrays(&batch, source_path, &index.entity_columns)
-            .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
-        let mut mask = BooleanBuilder::with_capacity(batch.num_rows());
-        for row in 0..batch.num_rows() {
-            mask.append_value(
-                entity_identity_at(&entities, row, source_path)
-                    .map_err(|source| EntityRewriteError::CoverageInspection { source })?
-                    == *identity,
-            );
-        }
         rows_read = rows_read
             .checked_add(batch.num_rows() as u64)
             .ok_or_else(|| invalid_output("rows-read counter overflow"))?;
-        let filtered = filter_record_batch(&batch, &mask.finish()).map_err(|source| {
-            EntityRewriteError::Arrow {
-                path: source_path.to_string(),
-                source,
-                backtrace: Backtrace::capture(),
+        let filtered = if let Some(identity) = identity_filter {
+            let entities = entity_arrays(&batch, source_path, &index.entity_columns)
+                .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
+            let mut mask = BooleanBuilder::with_capacity(batch.num_rows());
+            for row in 0..batch.num_rows() {
+                mask.append_value(
+                    entity_identity_at(&entities, row, source_path)
+                        .map_err(|source| EntityRewriteError::CoverageInspection { source })?
+                        == *identity,
+                );
             }
-        })?;
+            filter_record_batch(&batch, &mask.finish()).map_err(|source| {
+                EntityRewriteError::Arrow {
+                    path: source_path.to_string(),
+                    source,
+                    backtrace: Backtrace::capture(),
+                }
+            })?
+        } else {
+            batch
+        };
         if filtered.num_rows() == 0 {
             continue;
         }
@@ -411,14 +423,14 @@ async fn stage_identity_data(
     Ok((rows_read, rows_written))
 }
 
-/// Validate committed metadata and coverage, and prepare historical batch alignment.
-async fn prepare_rewrite_source(
+/// Validate the physical source against its committed metadata and prepare schema alignment.
+async fn validate_source_file(
     location: &TableLocation,
     table_schema: &LogicalSchema,
     index: &IndexSpec,
     source: &SegmentMeta,
     policy: MissingColumnPolicy,
-) -> Result<(EntityCoverage, Option<BatchSchemaAlignment>), EntityRewriteError> {
+) -> Result<Option<BatchSchemaAlignment>, EntityRewriteError> {
     index
         .validate()
         .map_err(|source| EntityRewriteError::IndexSpecValidation {
@@ -430,17 +442,8 @@ async fn prepare_rewrite_source(
             source: Box::new(source),
         }
     })?;
-    if index.entity_columns.is_empty() {
-        return Err(invalid_input("table has no entity columns"));
-    }
     if source.format != FileFormat::Parquet {
         return Err(invalid_input("source is not Parquet"));
-    }
-    if source.entity_layout != SegmentEntityLayout::Mixed {
-        return Err(invalid_input(format!(
-            "source {} is not classified as Mixed",
-            source.path
-        )));
     }
     validate_rewrite_path(&source.path, "source segment")?;
     source.validate_bounds(&index.kind).map_err(|source| {
@@ -451,7 +454,7 @@ async fn prepare_rewrite_source(
     let coverage_path = source
         .coverage_path
         .as_deref()
-        .ok_or_else(|| invalid_input("source has no committed entity-coverage sidecar"))?;
+        .ok_or_else(|| invalid_input("source has no committed coverage sidecar"))?;
     validate_rewrite_path(coverage_path, "source coverage")?;
 
     let needs_alignment =
@@ -514,7 +517,11 @@ async fn prepare_rewrite_source(
         .is_none_or(|expected| actual_meta.file_size == Some(expected));
     if actual_meta.index_min != source.index_min
         || actual_meta.index_max != source.index_max
-        || actual_meta.row_count != source.row_count
+        || actual_meta.row_count
+            != source
+                .deletion_vector
+                .as_ref()
+                .map_or(source.row_count, |v| v.physical_row_count)
         || !file_size_matches
     {
         return Err(invalid_input(format!(
@@ -523,6 +530,21 @@ async fn prepare_rewrite_source(
         )));
     }
 
+    Ok(alignment)
+}
+
+async fn mixed_source_coverage(
+    location: &TableLocation,
+    index: &IndexSpec,
+    source: &SegmentMeta,
+) -> Result<EntityCoverage, EntityRewriteError> {
+    if index.entity_columns.is_empty() || source.entity_layout != SegmentEntityLayout::Mixed {
+        return Err(invalid_input("expected a mixed-entity source"));
+    }
+    let coverage_path = source
+        .coverage_path
+        .as_deref()
+        .ok_or_else(|| invalid_input("missing source coverage path"))?;
     let committed_coverage = read_entity_coverage_sidecar(location, Path::new(coverage_path))
         .await
         .map_err(|source| EntityRewriteError::CoverageSidecar { source })?;
@@ -531,7 +553,7 @@ async fn prepare_rewrite_source(
             "Mixed source coverage must contain at least two identities",
         ));
     }
-    for (identity, coverage) in committed_coverage.iter() {
+    for (identity, _) in committed_coverage.iter() {
         if identity.components().len() != index.entity_columns.len() {
             return Err(invalid_input(format!(
                 "source identity {identity:?} has {} components, expected {}",
@@ -539,22 +561,56 @@ async fn prepare_rewrite_source(
                 index.entity_columns.len()
             )));
         }
-        if coverage.is_empty() {
-            return Err(invalid_input(format!(
-                "source identity {identity:?} has no covered ordered-index interval"
-            )));
-        }
     }
 
-    let actual_coverage = compute_segment_entity_coverage(location, Path::new(&source.path), index)
+    let selection = source
+        .visible_row_selection(location)
         .await
-        .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
+        .map_err(|source| EntityRewriteError::CoverageSidecar { source })?;
+    let actual_coverage = super::entity_coverage::compute_selected_entity_coverage(
+        location,
+        Path::new(&source.path),
+        index,
+        selection,
+    )
+    .await
+    .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
     if actual_coverage != committed_coverage {
         return Err(invalid_input(
             "committed source coverage does not match the source Parquet rows",
         ));
     }
-    Ok((committed_coverage, alignment))
+    Ok(committed_coverage)
+}
+
+async fn inspect_replacement(
+    location: &TableLocation,
+    output: &Path,
+    table_schema: &LogicalSchema,
+    index: &IndexSpec,
+    written: u64,
+    null_index_bounds: Option<&SegmentMeta>,
+) -> Result<SegmentMeta, EntityRewriteError> {
+    let schema = logical_schema_from_parquet(location, output)
+        .await
+        .map_err(|source| EntityRewriteError::SegmentInspection { source })?;
+    ensure_schema_fields_match_by_name(table_schema, &schema, index).map_err(|source| {
+        EntityRewriteError::SegmentSchemaValidation {
+            path: output.display().to_string(),
+            source: Box::new(source),
+        }
+    })?;
+    let (meta, _) = inspect_segment(location, output, index, null_index_bounds)
+        .await
+        .map_err(|source| EntityRewriteError::SegmentInspection { source })?;
+    if written == 0 || meta.row_count != written {
+        return Err(invalid_output(format!(
+            "replacement {} contains {} rows after writing {written}",
+            output.display(),
+            meta.row_count
+        )));
+    }
+    Ok(meta)
 }
 
 async fn rewrite_inner(
@@ -566,8 +622,8 @@ async fn rewrite_inner(
     created_paths: &mut SplitFileGuards,
     policy: MissingColumnPolicy,
 ) -> Result<StagedEntityRewrite, EntityRewriteError> {
-    let (source_coverage, alignment) =
-        prepare_rewrite_source(location, table_schema, index, source, policy).await?;
+    let alignment = validate_source_file(location, table_schema, index, source, policy).await?;
+    let source_coverage = mixed_source_coverage(location, index, source).await?;
     let mut replacements = Vec::with_capacity(source_coverage.identity_count());
     let mut materialized_identities = Vec::with_capacity(source_coverage.identity_count());
     let mut output_coverage = EntityCoverage::empty();
@@ -578,11 +634,11 @@ async fn rewrite_inner(
     // Batch identities only if repeated scan cost becomes material.
     for (ordinal, (identity, expected_coverage)) in source_coverage.iter().enumerate() {
         let data_path = format!("{ENTITY_REWRITE_DATA_DIR}/{attempt_id}/{ordinal:010}.parquet");
-        let (identity_rows_read, identity_rows_written) = stage_identity_data(
+        let (identity_rows_read, identity_rows_written) = write_visible_rows(
             location,
-            &source.path,
+            source,
             index,
-            identity,
+            Some(identity),
             &data_path,
             created_paths,
             alignment.as_ref(),
@@ -595,24 +651,15 @@ async fn rewrite_inner(
             .checked_add(identity_rows_written)
             .ok_or_else(|| invalid_output("rows-written counter overflow"))?;
 
-        let output_schema = logical_schema_from_parquet(location, Path::new(&data_path))
-            .await
-            .map_err(|source| EntityRewriteError::SegmentInspection { source })?;
-        ensure_schema_fields_match_by_name(table_schema, &output_schema, index).map_err(
-            |source| EntityRewriteError::SegmentSchemaValidation {
-                path: data_path.clone(),
-                source: Box::new(source),
-            },
-        )?;
-        let (mut meta, _) = segment_meta_from_parquet(location, Path::new(&data_path), index)
-            .await
-            .map_err(|source| EntityRewriteError::SegmentInspection { source })?;
-        if meta.row_count != identity_rows_written || meta.row_count == 0 {
-            return Err(invalid_output(format!(
-                "replacement {data_path} row count {} does not match written row count {identity_rows_written}",
-                meta.row_count
-            )));
-        }
+        let mut meta = inspect_replacement(
+            location,
+            Path::new(&data_path),
+            table_schema,
+            index,
+            identity_rows_written,
+            expected_coverage.is_empty().then_some(source),
+        )
+        .await?;
 
         let coverage = compute_segment_entity_coverage(location, Path::new(&data_path), index)
             .await
@@ -779,6 +826,82 @@ pub(crate) async fn rewrite_mixed_parquet_segment(
         policy,
     )
     .await
+}
+
+/// Write a one-for-one replacement that shares the immutable coverage sidecar.
+/// The caller owns any paths added to `created_paths`, including on failure.
+pub(crate) async fn rewrite_masked_segment(
+    location: &TableLocation,
+    table_schema: &LogicalSchema,
+    index: &IndexSpec,
+    source: &SegmentMeta,
+    policy: MissingColumnPolicy,
+    created_paths: &mut SplitFileGuards,
+) -> Result<SegmentMeta, EntityRewriteError> {
+    let alignment = validate_source_file(location, table_schema, index, source, policy).await?;
+    let path = format!(
+        "{ENTITY_REWRITE_DATA_DIR}/{}/0000000000.parquet",
+        Uuid::new_v4()
+    );
+    let (_, written) = write_visible_rows(
+        location,
+        source,
+        index,
+        None,
+        &path,
+        created_paths,
+        alignment.as_ref(),
+    )
+    .await?;
+    let output = Path::new(&path);
+    if written != source.row_count {
+        return Err(invalid_output(format!(
+            "replacement {path} wrote {written} rows, expected {}",
+            source.row_count
+        )));
+    }
+    let mut meta =
+        inspect_replacement(location, output, table_schema, index, written, Some(source)).await?;
+    let coverage_path = source
+        .coverage_path
+        .as_deref()
+        .ok_or_else(|| invalid_input("missing source coverage path"))?;
+    let coverage_path = Path::new(coverage_path);
+    let matches = match &source.entity_layout {
+        SegmentEntityLayout::NotApplicable if index.entity_columns.is_empty() => {
+            let coverage = compute_segment_coverage(location, output, index)
+                .await
+                .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
+            coverage
+                == read_coverage_sidecar(location, coverage_path)
+                    .await
+                    .map_err(|source| EntityRewriteError::CoverageSidecar { source })?
+        }
+        SegmentEntityLayout::Single(identity) if !index.entity_columns.is_empty() => {
+            let coverage = compute_segment_entity_coverage(location, output, index)
+                .await
+                .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
+            coverage.identity_count() == 1
+                && coverage.get(identity).is_some()
+                && coverage
+                    == read_entity_coverage_sidecar(location, coverage_path)
+                        .await
+                        .map_err(|source| EntityRewriteError::CoverageSidecar { source })?
+        }
+        _ => {
+            return Err(invalid_input(
+                "unexpected entity layout for a one-for-one rewrite",
+            ));
+        }
+    };
+    if !matches {
+        return Err(invalid_output(format!(
+            "replacement {path} differs from the committed live coverage"
+        )));
+    }
+    meta.coverage_path.clone_from(&source.coverage_path);
+    meta.entity_layout.clone_from(&source.entity_layout);
+    Ok(meta)
 }
 
 #[cfg(test)]
@@ -1784,7 +1907,7 @@ mod tests {
             MissingColumnPolicy::Reject,
         )
         .await
-        .expect_err("identity without a covered index interval must fail");
+        .expect_err("sidecar missing intervals present in the Parquet rows must fail");
         assert!(matches!(error, EntityRewriteError::InvalidInput { .. }));
         assert_nothing_staged(&fixture);
         Ok(())

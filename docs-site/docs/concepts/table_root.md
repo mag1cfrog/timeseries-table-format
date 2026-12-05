@@ -12,7 +12,7 @@ At a high level, you'll see directories like:
 - `_timeseries_log/` - transaction log / table metadata history
 - `_timeseries_log/checkpoints/` - optional table state checkpoints published by the Rust API
 - `data/` - Parquet files, including generated segments under `data/_managed/append/`
-- `_coverage/` - coverage/overlap tracking data (created after appends)
+- `_coverage/` - coverage bitmaps and, after partial row replacements, deletion vectors under `_coverage/deletions/`
 
 Example (after a first append):
 
@@ -53,6 +53,7 @@ following patterns, its modification time is before the cutoff, and no retained 
 | `data/_staged/update-rewrite/<uuid>/<ordinal>.parquet` | Replacement segment written by a row update |
 | `data/_staged/update-prepare/<uuid>/<ordinal>.run` | Temporary file used to prepare a row update |
 | Files ending in `.roar` under `_coverage/segments/` or `_coverage/table/` | Segment or table coverage |
+| Files ending in `.roar` under `_coverage/deletions/` | Deletion vectors for partially replaced segments |
 
 UUIDs use the lowercase, hyphenated form. An ordinal is an unsigned decimal integer formatted with
 leading zeros to a minimum width of 10 digits for Parquet files and 20 digits for `.run`

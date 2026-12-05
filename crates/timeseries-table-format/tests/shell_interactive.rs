@@ -279,8 +279,15 @@ async fn shell_with_table_prompts_for_first_segment() -> TestResult<()> {
     write_segment(&seg_path)?;
 
     let input = format!(
-        "--commit-metadata {{\"source\": \"daily import\"}} {}\n\\timing\nhistory --limit 1\nexit\n",
-        seg_path.display()
+        r#"--commit-metadata {{"source": "daily import"}} --on-existing keep_existing {path}
+append --on-existing keep_existing --commit-metadata {{"source": "retry"}} {path}
+\timing
+history --limit 1
+\timing
+append --on-existing keep_new {path}
+exit
+"#,
+        path = seg_path.display()
     );
     let table_root_str = table_root.to_string_lossy();
     let output =
@@ -291,6 +298,9 @@ async fn shell_with_table_prompts_for_first_segment() -> TestResult<()> {
     assert!(stdout.contains("table has no schema yet"));
     assert!(stdout.contains("first segment parquet path"));
 
+    assert!(stdout.contains("Table version: 2 (rows_appended: 5, rows_skipped: 0)"));
+    assert!(stdout.contains("Table version: 2 (rows_appended: 0, rows_skipped: 5)"));
+    assert!(stdout.contains("appended table version: 3"));
     assert!(stdout.contains(r#""commit_metadata":{"source":"daily import"}"#));
     assert!(!stdout.contains(r#""operation":"create""#));
     assert!(!stdout.contains("elapsed_ms"));

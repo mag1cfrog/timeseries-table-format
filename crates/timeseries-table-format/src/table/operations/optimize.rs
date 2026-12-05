@@ -8,13 +8,14 @@ use std::{
 use snafu::{Backtrace, ResultExt, Snafu};
 
 use crate::{
+    batch_schema::MissingColumnPolicy,
     coverage::{
         EntityCoverage,
         io::{CoverageSidecarError, read_entity_coverage_sidecar},
     },
     formats::parquet::{
         EntityRewriteError, SplitFileGuards, StagedEntityRewrite, cleanup_split_files,
-        rewrite_mixed_parquet_segment,
+        rewrite_masked_segment, rewrite_mixed_parquet_segment,
     },
     metadata::{
         index::IndexValueError, protocol::TableProtocolError,
@@ -46,19 +47,27 @@ pub enum OptimizeError {
         backtrace: Backtrace,
     },
 
-    /// Entity-layout optimization requires at least one entity column.
+    /// The table has neither entity columns nor the deletion-vectors feature.
     #[snafu(display(
-        "Entity-layout optimization is not applicable to table {table_root}: no entity columns are configured"
+        "Optimization is not applicable to table {table_root}: no entity columns are configured and deletion vectors are not enabled"
     ))]
     NotApplicable {
         /// User-facing table root.
         table_root: String,
     },
 
-    /// Staging replacements for one mixed segment failed.
+    /// Staging replacements for a mixed segment failed.
     #[snafu(context(false), display("Mixed-segment rewrite failed: {source}"))]
     MixedSegmentRewrite {
         /// Complete mixed-segment rewrite failure.
+        #[snafu(source(from(EntityRewriteError, Box::new)), backtrace)]
+        source: Box<EntityRewriteError>,
+    },
+
+    /// Removing hidden rows from a single segment failed.
+    #[snafu(display("Masked-segment rewrite failed: {source}"))]
+    MaskedSegmentRewrite {
+        /// The failed read, verification or write.
         #[snafu(source(from(EntityRewriteError, Box::new)), backtrace)]
         source: Box<EntityRewriteError>,
     },
@@ -170,11 +179,11 @@ pub struct OptimizeReport {
     /// Version containing the atomic replacement commit, or the starting
     /// version for a no-op.
     pub committed_version: u64,
-    /// Mixed live segments selected from the starting snapshot.
+    /// Mixed or deletion-marked live segments selected from the starting snapshot.
     pub candidate_source_segments: u64,
     /// Selected sources removed by the successful commit.
     pub source_segments_replaced: u64,
-    /// Verified single-entity replacements added by the successful commit.
+    /// Verified replacement segments added by the successful commit.
     pub replacement_segments_written: u64,
     /// Unique complete identities represented across all replacements.
     pub distinct_identities_materialized: u64,
@@ -202,11 +211,13 @@ impl OptimizeReport {
     }
 }
 
-fn mixed_segment_candidates(state: &TableState) -> Result<Vec<SegmentMeta>, IndexValueError> {
+fn optimization_candidates(state: &TableState) -> Result<Vec<SegmentMeta>, IndexValueError> {
     Ok(state
         .segments_sorted_by_index()?
         .into_iter()
-        .filter(|segment| segment.entity_layout == SegmentEntityLayout::Mixed)
+        .filter(|segment| {
+            segment.entity_layout == SegmentEntityLayout::Mixed || segment.deletion_vector.is_some()
+        })
         .cloned()
         .collect())
 }
@@ -253,6 +264,9 @@ async fn validate_staged_splits(
     let mut live_object_paths = HashSet::new();
     for segment in table.state.segments.values() {
         live_object_paths.insert(segment.path.as_str());
+        if let Some(vector) = &segment.deletion_vector {
+            live_object_paths.insert(vector.path.as_str());
+        }
         if let Some(path) = segment.coverage_path.as_deref() {
             live_object_paths.insert(path);
         }
@@ -443,8 +457,8 @@ impl TimeSeriesTable {
         Ok(added)
     }
 
-    /// Split mixed-entity segments and compact single-entity files with a 1 GiB
-    /// target. Publish all final replacements in one expected-version commit.
+    /// Remove masked rows, split mixed segments by entity, and compact single-entity
+    /// files with a 1 GiB target. Publish the replacements in one expected-version commit.
     ///
     /// Optimization preserves logical rows, schema, and per-entity coverage,
     /// but may change physical row order.
@@ -477,19 +491,29 @@ impl TimeSeriesTable {
             self.ensure_write_compatible()
                 .map_err(OptimizeError::from)?;
 
-            if self.index.entity_columns.is_empty() {
+            // A global table can still run optimize after its last deletion vector is cleared.
+            if self.index.entity_columns.is_empty()
+                && !self
+                    .state
+                    .table_meta
+                    .required_reader_features()
+                    .contains(crate::metadata::protocol::DELETION_VECTORS_FEATURE)
+            {
                 let table_root = self.location().as_ref().to_string();
                 return Err(OptimizeError::NotApplicable { table_root });
             }
 
             let starting_version = self.state.version;
             self.log.check_current_version(starting_version).await?;
-            let mut removed = mixed_segment_candidates(&self.state)?;
-            let mixed_count = count("candidate_source_segments", removed.len())?;
-            tracing::Span::current().record("candidate_source_segments", mixed_count);
+            let candidates = optimization_candidates(&self.state)?;
+            let candidate_count = count("candidate_source_segments", candidates.len())?;
+            tracing::Span::current().record("candidate_source_segments", candidate_count);
 
+            let (mut removed, mut masked): (Vec<_>, Vec<_>) = candidates
+                .into_iter()
+                .partition(|source| source.entity_layout == SegmentEntityLayout::Mixed);
             let mut splits = Vec::with_capacity(removed.len());
-            if !removed.is_empty() {
+            if candidate_count != 0 {
                 starting_version
                     .checked_add(1)
                     .ok_or_else(|| OptimizeError::CountOverflow {
@@ -515,17 +539,44 @@ impl TimeSeriesTable {
                 validate_staged_splits(self, &removed, &splits).await?;
             }
 
-            let added = self
-                .stage_optimization_compaction(
+            let mut added = if self.index.entity_columns.is_empty() {
+                Vec::new()
+            } else {
+                self.stage_optimization_compaction(
                     &mut removed,
                     &splits,
                     &mut split_files,
                     &mut compaction_files,
                 )
-                .await?;
+                .await?
+            };
+            // Compaction already materialized any masked inputs it consumed.
+            let compacted_paths: HashSet<_> = removed.iter().map(|s| s.path.as_str()).collect();
+            masked.retain(|source| !compacted_paths.contains(source.path.as_str()));
+            for source in masked {
+                let schema =
+                    crate::metadata::schema_compat::require_table_schema(&self.state.table_meta)?;
+                let mut files = Vec::new();
+                let replacement = rewrite_masked_segment(
+                    self.location(),
+                    schema,
+                    &self.index,
+                    &source,
+                    MissingColumnPolicy::from_table_requirements(&self.state.table_meta),
+                    &mut files,
+                )
+                .await;
+                split_files.extend(files);
+                added.push(
+                    replacement.map_err(|source| OptimizeError::MaskedSegmentRewrite {
+                        source: Box::new(source),
+                    })?,
+                );
+                removed.push(source);
+            }
             let mut report = OptimizeReport::no_op(starting_version);
             report.no_op = removed.is_empty();
-            report.candidate_source_segments = mixed_count;
+            report.candidate_source_segments = candidate_count;
             report.source_segments_replaced = count("source_segments_replaced", removed.len())?;
             report.replacement_segments_written =
                 count("replacement_segments_written", added.len())?;
@@ -683,6 +734,7 @@ mod tests {
 
     fn segment(path: &str, layout: SegmentEntityLayout, minute: u32) -> SegmentMeta {
         SegmentMeta {
+            deletion_vector: None,
             path: path.to_string(),
             format: FileFormat::Parquet,
             entity_layout: layout,
@@ -799,7 +851,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_selects_all_and_only_mixed_segments() {
+    fn discovery_selects_only_mixed_segments_when_no_rows_are_masked() {
         let state = state([
             segment("data/mixed-late.parquet", SegmentEntityLayout::Mixed, 2),
             segment("data/single.parquet", single_identity(), 0),
@@ -811,7 +863,7 @@ mod tests {
             segment("data/mixed.parquet", SegmentEntityLayout::Mixed, 1),
         ]);
 
-        let paths = mixed_segment_candidates(&state)
+        let paths = optimization_candidates(&state)
             .expect("valid segment bounds")
             .into_iter()
             .map(|segment| segment.path)
@@ -831,7 +883,7 @@ mod tests {
         let reverse = state(segments.into_iter().rev());
 
         let paths = |state: &TableState| {
-            mixed_segment_candidates(state)
+            optimization_candidates(state)
                 .expect("valid segment bounds")
                 .into_iter()
                 .map(|segment| segment.path)

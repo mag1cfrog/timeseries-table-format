@@ -49,22 +49,21 @@ columns for filtering and grouping.
 
 ## One row per identity and interval
 
-A complete entity identity may have at most one row in each logical index interval. The same rule
-applies everywhere:
+A snapshot contains at most one visible row per identity and interval. For example,
+NVDA trades at `10:05` and `10:55` have the same key at `"1h"` granularity. AAPL
+has its own key for that hour. A table without entity columns has one table-wide
+set of intervals.
 
-- Two rows in one append that use the same identity and interval raise
-  `DuplicateIndexIntervalError`.
-- A row whose identity and interval already exist in committed table data raises
-  `IndexIntervalOverlapError`.
-- Different complete identities may use the same interval.
-- A table without entity columns has one table-wide implicit identity.
+The coverage bitmap records which keys are occupied. If the NVDA row at `10:05`
+is stored and a row at `10:55` arrives, the append policy decides what happens:
 
-For example, `10:05` and `10:55` share the `10:00` to `11:00` interval when granularity is
-`"1h"`. Both rows cannot belong to NVDA, whether they arrive together or in separate appends. An
-NVDA row and an AAPL row may use that same interval.
+- `reject` (default) raises `IndexIntervalOverlapError`.
+- `keep_existing` skips the incoming row, even if its price changed.
+- `keep_new` makes the incoming row visible in place of the stored row.
 
-Coverage records which identity and interval pairs are occupied. It does not claim that every
-possible index value inside an interval exists.
+Two input rows for the same key raise `DuplicateIndexIntervalError`, even across
+batches. Under `keep_existing`, every occurrence of an already stored key is
+skipped, so only duplicates of new keys raise this error.
 
 ## Choosing granularity
 
@@ -85,6 +84,7 @@ then compact single-entity files with a 1 GiB target. Both steps share one commi
 rows, schema, and coverage. An entity with several small files can benefit from optimization
 even when the table already contains only single-entity files. Older snapshots can read
 their source files until [vacuum expires those snapshots](table_root.md#snapshot-retention).
+After partial replacements, optimize also rewrites masked files with only their visible rows.
 
 ## Current limitations
 

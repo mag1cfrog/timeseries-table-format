@@ -95,6 +95,100 @@ def test_filter_pushdown_preserves_query_results(tmp_path, registration, streami
             assert actual.cast(expected.schema).equals(expected), (pushdown, query)
 
 
+@pytest.fixture
+def partially_replaced_series(tmp_path):
+    root = str(tmp_path / "table")
+    table = ttf.TimeSeriesTable.create(
+        table_root=root, index_column="k", index_type="int64", index_granularity=1
+    )
+    keys = range(512)
+    for rows, replacing in ((keys, False), (keys[::2], True)):
+        table.append(
+            pa.table(
+                {
+                    "k": rows,
+                    "category": [f"group{k % 3}" for k in rows],
+                    "divisor": [1 if replacing else k % 2 for k in rows],
+                }
+            ),
+            max_rows_per_row_group=32,
+            on_existing="keep_new" if replacing else "reject",
+        )
+
+    session = ttf.Session()
+    session.register_tstable("series", root)
+    return session
+
+
+@pytest.mark.parametrize("limit", ["", " LIMIT 513"])
+def test_bitmap_scan_reports_visible_output(partially_replaced_series, limit):
+    session = partially_replaced_series
+    query = f"SELECT COUNT(*) AS n FROM (SELECT k FROM series{limit})"
+    assert session.sql(query)["n"].to_pylist() == [512]
+    plan = session.sql("EXPLAIN ANALYZE " + query)["plan"][0].as_py()
+    (masked_scan,) = (line for line in plan.splitlines() if "Bitmap visibility" in line)
+    # COUNT(*) requests no columns. The physical row numbers are internal.
+    assert "output_rows=256," in masked_scan
+    assert "output_bytes=0.0 B" in masked_scan
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("SELECT file_row_index() AS pos FROM series", " AS pos]"),
+        ("SELECT k FROM series LIMIT 12", "limit=12,"),
+    ],
+)
+def test_explain_shows_bitmap_scan_operations(
+    partially_replaced_series, query, expected
+):
+    plans = partially_replaced_series.sql("EXPLAIN " + query)
+    physical_plan = next(
+        row["plan"] for row in plans.to_pylist() if row["plan_type"] == "physical_plan"
+    )
+    (scan,) = (
+        line for line in physical_plan.splitlines() if "Bitmap visibility" in line
+    )
+    assert expected in scan
+
+
+def test_plain_file_keeps_decode_filter_with_a_masked_file(partially_replaced_series):
+    session = partially_replaced_series
+    where = "FROM series WHERE category LIKE '%1' AND 10 / divisor > 0 ORDER BY k"
+    for enabled in (False, True):
+        session.sql(f"SET datafusion.execution.parquet.pushdown_filters = {enabled}")
+        matches = range(1, 512, 3)
+        assert session.sql(
+            "SELECT k, file_row_index() AS pos " + where
+        ).to_pydict() == {
+            "k": list(matches),
+            "pos": [k if k % 2 else k // 2 for k in matches],
+        }
+        plan = session.sql("EXPLAIN ANALYZE SELECT k " + where)["plan"][0].as_py()
+        (plain_scan,) = (
+            line
+            for line in plan.splitlines()
+            if "DataSourceExec:" in line and "Bitmap visibility" not in line
+        )
+        # Of the 256 replacement rows, 85 match. Hidden old rows have divisor zero.
+        assert f"pushdown_rows_pruned={171 if enabled else 0}," in plain_scan
+
+
+def test_bitmap_scan_uses_full_predicate_for_pruning(partially_replaced_series):
+    session = partially_replaced_series
+    query = (
+        "SELECT k FROM series WHERE category = 'group1' "
+        "AND k IN (100,101,102,103,104,105,106,107,108,109,110,111) ORDER BY k"
+    )
+    assert session.sql(query)["k"].to_pylist() == [100, 103, 106, 109]
+    assert session.sql(query + " LIMIT 2")["k"].to_pylist() == [100, 103]
+    plan = session.sql("EXPLAIN ANALYZE " + query)["plan"][0].as_py()
+    (masked_scan,) = (line for line in plan.splitlines() if "Bitmap visibility" in line)
+    # Category alone retains all 16 old row groups. The IN list needs just one.
+    assert "row_groups_pruned_statistics=16 total \u2192 1 matched" in masked_scan
+    assert "pushdown_rows_pruned=0," in masked_scan
+
+
 def test_session_enables_filter_pushdown_by_default():
     session = ttf.Session()
     session.sql("SET datafusion.catalog.information_schema = true")

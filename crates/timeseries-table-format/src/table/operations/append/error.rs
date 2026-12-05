@@ -58,7 +58,14 @@ pub enum AppendError {
     #[snafu(display("Cannot append an empty Arrow input"))]
     EmptyInput,
 
-    /// An ambiguous or cancelled commit closed this writer.
+    /// An input row has no key to match against existing coverage.
+    #[snafu(display("keep_existing requires a non-null ordered index in column {column}"))]
+    NullKeepExistingIndex {
+        /// Registered ordered-index column.
+        column: String,
+    },
+
+    /// An ambiguous commit or a cancelled operation closed this writer.
     #[snafu(display("Append writer is closed; end it and refresh or reopen the table"))]
     WriterClosed,
 
@@ -178,6 +185,39 @@ pub enum AppendError {
         example_index_interval_id: IndexIntervalId,
         /// Logical ordered-index interval represented by the example ID.
         example_index_interval: Box<IndexInterval>,
+    },
+
+    /// Scanning the existing segment's projected keys failed.
+    #[snafu(display("Reading replacement keys from {path}: {source}"))]
+    ReadReplacementKeys {
+        /// Existing segment path.
+        path: String,
+        /// Parquet decoding error.
+        source: parquet::errors::ParquetError,
+    },
+    /// Physical rows disagree with the coverage used to plan replacement.
+    #[snafu(display("Replacement keys or row count differ from committed metadata for {path}"))]
+    ReplacementKeysMismatch {
+        /// Inconsistent existing segment.
+        path: String,
+    },
+
+    /// A keep-new input row has no usable ordered index.
+    #[snafu(display("keep_new requires a non-null ordered index in column {column}"))]
+    NullKeepNewIndex {
+        /// Registered ordered-index column.
+        column: String,
+    },
+
+    /// Segment sidecars disagree with the snapshot about how many old keys would be replaced.
+    #[snafu(display(
+        "Cannot replace segments: snapshot coverage matched {snapshot_matches} keys but segment coverage matched {segment_matches}"
+    ))]
+    ReplacementCoverageMismatch {
+        /// Conflicts derived from the table coverage snapshot.
+        snapshot_matches: u128,
+        /// Conflicts derived from live segment sidecars.
+        segment_matches: u128,
     },
 
     /// An entity-aware generated segment produced no entity coverage.

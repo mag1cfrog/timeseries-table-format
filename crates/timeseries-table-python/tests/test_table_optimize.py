@@ -67,6 +67,49 @@ def test_optimize_returns_read_only_report_and_updates_table(tmp_path):
     assert table.version() == 3
 
 
+@pytest.mark.parametrize("update_before_optimize", [False, True])
+def test_optimize_preserves_an_entity_with_only_a_null_index_after_replacement(
+    tmp_path,
+    update_before_optimize,
+):
+    root = tmp_path / "series"
+    table = _create_entity_table(root)
+    batch = pa.table(
+        {
+            "tick": pa.array([0, None, 10], type=pa.uint64()),
+            "device_id": ["A", "A", "B"],
+            "reading": [1, 2, 3],
+        }
+    )
+    table.append(batch)
+    table.append(batch.slice(0, 1), on_existing="keep_new")
+    if update_before_optimize:
+        update = pa.table(
+            {
+                "tick": pa.array([10], type=pa.uint64()),
+                "device_id": ["B"],
+                "reading": [33],
+            }
+        )
+        table.update_rows(update, columns=["reading"], expected_version=table.version())
+
+    report = table.optimize()
+
+    assert report.replacement_segments_written == 2
+    assert report.rows_written == 3
+    session = ttf.Session()
+    session.register_tstable("series", str(root))
+    rows = session.sql("SELECT * FROM series ORDER BY reading")
+    assert rows.to_pydict() == {
+        "tick": [0, None, 10],
+        "device_id": ["A", "A", "B"],
+        "reading": [1, 2, 33 if update_before_optimize else 3],
+    }
+    null_rows = session.sql("SELECT reading FROM series WHERE tick IS NULL")
+    assert null_rows.to_pydict() == {"reading": [2]}
+    assert table.optimize().no_op
+
+
 def test_optimize_maps_applicability_error_with_table_context(tmp_path):
     root = tmp_path / "table"
     table = ttf.TimeSeriesTable.create(

@@ -1,7 +1,7 @@
 # Decide if this project fits
 
 `timeseries-table-format` manages local time-series tables built
-from immutable Parquet segments. It tracks coverage, rejects overlapping appends, and
+from immutable Parquet segments. It tracks coverage, rejects overlapping appends by default, and
 queries committed segments with DataFusion SQL.
 
 ## A good fit

@@ -16,7 +16,10 @@ mod vacuum;
 
 pub use crate::transaction_log::CheckpointError;
 pub use add_columns::AddColumnsError;
-pub use append::{AppendReport, AppendWriter, AppendWriterOptions, error::AppendError};
+pub use append::{
+    AppendCommitReport, AppendReport, AppendWriter, AppendWriterOptions, ExistingRowPolicy,
+    KeepExistingAppendReport, error::AppendError,
+};
 pub use compact::CompactReport;
 pub use coverage::CoverageQueryError;
 pub use create::CreateTableError;

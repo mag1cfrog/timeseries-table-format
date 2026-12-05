@@ -26,7 +26,7 @@ use crate::{
     storage::{TableLocation, open_parquet_reader},
 };
 
-use super::{INSPECTION_BATCH_SIZE, resolve_rg_settings};
+use super::{INSPECTION_BATCH_SIZE, deletion_vector::with_visible_rows, resolve_rg_settings};
 use super::{
     coverage::{
         SegmentCoverageError, arrow_index_error, duplicate_index_interval_error,
@@ -35,7 +35,7 @@ use super::{
     schema::validate_parquet_index,
 };
 
-pub(super) enum EntityArray<'a> {
+pub(crate) enum EntityArray<'a> {
     Utf8(&'a StringArray),
     LargeUtf8(&'a LargeStringArray),
     Int32(&'a Int32Array),
@@ -55,7 +55,7 @@ impl EntityArray<'_> {
     }
 }
 
-enum OrderedIndexArray<'a> {
+pub(crate) enum OrderedIndexArray<'a> {
     TimestampSecond(&'a TimestampSecondArray),
     TimestampMillisecond(&'a TimestampMillisecondArray),
     TimestampMicrosecond(&'a TimestampMicrosecondArray),
@@ -65,7 +65,7 @@ enum OrderedIndexArray<'a> {
 }
 
 impl OrderedIndexArray<'_> {
-    fn value(
+    pub(crate) fn value(
         &self,
         row: usize,
         path: &str,
@@ -104,7 +104,7 @@ impl OrderedIndexArray<'_> {
     }
 }
 
-pub(super) fn entity_arrays<'a>(
+pub(crate) fn entity_arrays<'a>(
     batch: &'a arrow::record_batch::RecordBatch,
     path: &str,
     entity_columns: &[String],
@@ -156,7 +156,7 @@ pub(super) fn entity_arrays<'a>(
         .collect()
 }
 
-pub(super) fn entity_identity_at(
+pub(crate) fn entity_identity_at(
     arrays: &[EntityArray<'_>],
     row: usize,
     path: &str,
@@ -169,7 +169,7 @@ pub(super) fn entity_identity_at(
     )
 }
 
-fn ordered_index_array<'a>(
+pub(crate) fn ordered_index_array<'a>(
     batch: &'a arrow::record_batch::RecordBatch,
     path: &str,
     index: &IndexSpec,
@@ -282,6 +282,15 @@ pub async fn compute_segment_entity_coverage(
     rel_path: &Path,
     index: &IndexSpec,
 ) -> Result<EntityCoverage, SegmentCoverageError> {
+    compute_selected_entity_coverage(location, rel_path, index, None).await
+}
+
+pub(crate) async fn compute_selected_entity_coverage(
+    location: &TableLocation,
+    rel_path: &Path,
+    index: &IndexSpec,
+    selection: Option<parquet::arrow::arrow_reader::RowSelection>,
+) -> Result<EntityCoverage, SegmentCoverageError> {
     if index.entity_columns.is_empty() {
         return Ok(EntityCoverage::empty());
     }
@@ -344,6 +353,19 @@ pub async fn compute_segment_entity_coverage(
     }
     projected_roots.push(parquet_schema.get_column_root_idx(validated_index.leaf_index));
     let mask = ProjectionMask::roots(parquet_schema, projected_roots);
+    if let Some(selection) = selection {
+        let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(file, metadata)
+            .with_projection(mask)
+            .with_batch_size(INSPECTION_BATCH_SIZE);
+        let stream = with_visible_rows(builder, Some(selection))
+            .and_then(|builder| builder.build())
+            .map_err(|source| SegmentCoverageError::ParquetRead {
+                path: path.clone(),
+                source,
+                backtrace: Backtrace::capture(),
+            })?;
+        return compute_entity_coverage_from_stream(stream, &path, index).await;
+    }
     drop(file);
 
     let row_groups = metadata.metadata().num_row_groups();

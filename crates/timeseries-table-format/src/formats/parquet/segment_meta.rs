@@ -540,6 +540,17 @@ pub(crate) async fn segment_meta_from_parquet(
     rel_path: &Path,
     index: &IndexSpec,
 ) -> SegmentResult<(SegmentMeta, SegmentMetaReport)> {
+    inspect_segment(location, rel_path, index, None).await
+}
+
+/// A rewrite can leave only null index values. The source bounds still safely
+/// enclose every visible key and let range scans use the existing metadata format.
+pub(crate) async fn inspect_segment(
+    location: &TableLocation,
+    rel_path: &Path,
+    index: &IndexSpec,
+    null_index_bounds: Option<&SegmentMeta>,
+) -> SegmentResult<(SegmentMeta, SegmentMetaReport)> {
     let path_str = rel_path.display().to_string();
     let file_size = file_size(location.as_ref(), rel_path)
         .await
@@ -619,13 +630,21 @@ pub(crate) async fn segment_meta_from_parquet(
             column: index.column.clone(),
             expected_domain: index.kind.name(),
         })?;
-    let bounds = bounds.ok_or_else(|| SegmentMetaError::NoObservedIndexValue {
-        path: path_str.clone(),
-        column: index.column.clone(),
-        expected_domain: index.kind.name(),
-    })?;
+    let bounds = bounds
+        .or_else(|| {
+            null_index_bounds.map(|source| IndexBounds {
+                min: source.index_min.clone(),
+                max: source.index_max.clone(),
+            })
+        })
+        .ok_or_else(|| SegmentMetaError::NoObservedIndexValue {
+            path: path_str.clone(),
+            column: index.column.clone(),
+            expected_domain: index.kind.name(),
+        })?;
 
     let meta_out = SegmentMeta {
+        deletion_vector: None,
         path: path_str,
         format: FileFormat::Parquet,
         // Entity-aware append replaces this after deriving exact coverage.

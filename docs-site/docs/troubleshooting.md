@@ -29,8 +29,9 @@ append. The rejected append is not committed.
 2. Remove duplicated input if the row is redundant.
 3. If both rows are legitimate, use a finer granularity in a newly created table.
 
-Do not automatically catch and ignore interval errors. A rejected append may also contain valid
-new rows that would be silently discarded.
+If a download includes both stored and new keys, retry with `on_existing="keep_existing"`
+to append the new rows and count every skipped row. To accept incoming rows as revisions,
+use `on_existing="keep_new"`. See [Reconcile overlapping downloads](guides/reconcile_overlapping_downloads.md).
 
 Index granularity is stored when the table is created and cannot be changed in place. It does not
 resample, aggregate, sort, or repair input.

@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -23,7 +22,8 @@ use tokio::{
 };
 
 use crate::{
-    BackendArg, HistoryOptions, IndexTypeArg, append_parquet_file,
+    AppendOptions, AppendStatus, BackendArg, HistoryOptions, IndexTypeArg, OnExisting,
+    append_parquet_file,
     engine::{Engine, QuerySession},
     error::{CliError, CliResult, CreateTableSnafu, OpenTableSnafu},
     make_engine, open_table, parse_commit_metadata_prefix, parse_integer_index_granularity,
@@ -82,7 +82,7 @@ struct StatusInfo {
 
 const HELP: &str = r#"commands:
   refresh
-  append [--commit-metadata JSON] <parquet_path>
+  append [--on-existing reject|keep_existing|keep_new] [--commit-metadata JSON] <parquet_path>
   history [--limit N]
   query [--max-rows N] [--format csv|jsonl] [--output PATH] [--timing] [--explain] [--] <sql>
   explain [--max-rows N] [--format csv|jsonl] [--output PATH] [--timing] [--] <sql>
@@ -335,40 +335,73 @@ async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
     Ok(())
 }
 
+fn parse_shell_append(mut input: &str) -> Result<(AppendOptions, &Path), String> {
+    let mut on_existing = None;
+    let mut commit_metadata = None;
+    loop {
+        input = input.trim();
+        let (flag, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+        match flag {
+            "--on-existing" => {
+                if on_existing.is_some() {
+                    return Err("duplicate --on-existing".into());
+                }
+                let (mode, remaining) = rest
+                    .trim_start()
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((rest.trim_start(), ""));
+                on_existing = Some(OnExisting::from_str(mode, false)?);
+                input = remaining;
+            }
+            "--commit-metadata" => {
+                if commit_metadata.is_some() {
+                    return Err("duplicate --commit-metadata".into());
+                }
+                let (metadata, remaining) = parse_commit_metadata_prefix(rest)?;
+                if !remaining.is_empty() && !remaining.starts_with(char::is_whitespace) {
+                    return Err("expected whitespace after the commit metadata".into());
+                }
+                commit_metadata = Some(metadata);
+                input = remaining;
+            }
+            "" => return Err("expected a Parquet path".into()),
+            _ => {
+                return Ok((
+                    AppendOptions {
+                        on_existing: on_existing.unwrap_or_default(),
+                        commit_metadata,
+                    },
+                    Path::new(input),
+                ));
+            }
+        }
+    }
+}
+
 async fn append_shell_input(
     table: &mut TimeSeriesTable,
     table_root: &Path,
     input: &str,
-) -> CliResult<u64> {
-    let (path, metadata) = match input.split_once(char::is_whitespace) {
-        Some(("--commit-metadata", rest)) => {
-            let (metadata, path) = parse_commit_metadata_prefix(rest)
-                .map_err(|reason| CliError::InvalidShellAppend { reason })?;
-            if !path.starts_with(char::is_whitespace) || path.trim().is_empty() {
-                return Err(CliError::InvalidShellAppend {
-                    reason: "expected a Parquet path after the commit metadata".into(),
-                });
-            }
-            (path.trim_start(), metadata)
-        }
-        _ => (input, BTreeMap::new()),
-    };
+) -> CliResult<AppendStatus> {
+    let (options, path) =
+        parse_shell_append(input).map_err(|reason| CliError::InvalidShellAppend { reason })?;
     table.refresh().await.context(OpenTableSnafu {
         table: table_root.display().to_string(),
     })?;
-    append_parquet_file(table, table_root, Path::new(path), metadata).await
+    append_parquet_file(table, table_root, path, options).await
 }
 
 async fn append_first_segment(table_root: &Path, table: &mut TimeSeriesTable) -> CliResult<()> {
     loop {
-        let input =
-            prompt_line("first segment parquet path (optional prefix: --commit-metadata JSON): ")?;
+        let input = prompt_line(
+            "first segment parquet path (optional: --on-existing MODE, --commit-metadata JSON): ",
+        )?;
         if input.trim().is_empty() {
             continue;
         }
         match append_shell_input(table, table_root, &input).await {
-            Ok(version) => {
-                println!("appended table version: {version}");
+            Ok(status) => {
+                status.print("appended", None).await?;
                 break;
             }
             Err(error) => println!("{error}"),
@@ -910,20 +943,10 @@ async fn process_command(ctx: &mut ShellContext, trimmed: &str) -> CliResult<Com
     if let Some(rest) = trimmed.strip_prefix("append ") {
         let start = Instant::now();
         match append_shell_input(&mut ctx.table, &ctx.table_root, rest.trim()).await {
-            Ok(version) => {
-                if ctx.timing {
-                    write_output(
-                        stdout(),
-                        &format!(
-                            "appended table version: {version} (elapsed_ms: {})\n",
-                            start.elapsed().as_millis()
-                        ),
-                    )
+            Ok(status) => {
+                status
+                    .print("appended", ctx.timing.then(|| start.elapsed()))
                     .await?;
-                } else {
-                    write_output(stdout(), &format!("appended table version: {version}\n")).await?;
-                }
-                // Rebuild query session from the refreshed in-memory table snapshot.
                 ctx.session = ctx.engine.prepare_session_from_table(&ctx.table).await?;
             }
 
@@ -1579,11 +1602,11 @@ mod tests {
         let path = tmp.path().join("next.parquet");
         test_common::write_parquet_rows_with_base(&path, 2, 1_700_000_100_000)?;
         let mut writer = TimeSeriesTable::open(TableLocation::local(tmp.path())).await?;
-        let version = append_parquet_file(&mut writer, tmp.path(), &path, BTreeMap::new()).await?;
+        append_parquet_file(&mut writer, tmp.path(), &path, AppendOptions::default()).await?;
 
         reset_rebuild_table_state_count();
         process_command(&mut ctx, "history --limit 1").await?;
-        assert_eq!(ctx.table.state().version, version);
+        assert_eq!(ctx.table.state().version, writer.state().version);
         assert_eq!(rebuild_table_state_count(), 1);
         process_command(&mut ctx, "history --limit 1").await?;
         let rows = process_command(&mut ctx, &query_sql(&table_name))

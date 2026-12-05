@@ -9,9 +9,14 @@
 //!   Keep new append-time invariants here so the flow remains centralized.
 
 pub(super) mod error;
+mod keep_existing;
+mod keep_new;
 mod retry;
 mod writer;
 
+/// Report returned by [`TimeSeriesTable::append_keep_existing`].
+pub use AppendCommitReport as KeepExistingAppendReport;
+use keep_existing::KeepExistingFilter;
 pub use writer::AppendWriter;
 
 use error::AppendError;
@@ -64,6 +69,19 @@ use self::error::{
     ParquetWriteSnafu,
 };
 use crate::batch_schema::{BatchSchemaAlignment, MissingColumnPolicy};
+
+/// How an append handles a key already stored for an entity and index interval.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExistingRowPolicy {
+    /// Fail the commit if a stored key overlaps.
+    #[default]
+    Reject,
+    /// Skip input rows whose keys already exist, even if their payloads differ.
+    KeepExisting,
+    /// Replace stored rows whose keys appear in the input.
+    KeepNew,
+}
 
 fn classify_entity_layout(
     segment_path: &str,
@@ -521,6 +539,16 @@ impl PendingAppendSegment {
     }
 }
 
+/// Outcome of one append commit, including input rows skipped by its policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AppendCommitReport {
+    /// Published segment, or `None` when this commit had no rows to publish.
+    pub appended_segment: Option<AppendReport>,
+    /// Input rows skipped because their keys were already stored.
+    pub rows_skipped: u64,
+}
+
 /// Result of one successfully committed append operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -662,10 +690,11 @@ impl<S> AppendRequest<S> {
 
     /// Limit additional commit attempts after a confirmed version conflict.
     ///
-    /// The default is three retries across compatible, non-overlapping appends.
-    /// Zero disables retries and requires publication against this handle's
-    /// current version. Use zero when the input depends on values read from
-    /// that snapshot: retrying does not recompute the input.
+    /// By default, a pending segment can retry up to three times across compatible
+    /// concurrent appends. Keep-new can replace keys added by those appends.
+    /// If keep-existing skips every row, it checks this handle's version once
+    /// and returns a conflict if the table has advanced, regardless of the budget.
+    /// Use zero when the input depends on values read from this handle's snapshot.
     /// See [`AppendWriter::commit_with_retry`] for eligibility and cleanup rules.
     pub fn commit_retries(mut self, max_retries: u32) -> Self {
         self.commit_retries = Some(max_retries);
@@ -835,6 +864,7 @@ impl TimeSeriesTable {
         &mut self,
         segment: &mut FinishedAppendSegment,
         next_version: u64,
+        existing_rows: ExistingRowPolicy,
         telemetry: &mut AppendTelemetry,
     ) -> Result<AppendReport, AppendError> {
         let relative_path = segment.relative_path.as_str();
@@ -890,7 +920,7 @@ impl TimeSeriesTable {
         // - logical_schema == Some(..): enforce no schema evolution by field name.
         let maybe_table_schema = self.state.table_meta.logical_schema.as_ref();
 
-        let maybe_updated_meta = match maybe_table_schema {
+        let mut maybe_updated_meta = match maybe_table_schema {
             None if expected_version == 1 => {
                 let mut updated_meta = self.state.table_meta.clone();
                 updated_meta.logical_schema = Some(segment_schema.clone());
@@ -916,6 +946,7 @@ impl TimeSeriesTable {
 
         // 3-5) Load, compute, and compare coverage using the entity-column mode.
         telemetry.start_phase("coverage_and_overlap");
+        let mut replacements = keep_new::ReplacementPlan::default();
         let (seg_cov_bytes, new_snap_cov_bytes, entity_layout) = if has_entity_columns {
             let table_cov = self
                 .load_entity_coverage_with_recovery::<AppendError>()
@@ -931,7 +962,15 @@ impl TimeSeriesTable {
             };
             let entity_layout = classify_entity_layout(relative_path, segment_cov)?;
 
-            if let Some((identity, index_interval_id)) =
+            if existing_rows == ExistingRowPolicy::KeepNew {
+                replacements = self
+                    .plan_segment_replacements(
+                        &segment_meta,
+                        keep_new::IncomingCoverage::ByEntity(segment_cov),
+                        segment_cov.intersection_cardinality(&table_cov),
+                    )
+                    .await?;
+            } else if let Some((identity, index_interval_id)) =
                 segment_cov.first_overlapping_identity_and_interval_id(&table_cov)
             {
                 let example_index_interval =
@@ -967,19 +1006,28 @@ impl TimeSeriesTable {
                 ),
             };
 
-            let overlap = segment_cov.intersect(&table_cov);
-            let overlap_count = overlap.cardinality();
-            if let Some(example_index_interval_id) = overlap.present().iter().next() {
-                let example_index_interval =
-                    index_interval_for_id(&self.index.kind, example_index_interval_id)
-                        .map_err(AppendError::from)?;
-                return Err(AppendError::PersistedIndexIntervalOverlap {
-                    segment_path: relative_path.to_string(),
-                    overlap_count: u128::from(overlap_count),
-                    example_identity: None,
-                    example_index_interval_id,
-                    example_index_interval: Box::new(example_index_interval),
-                });
+            if existing_rows == ExistingRowPolicy::KeepNew {
+                replacements = self
+                    .plan_segment_replacements(
+                        &segment_meta,
+                        keep_new::IncomingCoverage::Global(segment_cov),
+                        u128::from(segment_cov.intersection_cardinality(&table_cov)),
+                    )
+                    .await?;
+            } else {
+                let overlap = segment_cov.intersect(&table_cov);
+                if let Some(example_index_interval_id) = overlap.present().min() {
+                    let example_index_interval =
+                        index_interval_for_id(&self.index.kind, example_index_interval_id)
+                            .map_err(AppendError::from)?;
+                    return Err(AppendError::PersistedIndexIntervalOverlap {
+                        segment_path: relative_path.to_string(),
+                        overlap_count: u128::from(overlap.cardinality()),
+                        example_identity: None,
+                        example_index_interval_id,
+                        example_index_interval: Box::new(example_index_interval),
+                    });
+                }
             }
 
             let seg_bytes = coverage_to_bytes(segment_cov)
@@ -1026,58 +1074,39 @@ impl TimeSeriesTable {
             .map_err(CoverageSidecarError::from)
             .map_err(AppendError::from)?;
 
+        replacements
+            .sidecars
+            .push((seg_cov_path.clone(), seg_cov_bytes));
+        replacements
+            .sidecars
+            .push((snapshot_path.clone(), new_snap_cov_bytes));
         let mut created_sidecars = Vec::new();
-        let mut segment_sidecar_guard = storage::FileCleanupGuard::new_disarmed(
-            self.location().as_ref(),
-            Path::new(&seg_cov_path),
-        )
-        .map_err(AppendError::from)?;
-        if let Err(source) = write_coverage_sidecar_new_bytes(
-            self.location(),
-            Path::new(&seg_cov_path),
-            &seg_cov_bytes,
-        )
-        .await
-        {
-            if source.storage_cleanup_failed() {
-                created_sidecars.push(seg_cov_path.clone());
+        let mut sidecar_guards = Vec::<storage::FileCleanupGuard>::new();
+        for (path, bytes) in replacements.sidecars {
+            let mut guard = storage::FileCleanupGuard::new_disarmed(
+                self.location().as_ref(),
+                Path::new(&path),
+            )?;
+            if let Err(source) =
+                write_coverage_sidecar_new_bytes(self.location(), Path::new(&path), &bytes).await
+            {
+                if source.storage_cleanup_failed() {
+                    created_sidecars.push(path);
+                }
+                let cleanup_started = Instant::now();
+                let error = self
+                    .rollback_created_artifacts(&created_sidecars, source.into())
+                    .await;
+                telemetry.record_cleanup(cleanup_started, &error);
+                for guard in &mut sidecar_guards {
+                    guard.disarm();
+                }
+                return Err(error);
             }
-            let cleanup_started = Instant::now();
-            let error = self
-                .rollback_created_artifacts(&created_sidecars, AppendError::from(source))
-                .await;
-            telemetry.record_cleanup(cleanup_started, &error);
-            return Err(error);
+            guard.arm();
+            sidecar_guards.push(guard);
+            created_sidecars.push(path);
         }
-        segment_sidecar_guard.arm();
-        created_sidecars.push(seg_cov_path.clone());
-
-        let mut snapshot_sidecar_guard = storage::FileCleanupGuard::new_disarmed(
-            self.location().as_ref(),
-            Path::new(&snapshot_path),
-        )
-        .map_err(AppendError::from)?;
-        if let Err(source) = write_coverage_sidecar_new_bytes(
-            self.location(),
-            Path::new(&snapshot_path),
-            &new_snap_cov_bytes,
-        )
-        .await
-        {
-            if source.storage_cleanup_failed() {
-                created_sidecars.push(snapshot_path.clone());
-            }
-            let error = AppendError::from(source);
-            let cleanup_started = Instant::now();
-            let error = self
-                .rollback_created_artifacts(&created_sidecars, error)
-                .await;
-            telemetry.record_cleanup(cleanup_started, &error);
-            segment_sidecar_guard.disarm();
-            return Err(error);
-        }
-        snapshot_sidecar_guard.arm();
-        created_sidecars.push(snapshot_path.clone());
         telemetry.complete_phase();
 
         // 7) Build actions and atomically publish the commit.
@@ -1085,10 +1114,29 @@ impl TimeSeriesTable {
         segment_meta.entity_layout = entity_layout;
 
         let mut actions = Vec::new();
+        let feature = crate::metadata::protocol::DELETION_VECTORS_FEATURE;
+        let table_meta = &self.state.table_meta;
+        if !replacements.masked.is_empty()
+            && !(table_meta.required_reader_features().contains(feature)
+                && table_meta.required_writer_features().contains(feature))
+        {
+            let meta = maybe_updated_meta.get_or_insert_with(|| self.state.table_meta.clone());
+            meta.required_reader_features.insert(feature.into());
+            meta.required_writer_features.insert(feature.into());
+        }
         if let Some(updated_meta) = maybe_updated_meta.clone() {
             actions.push(LogAction::UpdateTableMeta(updated_meta));
         }
 
+        for path in &replacements.removed {
+            actions.push(LogAction::RemoveSegment { path: path.clone() });
+        }
+        for masked in &replacements.masked {
+            actions.push(LogAction::RemoveSegment {
+                path: masked.path.clone(),
+            });
+            actions.push(LogAction::AddSegment(masked.clone()));
+        }
         actions.push(LogAction::AddSegment(segment_meta.clone()));
         actions.push(LogAction::UpdateTableCoverage {
             index_kind: self.index.kind.clone(),
@@ -1105,8 +1153,9 @@ impl TimeSeriesTable {
                 segment.commit_metadata.clone(),
                 || {
                     segment.data_guard.disarm();
-                    segment_sidecar_guard.disarm();
-                    snapshot_sidecar_guard.disarm();
+                    for guard in &mut sidecar_guards {
+                        guard.disarm();
+                    }
                 },
             )
             .await
@@ -1125,8 +1174,9 @@ impl TimeSeriesTable {
                     .rollback_created_artifacts(&created_sidecars, error)
                     .await;
                 telemetry.record_cleanup(cleanup_started, &error);
-                segment_sidecar_guard.disarm();
-                snapshot_sidecar_guard.disarm();
+                for guard in &mut sidecar_guards {
+                    guard.disarm();
+                }
                 return Err(error);
             }
         };
@@ -1150,6 +1200,12 @@ impl TimeSeriesTable {
             self.state.table_meta = updated_meta
         }
 
+        for path in replacements.removed {
+            self.state.segments.remove(&path);
+        }
+        for masked in replacements.masked {
+            self.state.segments.insert(masked.path.clone(), masked);
+        }
         self.state
             .segments
             .insert(segment_meta.path.clone(), segment_meta);
@@ -1213,7 +1269,7 @@ impl TimeSeriesTable {
             .context(crate::table::error::AppendSnafu)
     }
 
-    /// Start a caller-driven append writer with the default physical settings.
+    /// Start a caller-driven append writer with default physical settings and reject overlaps.
     ///
     /// Validates writer features, physical settings, version capacity, and the
     /// declared schema before creating any artifacts. The writer mutably borrows
@@ -1243,7 +1299,7 @@ impl TimeSeriesTable {
         self.writer_with(schema, AppendWriterOptions::default())
     }
 
-    /// Start an append writer with physical settings fixed for its lifetime.
+    /// Start an append writer that rejects overlaps, with physical settings fixed for its lifetime.
     ///
     /// Performs the same checks as [`Self::writer`] before creating artifacts.
     /// Rows are neither visible nor durable until [`AppendWriter::commit`]
@@ -1254,10 +1310,38 @@ impl TimeSeriesTable {
         schema: SchemaRef,
         options: AppendWriterOptions,
     ) -> Result<AppendWriter<'_>, TableError> {
+        self.writer_with_policy(schema, options, ExistingRowPolicy::Reject)
+    }
+
+    /// Start a writer with physical settings and an overlap policy for all its commits.
+    /// Both keep policies require a non-null ordered index. Keep-existing skips every
+    /// row with a stored key and requires new keys to be unique within the commit.
+    /// Keep-new requires all input keys to be unique within the commit. Use [`AppendWriter::commit_with_report`] for the skipped count.
+    ///
+    /// ```
+    /// # use arrow::record_batch::RecordBatch;
+    /// # use timeseries_table_format::prelude::*;
+    /// # async fn replay(table: &mut TimeSeriesTable, batch: &RecordBatch) -> Result<(), TableError> {
+    /// let mut writer = table.writer_with_policy(
+    ///     batch.schema(), Default::default(), ExistingRowPolicy::KeepExisting,
+    /// )?;
+    /// writer.write(batch).await?;
+    /// let report = writer.commit_with_report().await?;
+    /// println!("Skipped {} previously stored rows", report.rows_skipped);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn writer_with_policy(
+        &mut self,
+        schema: SchemaRef,
+        options: AppendWriterOptions,
+        policy: ExistingRowPolicy,
+    ) -> Result<AppendWriter<'_>, TableError> {
         AppendWriter::new(
             self,
             schema,
             options,
+            policy,
             AppendTelemetry::for_current_subscriber(),
         )
         .context(crate::table::error::AppendSnafu)
@@ -1289,6 +1373,59 @@ impl TimeSeriesTable {
     /// [`AppendRequest::commit_retries`] to zero. Retrying preserves the input;
     /// use zero if it was computed from values read from this snapshot.
     /// Retry backoff requires the current Tokio runtime's timer to be enabled.
+    pub async fn append<S, SourceKind>(&mut self, source: S) -> Result<AppendReport, TableError>
+    where
+        S: IntoRecordBatchReader<SourceKind>,
+    {
+        self.append_from_reader(source, ExistingRowPolicy::Reject)
+            .await?
+            .appended_segment
+            .ok_or(AppendError::EmptyInput)
+            .context(crate::table::error::AppendSnafu)
+    }
+
+    /// Append rows, replacing stored keys by complete entity identity and index interval.
+    ///
+    /// Input keys must be unique and the ordered index non-null. Fully covered
+    /// segments are retired. For partial overlaps, a snapshot-bound deletion
+    /// vector hides replaced physical rows in the original Parquet file.
+    /// Live coverage, deletion vectors and the incoming segment publish together.
+    /// As with [`Self::append`], compatible concurrent appends can be retried. A
+    /// retry reevaluates replacements against the new snapshot. Use zero commit
+    /// retries to require the original version.
+    pub async fn append_keep_new<S, SourceKind>(
+        &mut self,
+        source: S,
+    ) -> Result<AppendReport, TableError>
+    where
+        S: IntoRecordBatchReader<SourceKind>,
+    {
+        self.append_from_reader(source, ExistingRowPolicy::KeepNew)
+            .await?
+            .appended_segment
+            .ok_or(AppendError::EmptyInput)
+            .context(crate::table::error::AppendSnafu)
+    }
+
+    /// Append rows whose entity and ordered-index interval are absent from this snapshot.
+    ///
+    /// A covered key keeps its stored values, even if the input payload differs.
+    /// Every occurrence of a covered key counts as a skipped row. New keys must be
+    /// unique across all input batches, and the ordered index must be non-null.
+    /// A full replay checks the handle's version once. If it is current, the call
+    /// returns the skipped count without publishing a commit. If the table has
+    /// advanced, refresh the handle and replay the input. An empty source is an error.
+    pub async fn append_keep_existing<S, SourceKind>(
+        &mut self,
+        source: S,
+    ) -> Result<KeepExistingAppendReport, TableError>
+    where
+        S: IntoRecordBatchReader<SourceKind>,
+    {
+        self.append_from_reader(source, ExistingRowPolicy::KeepExisting)
+            .await
+    }
+
     #[tracing::instrument(
         name = "table.append",
         target = "timeseries_table_format::table::append",
@@ -1313,7 +1450,11 @@ impl TimeSeriesTable {
             outcome = tracing::field::Empty
         )
     )]
-    pub async fn append<S, SourceKind>(&mut self, mut source: S) -> Result<AppendReport, TableError>
+    async fn append_from_reader<S, SourceKind>(
+        &mut self,
+        mut source: S,
+        existing_rows: ExistingRowPolicy,
+    ) -> Result<AppendCommitReport, TableError>
     where
         S: IntoRecordBatchReader<SourceKind>,
     {
@@ -1353,19 +1494,21 @@ impl TimeSeriesTable {
                 return Err(error).context(crate::table::error::AppendSnafu);
             }
         };
-        let mut writer = AppendWriter::new(self, reader.schema(), options, telemetry)
-            .context(crate::table::error::AppendSnafu)?;
-        let append_result: Result<AppendReport, AppendError> = async {
+        let mut writer =
+            AppendWriter::new(self, reader.schema(), options, existing_rows, telemetry)
+                .context(crate::table::error::AppendSnafu)?;
+        let append_result = async {
             for batch in reader {
                 let batch = batch.context(ArrowInputSnafu)?;
                 writer.write_inner(&batch).await?;
                 drop(batch);
                 tokio::task::yield_now().await;
             }
-            writer
-                .commit_inner(commit_retries, commit_metadata)
-                .await?
-                .ok_or(AppendError::EmptyInput)
+            let report = writer.commit_inner(commit_retries, commit_metadata).await?;
+            if report.appended_segment.is_none() && report.rows_skipped == 0 {
+                return Err(AppendError::EmptyInput);
+            }
+            Ok(report)
         }
         .await;
         let append_result = match append_result {
@@ -1380,6 +1523,8 @@ impl TimeSeriesTable {
 #[cfg(test)]
 mod tests {
     mod finished_segment;
+    mod keep_existing;
+    mod keep_new;
     mod retry;
     mod writer;
 
@@ -1470,7 +1615,14 @@ mod tests {
 
         segment.write(&second)?;
         let report = segment
-            .commit_with_retry(&mut table, 2, 0, BTreeMap::new(), &mut telemetry)
+            .commit_with_retry(
+                &mut table,
+                2,
+                0,
+                BTreeMap::new(),
+                ExistingRowPolicy::Reject,
+                &mut telemetry,
+            )
             .await?;
         assert_eq!(report.starting_version, 1);
         assert_eq!(report.committed_version, 2);
@@ -4169,7 +4321,11 @@ mod tests {
 
     fn coverage_files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
         let mut files = BTreeMap::new();
-        for rel_dir in [SEGMENT_COVERAGE_DIR, TABLE_SNAPSHOT_DIR] {
+        for rel_dir in [
+            SEGMENT_COVERAGE_DIR,
+            TABLE_SNAPSHOT_DIR,
+            crate::formats::parquet::deletion_vector::DIRECTORY,
+        ] {
             let dir = root.join(rel_dir);
             if !dir.exists() {
                 continue;
@@ -5916,7 +6072,12 @@ mod tests {
             commit_metadata: BTreeMap::new(),
         };
         let source = table
-            .publish_generated_parquet_segment(&mut segment, 2, &mut telemetry)
+            .publish_generated_parquet_segment(
+                &mut segment,
+                2,
+                ExistingRowPolicy::Reject,
+                &mut telemetry,
+            )
             .await
             .expect_err("corrupt generated Parquet must fail metadata loading");
         let source = segment.rollback(&table, source, &mut telemetry).await;

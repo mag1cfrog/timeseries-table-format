@@ -97,6 +97,7 @@ mod tests {
 
     fn sample_segment_meta() -> SegmentMeta {
         SegmentMeta {
+            deletion_vector: None,
             path: "data/seg-001.parquet".to_string(),
             format: FileFormat::Parquet,
             entity_layout: SegmentEntityLayout::NotApplicable,

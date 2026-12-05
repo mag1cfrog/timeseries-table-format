@@ -1552,7 +1552,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
     }
 
     /// Result of one successfully committed append operation.
-    #[pyclass(frozen, get_all)]
+    #[derive(Clone)]
+    #[pyclass(frozen, get_all, skip_from_py_object)]
     struct AppendReport {
         /// Table version used as the optimistic commit base.
         starting_version: u64,
@@ -1588,6 +1589,27 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 max_bytes_per_row_group: report.max_bytes_per_row_group,
             }
         }
+    }
+
+    /// Outcome of an append that keeps rows already stored by the table.
+    #[pyclass(frozen, get_all)]
+    struct KeepExistingAppendReport {
+        /// Number of input rows whose keys were already present.
+        rows_skipped: u64,
+        /// Committed segment, or None when every input key was already present.
+        appended_segment: Option<AppendReport>,
+    }
+
+    enum OnExisting {
+        Reject,
+        KeepExisting,
+        KeepNew,
+    }
+
+    #[derive(IntoPyObject)]
+    enum PythonAppendResult {
+        Committed(AppendReport),
+        KeepExisting(KeepExistingAppendReport),
     }
 
     /// Result of assigning selected payload columns by complete row keys.
@@ -1668,11 +1690,11 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         starting_version: u64,
         /// Committed replacement version, or `starting_version` for a no-op.
         committed_version: u64,
-        /// Mixed source segments selected from the starting snapshot.
+        /// Mixed or deletion-marked source segments selected from the starting snapshot.
         candidate_source_segments: u64,
         /// Selected source segments removed by the committed rewrite.
         source_segments_replaced: u64,
-        /// Verified single-entity replacement segments written.
+        /// Verified replacement segments written.
         replacement_segments_written: u64,
         /// Unique complete identities represented by the replacements.
         distinct_identities_materialized: u64,
@@ -1680,7 +1702,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         rows_read: u64,
         /// Logical rows written to committed replacement segments.
         rows_written: u64,
-        /// Whether neither splitting nor compaction required a replacement.
+        /// Whether no live segments required rewriting.
         no_op: bool,
     }
 
@@ -2240,11 +2262,26 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// `source` must be a `pyarrow.RecordBatch`, `pyarrow.Table`,
         /// `pyarrow.RecordBatchReader`, or another object implementing `__arrow_c_stream__`.
         /// The stream is consumed lazily while the GIL is released.
-        /// Compatible concurrent appends are retried up to three times by default.
+        /// A pending segment can retry up to three times across compatible concurrent appends.
         /// Set `commit_retries=0` for strict version checking against this handle.
         /// `commit_metadata` accepts a dict of string keys and values, up to 64 KiB
         /// of UTF-8 in total. It is recorded with the successful commit.
-        #[pyo3(signature = (source, *, compression=None, max_rows_per_row_group=None, max_bytes_per_row_group=None, commit_retries=None, commit_metadata=None))]
+        /// With `on_existing="reject"` (default), an overlapping key raises an error.
+        /// With `on_existing="keep_existing"`, skip keys already covered by their
+        /// entity and index interval, even if payloads differ. The index must be
+        /// non-null. Every occurrence of a stored key counts as skipped. New keys
+        /// must be unique across all input batches. If another writer commits a key
+        /// this append planned to insert, the retry raises IndexIntervalOverlapError.
+        /// Reopen the table and replay the full input with keep_existing, using a
+        /// fresh reader for a stream. If every row was skipped, a current handle
+        /// returns a KeepExistingAppendReport with no appended segment or new version.
+        /// In that case a stale handle raises ConflictError without retrying.
+        /// With `on_existing="keep_new"`, incoming rows replace stored rows with the
+        /// same entity and index interval. Input keys must be unique across batches
+        /// and the index non-null. A retry can replace rows added by a concurrent
+        /// append. Returns an AppendReport for the incoming segment.
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (source, *, compression=None, max_rows_per_row_group=None, max_bytes_per_row_group=None, commit_retries=None, commit_metadata=None, on_existing="reject"))]
         fn append(
             &mut self,
             source: &Bound<'_, PyAny>,
@@ -2253,7 +2290,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             max_bytes_per_row_group: Option<isize>,
             commit_retries: Option<u32>,
             commit_metadata: Option<BTreeMap<String, String>>,
-        ) -> PyResult<AppendReport> {
+            on_existing: &str,
+        ) -> PyResult<PythonAppendResult> {
             let py = source.py();
             let table_root_for_err = self.table_root.clone();
             let entity_columns_for_err = self.inner.index_spec().entity_columns.clone();
@@ -2261,6 +2299,16 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 table_error_to_py_with_root(py, &table_root_for_err, &entity_columns_for_err, error)
             })?;
 
+            let on_existing = match on_existing {
+                "reject" => OnExisting::Reject,
+                "keep_existing" => OnExisting::KeepExisting,
+                "keep_new" => OnExisting::KeepNew,
+                _ => {
+                    return Err(PyValueError::new_err(format!(
+                        "invalid on_existing={on_existing:?}; expected 'reject', 'keep_existing', or 'keep_new'"
+                    )));
+                }
+            };
             let compression = match compression.map(|value| value.trim().to_ascii_lowercase()) {
                 None => None,
                 Some(value) => Some(match value.as_str() {
@@ -2306,7 +2354,24 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             tokio_runner::run_blocking_map_err(
                 py,
                 rt.as_ref(),
-                async move { table.append(request).await.map(AppendReport::from) },
+                async move {
+                    let report = match on_existing {
+                        OnExisting::Reject => table.append(request).await?,
+                        OnExisting::KeepNew => table.append_keep_new(request).await?,
+                        OnExisting::KeepExisting => {
+                            let report = table.append_keep_existing(request).await?;
+                            return Ok(PythonAppendResult::KeepExisting(
+                                KeepExistingAppendReport {
+                                    rows_skipped: report.rows_skipped,
+                                    appended_segment: report
+                                        .appended_segment
+                                        .map(AppendReport::from),
+                                },
+                            ));
+                        }
+                    };
+                    Ok(PythonAppendResult::Committed(AppendReport::from(report)))
+                },
                 move |py, err| {
                     table_error_to_py_with_root(
                         py,
@@ -2520,7 +2585,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             Ok(report.into())
         }
 
-        /// Split mixed-entity segments and compact files per entity in one commit (1 GiB target).
+        /// Remove masked rows, split mixed segments and compact files per entity in one commit (1 GiB target).
         ///
         /// Preserves logical rows, schema, and per-entity coverage, but may change physical row
         /// order. Query results are unordered unless the SQL query uses ORDER BY.
@@ -3294,6 +3359,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         // Export classes
         m.add_class::<Session>()?;
         m.add_class::<AppendReport>()?;
+        m.add_class::<KeepExistingAppendReport>()?;
         m.add_class::<CommitHistoryEntry>()?;
         m.add_class::<UpdateRowsReport>()?;
         m.add_class::<CompactReport>()?;

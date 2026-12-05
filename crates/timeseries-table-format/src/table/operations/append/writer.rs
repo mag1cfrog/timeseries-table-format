@@ -1,7 +1,8 @@
 use super::{
-    AppendError, AppendReport, AppendTelemetry, AppendWriterOptions, ArrowInputSnafu,
-    ArrowRecordBatch, BatchSchemaAlignment, DEFAULT_COMMIT_RETRIES, PendingAppendSegment,
-    SchemaRef, TableError, TimeSeriesTable, checked_next_version,
+    AppendCommitReport, AppendError, AppendReport, AppendTelemetry, AppendWriterOptions,
+    ArrowInputSnafu, ArrowRecordBatch, BatchSchemaAlignment, DEFAULT_COMMIT_RETRIES,
+    ExistingRowPolicy, KeepExistingFilter, PendingAppendSegment, SchemaRef, TableError,
+    TimeSeriesTable, checked_next_version,
 };
 use snafu::ResultExt;
 use std::{collections::BTreeMap, sync::Arc};
@@ -9,9 +10,13 @@ use std::{collections::BTreeMap, sync::Arc};
 /// A caller-driven append transaction that can publish multiple segments.
 ///
 /// The writer mutably borrows its table handle. Use a second handle to read
-/// while it is open. Batches are encoded as they arrive; only Parquet's own
-/// row-group buffering retains their data. Each successful [`Self::commit`]
-/// publishes one segment and leaves the writer ready for the next one.
+/// while it is open. The writer encodes batches as they arrive, buffering the
+/// current Parquet row group. Each commit publishes at most one segment.
+///
+/// With [`ExistingRowPolicy::KeepExisting`], the writer also holds the snapshot's
+/// coverage and tracks new keys across batches in the current commit. This key
+/// set can grow even when row groups are small. Each commit starts with a fresh
+/// key set and skipped-row count.
 ///
 /// Pending rows are neither visible to other handles nor durable until commit
 /// succeeds. A process that stops before commit loses its pending rows. To
@@ -29,6 +34,9 @@ pub struct AppendWriter<'a> {
     schema: SchemaRef,
     alignment: BatchSchemaAlignment,
     options: AppendWriterOptions,
+    policy: ExistingRowPolicy,
+    keep_existing_filter: Option<KeepExistingFilter>,
+    rows_skipped: u64,
     pending: Option<PendingAppendSegment>,
     closed: bool,
     needs_schema_alignment: bool,
@@ -40,6 +48,7 @@ impl<'a> AppendWriter<'a> {
         table: &'a mut TimeSeriesTable,
         schema: SchemaRef,
         options: AppendWriterOptions,
+        policy: ExistingRowPolicy,
         mut telemetry: AppendTelemetry,
     ) -> Result<Self, AppendError> {
         let preparation = (|| {
@@ -66,6 +75,9 @@ impl<'a> AppendWriter<'a> {
             schema,
             alignment,
             options,
+            policy,
+            keep_existing_filter: None,
+            rows_skipped: 0,
             pending: None,
             closed: false,
             needs_schema_alignment: false,
@@ -85,14 +97,19 @@ impl<'a> AppendWriter<'a> {
     ///
     /// The batch must match the declared source schema, including for empty
     /// batches. Empty batches create no output. A non-empty batch is encoded
-    /// before this method returns; overlap and duplicate validation wait until
-    /// commit. Rows remain invisible and are not durable until commit succeeds.
+    /// before this method returns, except rows skipped by the keep-existing policy.
+    /// Keep-existing checks for duplicate new keys during each write. Reject and
+    /// keep-new check the completed segment at commit. Rows become visible and
+    /// durable on successful commit.
     ///
     /// On failure all rows since the last commit are discarded. Supply those
-    /// rows again to retry. A writer closed by an ambiguous or cancelled commit
-    /// rejects further writes with [`AppendError::WriterClosed`].
+    /// rows again to retry. Cancelling a keep-existing write while it opens the
+    /// pending segment closes the writer. Start a new writer to replay the input.
     pub async fn write(&mut self, batch: &ArrowRecordBatch) -> Result<(), TableError> {
-        let result = self.write_inner(batch).await;
+        let result = match self.write_inner(batch).await {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.discard(error).await),
+        };
         self.telemetry.record_result(&result);
         if result.is_err() {
             self.reset_telemetry();
@@ -106,47 +123,56 @@ impl<'a> AppendWriter<'a> {
     ) -> Result<(), AppendError> {
         self.ensure_open()?;
         self.telemetry.record_batch(batch);
-        let result = async {
-            if self.needs_schema_alignment {
-                self.alignment = self
-                    .table
-                    .build_append_schema_alignment(Arc::clone(&self.schema))?;
-                self.needs_schema_alignment = false;
-            }
-            let batch = self.alignment.align_batch(batch).context(ArrowInputSnafu)?;
-            if batch.num_rows() == 0 {
-                return Ok(());
-            }
-            if self.pending.is_none() {
-                self.pending = Some(
-                    PendingAppendSegment::new(
-                        self.table,
-                        Arc::clone(self.alignment.output_schema()),
-                        self.options,
-                        &mut self.telemetry,
-                    )
-                    .await?,
-                );
-            }
-            if let Some(segment) = &mut self.pending {
-                segment.write(&batch)?;
-            }
-            Ok(())
+        if self.needs_schema_alignment {
+            self.alignment = self
+                .table
+                .build_append_schema_alignment(Arc::clone(&self.schema))?;
+            self.needs_schema_alignment = false;
         }
-        .await;
-        match result {
-            Ok(()) => Ok(()),
-            Err(error) => Err(self.discard(error).await),
+        let batch = self.alignment.align_batch(batch).context(ArrowInputSnafu)?;
+        if batch.num_rows() == 0 {
+            return Ok(());
         }
+        let input_rows = batch.num_rows();
+        if self.policy == ExistingRowPolicy::KeepExisting && self.keep_existing_filter.is_none() {
+            self.keep_existing_filter = Some(KeepExistingFilter::load(self.table).await?);
+        }
+        let batch = match &mut self.keep_existing_filter {
+            Some(filter) => filter.retain_uncovered(batch, self.table.index_spec())?,
+            None => batch,
+        };
+        self.rows_skipped += (input_rows - batch.num_rows()) as u64;
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        if self.pending.is_none() {
+            // Keep-existing has recorded these input keys. A cancelled file open
+            // must not leave the writer accepting more rows for this commit.
+            self.closed = self.keep_existing_filter.is_some();
+            let pending = PendingAppendSegment::new(
+                self.table,
+                Arc::clone(self.alignment.output_schema()),
+                self.options,
+                &mut self.telemetry,
+            )
+            .await;
+            self.closed = false;
+            self.pending = Some(pending?);
+        }
+        if let Some(segment) = &mut self.pending {
+            segment.write(&batch)?;
+        }
+        Ok(())
     }
 
     /// Publish the pending rows as one segment and one new table version.
     ///
-    /// Returns `None` without creating artifacts when no rows are pending.
-    /// Otherwise finalizes and syncs Parquet, validates coverage and duplicates,
+    /// Returns `None` when the writer is idle or all input rows were skipped.
+    /// [`Self::commit_with_report`] also returns the number skipped by this commit.
+    /// When rows are pending, this finalizes and syncs Parquet, validates coverage and duplicates,
     /// writes sidecars, and tries publication against the handle's current version.
-    /// Confirmed conflicts across compatible, non-overlapping appends are retried
-    /// up to three times. Success includes those concurrent appends in this handle.
+    /// A pending segment can retry up to three times across compatible concurrent
+    /// appends. On success this handle includes those concurrent appends.
     /// Retry backoff requires the current Tokio runtime's timer to be enabled.
     /// Rows become visible and durable only when this method succeeds. Recovery
     /// after a process stops is by reopening the table and querying coverage.
@@ -170,25 +196,49 @@ impl<'a> AppendWriter<'a> {
     /// Zero disables retries and preserves strict version checking. Three is
     /// the default used by [`Self::commit`]. Each retry waits between
     /// 10 and 250 milliseconds, with jitter, using the current Tokio runtime's
-    /// timer. Empty writers still return `None`.
+    /// timer. An idle writer returns `None`. If keep-existing skipped every row,
+    /// the writer checks the handle's version once. It returns `None` if the version
+    /// is current or a conflict if the table has advanced, regardless of `max_retries`.
+    /// If you cancel this version check, the writer retains its skipped-row count.
+    /// You can retry the commit on the same writer.
     ///
     /// Retries require a canonical schema in this handle's initial snapshot.
     /// Every intervening commit must only add segments and update coverage.
-    /// Changes to table metadata or protocol, rewrites, overlapping index intervals,
-    /// lock contention and uncertain publication stop retrying. The finished
-    /// Parquet file and its derived metadata and coverage are reused.
+    /// Changes to table metadata or protocol, rewrites, lock contention, and
+    /// uncertain publication stop retrying. The finished Parquet file is reused.
+    /// If its keys overlap a concurrent append, keep-new recomputes which stored
+    /// rows to replace. The other policies return an overlap error.
     ///
     /// Success updates this handle to include concurrent appends and this
     /// writer's segment. [`AppendReport::starting_version`] is the base of the
     /// successful attempt. Failure leaves the handle's original snapshot intact;
     /// end a stale writer and refresh before starting another. Definite failure
     /// discards pending rows. Uncertain publication preserves files and closes
-    /// the writer. Cancelling an in-flight commit closes the writer and attempts
-    /// cleanup of unpublished owned files. Possibly committed files are preserved.
+    /// the writer. If you cancel while a segment is pending, the writer closes and
+    /// attempts to remove its unpublished files. It preserves files that may have been committed.
     pub async fn commit_with_retry(
         &mut self,
         max_retries: u32,
     ) -> Result<Option<AppendReport>, TableError> {
+        Ok(self
+            .commit_with_retry_and_report(max_retries)
+            .await?
+            .appended_segment)
+    }
+
+    /// Commit with the default retry budget and report how many input rows were skipped.
+    /// A full replay has no appended segment. An idle commit also has zero skipped rows.
+    pub async fn commit_with_report(&mut self) -> Result<AppendCommitReport, TableError> {
+        self.commit_with_retry_and_report(DEFAULT_COMMIT_RETRIES)
+            .await
+    }
+
+    /// Return the same counts as [`Self::commit_with_report`] using the retry budget
+    /// described by [`Self::commit_with_retry`].
+    pub async fn commit_with_retry_and_report(
+        &mut self,
+        max_retries: u32,
+    ) -> Result<AppendCommitReport, TableError> {
         let result = self.commit_inner(max_retries, BTreeMap::new()).await;
         self.telemetry.record_result(&result);
         self.reset_telemetry();
@@ -199,10 +249,26 @@ impl<'a> AppendWriter<'a> {
         &mut self,
         max_retries: u32,
         commit_metadata: BTreeMap<String, String>,
-    ) -> Result<Option<AppendReport>, AppendError> {
+    ) -> Result<AppendCommitReport, AppendError> {
         self.ensure_open()?;
+        // Check the snapshot before reporting a full replay. Cancellation during
+        // this read leaves the counts intact so the caller can retry the commit.
+        let replay_check = if self.pending.is_none() && self.rows_skipped > 0 {
+            self.table
+                .log
+                .check_current_version(self.table.state.version)
+                .await
+        } else {
+            Ok(())
+        };
+        self.keep_existing_filter = None;
+        let rows_skipped = std::mem::take(&mut self.rows_skipped);
+        replay_check.map_err(AppendError::from)?;
         let Some(segment) = self.pending.take() else {
-            return Ok(None);
+            return Ok(AppendCommitReport {
+                appended_segment: None,
+                rows_skipped,
+            });
         };
         // Stay closed if publication is cancelled before its outcome is known.
         self.closed = true;
@@ -216,6 +282,7 @@ impl<'a> AppendWriter<'a> {
                         next_version,
                         max_retries,
                         commit_metadata,
+                        self.policy,
                         &mut self.telemetry,
                     )
                     .await
@@ -228,7 +295,10 @@ impl<'a> AppendWriter<'a> {
             Ok(report) => {
                 self.closed = false;
                 self.needs_schema_alignment = adopts_schema;
-                Ok(Some(report))
+                Ok(AppendCommitReport {
+                    appended_segment: Some(report),
+                    rows_skipped,
+                })
             }
             Err(error) => {
                 self.closed = matches!(error, AppendError::CommitAmbiguous { .. });
@@ -249,7 +319,7 @@ impl<'a> AppendWriter<'a> {
         .context(crate::table::error::AppendSnafu)
     }
 
-    /// Return the number of rows written since the last successful commit.
+    /// Return the number of rows staged for the next commit, excluding skipped rows.
     pub fn pending_rows(&self) -> u64 {
         self.pending
             .as_ref()
@@ -257,6 +327,8 @@ impl<'a> AppendWriter<'a> {
     }
 
     pub(super) async fn discard(&mut self, error: AppendError) -> AppendError {
+        self.keep_existing_filter = None;
+        self.rows_skipped = 0;
         let Some(segment) = self.pending.take() else {
             return error;
         };

@@ -1,6 +1,7 @@
 from ._native import (
     __version__,
     AppendReport,
+    KeepExistingAppendReport,
     CommitHistoryEntry,
     UpdateRowsReport,
     ConflictError,
@@ -33,6 +34,7 @@ def load_notebook_display_config(path: str) -> bool: ...
 __all__ = [
     "__version__",
     "AppendReport",
+    "KeepExistingAppendReport",
     "CommitHistoryEntry",
     "UpdateRowsReport",
     "TimeseriesTableError",

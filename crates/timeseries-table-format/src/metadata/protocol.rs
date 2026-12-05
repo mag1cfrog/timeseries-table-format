@@ -17,12 +17,14 @@ pub const TABLE_PROTOCOL_VERSION: u32 = 7;
 pub(crate) const SCHEMA_ADD_COLUMNS_FEATURE: &str = "schema_add_columns";
 pub(crate) const SCHEMA_METADATA_FEATURE: &str = "schema_metadata";
 pub(crate) const SUBSECOND_TIME_GRANULARITY_FEATURE: &str = "subsecond_time_granularity";
+pub(crate) const DELETION_VECTORS_FEATURE: &str = "deletion_vectors";
 const SUPPORTED_READER_FEATURES: &[&str] = &[
+    DELETION_VECTORS_FEATURE,
     SCHEMA_ADD_COLUMNS_FEATURE,
     SCHEMA_METADATA_FEATURE,
     SUBSECOND_TIME_GRANULARITY_FEATURE,
 ];
-const SUPPORTED_WRITER_FEATURES: &[&str] = &[SCHEMA_METADATA_FEATURE];
+const SUPPORTED_WRITER_FEATURES: &[&str] = &[SCHEMA_METADATA_FEATURE, DELETION_VECTORS_FEATURE];
 
 #[cfg(test)]
 tokio::task_local! {
@@ -85,6 +87,9 @@ fn is_valid_feature_name(feature: &str) -> bool {
 #[derive(Debug, Snafu, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TableProtocolError {
+    /// A segment with deleted rows requires both reader and writer support.
+    #[snafu(display("deletion vectors require reader and writer feature deletion_vectors"))]
+    MissingDeletionVectorFeatures,
     /// A sub-second unit in the index metadata requires a reader that understands it.
     #[snafu(display("sub-second index unit requires reader feature subsecond_time_granularity"))]
     MissingSubsecondTimeGranularityFeature,

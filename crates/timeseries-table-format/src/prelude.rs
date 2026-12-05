@@ -5,10 +5,11 @@
 
 pub use crate::coverage;
 pub use crate::{
-    AddColumnsError, AppendError, AppendReport, AppendRequest, AppendWriter, AppendWriterOptions,
-    CompactError, CompactReport, CoverageQueryError, CreateTableError, IndexKind, IndexSpec,
-    IndexSpecError, IndexValue, IndexValueError, IntoRecordBatchReader, LogicalDataType,
-    LogicalField, LogicalSchema, OpenTableError, OptimizeError, OptimizeReport, ParquetCompression,
+    AddColumnsError, AppendCommitReport, AppendError, AppendReport, AppendRequest, AppendWriter,
+    AppendWriterOptions, CompactError, CompactReport, CoverageQueryError, CreateTableError,
+    ExistingRowPolicy, IndexKind, IndexSpec, IndexSpecError, IndexValue, IndexValueError,
+    IntoRecordBatchReader, KeepExistingAppendReport, LogicalDataType, LogicalField, LogicalSchema,
+    OpenTableError, OptimizeError, OptimizeReport, ParquetCompression,
     ParseTimeIndexGranularityError, ScanError, SchemaEvolutionError, TableError, TableLocation,
     TableMeta, TableProtocolError, TableStateAccessError, TimeIndexGranularity, TimeSeriesTable,
     UpdateKey, UpdateKeyValue, UpdateKeyViolation, UpdatePreparationError, UpdateRewriteError,

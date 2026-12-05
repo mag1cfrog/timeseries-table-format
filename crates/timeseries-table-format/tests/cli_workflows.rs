@@ -983,6 +983,9 @@ fn cli_append_help_describes_streaming_parquet_import() -> StdResult<(), Box<dyn
     assert!(stdout.contains("Stream a local Parquet file into a new table-managed segment"));
     assert!(stdout.contains("--table <TABLE>"));
     assert!(stdout.contains("--parquet <PARQUET>"));
+    assert!(stdout.contains("--on-existing"));
+    assert!(stdout.contains("keep_existing"));
+    assert!(stdout.contains("keep_new"));
     assert!(stdout.contains("--timing"));
     Ok(())
 }
@@ -1696,6 +1699,125 @@ fn cli_failed_external_append_preserves_its_source() -> StdResult<(), Box<dyn st
     assert!(!table_root.join("data/invalid-external.parquet").exists());
     assert!(!table_root.join("_coverage").exists());
     assert_eq!(open_table_blocking(&table_root)?.state(), &state_before);
+    Ok(())
+}
+
+#[test]
+fn cli_append_keep_existing_reports_partial_overlap_and_full_replay()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let table = tmp.path().join("series");
+    create_table_via_cli(&table, "1m", &["symbol"])?;
+    let source = tmp.path().join("download.parquet");
+    let append = |mode: &str, metadata: &str| {
+        run_cli(&[
+            "append",
+            "--table",
+            table.to_str().unwrap(),
+            "--parquet",
+            source.to_str().unwrap(),
+            "--on-existing",
+            mode,
+            "--commit-metadata",
+            metadata,
+        ])
+    };
+    write_parquet_rows(&source, &[(0, "A", 10.0)])?;
+    assert_cli_success(&append("reject", "{}")?);
+
+    write_parquet_rows(&source, &[(500, "A", 99.0), (500, "B", 20.0)])?;
+    let mixed = append("keep_existing", r#"{"job":"backfill"}"#)?;
+    assert_cli_success(&mixed);
+    assert_eq!(
+        std::str::from_utf8(&mixed.stdout)?,
+        "Table version: 3 (rows_appended: 1, rows_skipped: 1)\n"
+    );
+
+    let replay = append("keep_existing", r#"{"job":"retry"}"#)?;
+    assert_cli_success(&replay);
+    assert_eq!(
+        std::str::from_utf8(&replay.stdout)?,
+        "Table version: 3 (rows_appended: 0, rows_skipped: 2)\n"
+    );
+
+    let history = run_cli(&[
+        "history",
+        "--table",
+        table.to_str().unwrap(),
+        "--limit",
+        "1",
+    ])?;
+    assert_cli_success(&history);
+    let latest: serde_json::Value = serde_json::from_slice(&history.stdout)?;
+    assert_eq!(latest["version"], 3);
+    assert_eq!(latest["commit_metadata"]["job"], "backfill");
+
+    let output_path = tmp.path().join("rows.jsonl");
+    let query = run_cli(&[
+        "query",
+        "--table",
+        table.to_str().unwrap(),
+        "--sql",
+        "SELECT symbol, price FROM series ORDER BY symbol",
+        "--format",
+        "jsonl",
+        "--output",
+        output_path.to_str().unwrap(),
+    ])?;
+    assert_cli_success(&query);
+    let rows = std::fs::read_to_string(output_path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<Vec<serde_json::Value>>>()?;
+    assert_eq!(
+        rows,
+        vec![
+            serde_json::json!({"symbol": "A", "price": 10.0}),
+            serde_json::json!({"symbol": "B", "price": 20.0})
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_append_keep_new_replaces_only_matching_entity_intervals()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let table = create_table_with_segment(&tmp, "series")?;
+    let incoming = tmp.path().join("retry.parquet");
+    write_parquet_rows(&incoming, &[(500, "A", 99.0), (500, "B", 20.0)])?;
+    let output = run_cli(&[
+        "append",
+        "--table",
+        table.to_str().unwrap(),
+        "--parquet",
+        incoming.to_str().unwrap(),
+        "--on-existing",
+        "keep_new",
+    ])?;
+    assert_cli_success(&output);
+    assert_eq!(
+        std::str::from_utf8(&output.stdout)?,
+        "Appended table version: 3\n"
+    );
+
+    let result = tmp.path().join("rows.csv");
+    let query = run_cli(&[
+        "query",
+        "--table",
+        table.to_str().unwrap(),
+        "--sql",
+        "SELECT symbol, CAST(price AS BIGINT) AS price FROM series ORDER BY ts, symbol",
+        "--format",
+        "csv",
+        "--output",
+        result.to_str().unwrap(),
+    ])?;
+    assert_cli_success(&query);
+    assert_eq!(
+        std::fs::read_to_string(result)?,
+        "symbol,price\nA,99\nB,20\nA,2\n"
+    );
     Ok(())
 }
 

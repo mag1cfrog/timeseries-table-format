@@ -45,7 +45,7 @@ use crate::{
 };
 
 use super::schema::validate_parquet_index;
-use super::{INSPECTION_BATCH_SIZE, resolve_rg_settings};
+use super::{INSPECTION_BATCH_SIZE, deletion_vector::with_visible_rows, resolve_rg_settings};
 
 /// Errors that can occur when reading or computing segment coverage.
 ///
@@ -233,22 +233,30 @@ pub(super) fn timestamp_value(
         })
 }
 
-pub(super) fn map_and_insert_index_interval_id(
+pub(crate) fn map_and_insert_index_interval_id(
     bitmap: &mut RoaringTreemap,
     path: &str,
     index: &IndexSpec,
     value: IndexValue,
 ) -> Result<(IndexIntervalId, bool), SegmentCoverageError> {
-    let index_interval_id = index_interval_id_for_value(&index.kind, &value).map_err(|source| {
+    let index_interval_id = map_index_interval_id(path, index, value)?;
+    Ok((index_interval_id, bitmap.insert(index_interval_id)))
+}
+
+pub(crate) fn map_index_interval_id(
+    path: &str,
+    index: &IndexSpec,
+    value: IndexValue,
+) -> Result<IndexIntervalId, SegmentCoverageError> {
+    index_interval_id_for_value(&index.kind, &value).map_err(|source| {
         SegmentCoverageError::IndexIntervalMapping {
             path: path.to_string(),
             source,
         }
-    })?;
-    Ok((index_interval_id, bitmap.insert(index_interval_id)))
+    })
 }
 
-pub(super) fn duplicate_index_interval_error(
+pub(crate) fn duplicate_index_interval_error(
     path: &str,
     index: &IndexSpec,
     identity: Option<&EntityIdentity>,
@@ -408,6 +416,15 @@ pub async fn compute_segment_coverage(
     rel_path: &Path,
     index: &IndexSpec,
 ) -> Result<Coverage, SegmentCoverageError> {
+    compute_selected_global_coverage(location, rel_path, index, None).await
+}
+
+pub(crate) async fn compute_selected_global_coverage(
+    location: &TableLocation,
+    rel_path: &Path,
+    index: &IndexSpec,
+    selection: Option<parquet::arrow::arrow_reader::RowSelection>,
+) -> Result<Coverage, SegmentCoverageError> {
     let path = rel_path.display().to_string();
     let mut file = open_parquet_reader(location.as_ref(), rel_path)
         .await
@@ -424,9 +441,22 @@ pub async fn compute_segment_coverage(
         })?;
     validate_parquet_index(&path, metadata.parquet_schema(), index)
         .map_err(|source| SegmentCoverageError::OrderedIndexColumn { source })?;
-    drop(file);
-
     let mask = ProjectionMask::columns(metadata.parquet_schema(), [index.column.as_str()]);
+    if let Some(selection) = selection {
+        let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(file, metadata)
+            .with_projection(mask);
+        let reader = with_visible_rows(builder, Some(selection))
+            .and_then(|builder| builder.build())
+            .map_err(|source| SegmentCoverageError::ParquetRead {
+                path: path.clone(),
+                source,
+                backtrace: Backtrace::capture(),
+            })?;
+        return Ok(Coverage::from_treemap(
+            compute_coverage_bitmap_from_stream(reader, &path, index).await?,
+        ));
+    }
+    drop(file);
     let row_groups = metadata.metadata().num_row_groups();
     let (max_tasks, row_groups_per_task) = resolve_rg_settings(row_groups);
     let row_groups = (0..row_groups).collect::<Vec<_>>();

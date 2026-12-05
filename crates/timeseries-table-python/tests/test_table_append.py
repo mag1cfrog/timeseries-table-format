@@ -79,7 +79,10 @@ def test_append_runtime_signature_exposes_keyword_only_options():
         "max_bytes_per_row_group",
         "commit_retries",
         "commit_metadata",
+        "on_existing",
     ]
+    assert parameters["on_existing"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters["on_existing"].default == "reject"
     for name in [
         "compression",
         "max_rows_per_row_group",
@@ -117,6 +120,143 @@ def test_append_record_batch_returns_frozen_report_for_committed_segment(tmp_pat
 
     assert source.column("value").to_pylist() == [1.0, 2.0]
     _assert_default_rows(root)
+
+
+def test_keep_existing_stream_skips_covered_keys_and_appends_the_rest(tmp_path):
+    table, root = _create_table(tmp_path)
+    table.append(_batch(), on_existing="reject")
+    # 11 falls in the stored [10, 20) interval with a different payload.
+    incoming = _batch(11)
+    reader = pa.RecordBatchReader.from_batches(
+        incoming.schema, [incoming.slice(0, 1), incoming]
+    )
+    report = table.append(
+        reader,
+        on_existing="keep_existing",
+        compression="snappy",
+        commit_metadata={"source": "retry"},
+    )
+    assert isinstance(report, ttf.KeepExistingAppendReport)
+    assert report.rows_skipped == 2
+    segment = report.appended_segment
+    assert isinstance(segment, ttf.AppendReport)
+    assert segment.row_count == 1
+    assert segment.committed_version == 3
+    assert segment.compression == "snappy"
+    assert table.history(limit=1)[0].commit_metadata == {"source": "retry"}
+
+    session = ttf.Session()
+    session.register_tstable("series", root)
+    rows = session.sql("SELECT ts, value FROM series ORDER BY ts")
+    assert rows.to_pydict() == {"ts": [0, 10, 21], "value": [1.0, 2.0, 2.0]}
+
+    files_before = _data_and_coverage_files(root)
+    replay = table.append(
+        incoming, on_existing="keep_existing", commit_metadata={"retry": "2"}
+    )
+    assert replay.rows_skipped == 2
+    assert replay.appended_segment is None
+    assert table.version() == 3
+    assert table.history(limit=1)[0].commit_metadata == {"source": "retry"}
+    assert _data_and_coverage_files(root) == files_before
+
+
+@pytest.mark.parametrize(
+    ("start", "expected_rows"),
+    [
+        pytest.param(1, {"ts": [1, 11], "value": [1.0, 2.0]}, id="full-overlap"),
+        pytest.param(
+            11, {"ts": [0, 11, 21], "value": [1.0, 1.0, 2.0]}, id="partial-overlap"
+        ),
+    ],
+)
+def test_keep_new_replaces_rows_in_matching_intervals(tmp_path, start, expected_rows):
+    table, root = _create_table(tmp_path)
+    table.append(_batch())
+    incoming = _batch(start)
+    reader = pa.RecordBatchReader.from_batches(
+        incoming.schema, [incoming.slice(0, 1), incoming.slice(1, 1)]
+    )
+
+    report = table.append(
+        reader,
+        on_existing="keep_new",
+        compression="snappy",
+        commit_metadata={"source": "retry"},
+    )
+
+    assert isinstance(report, ttf.AppendReport)
+    assert report.row_count == 2
+    assert report.committed_version == table.version() == 3
+    assert report.compression == "snappy"
+    assert table.history(limit=1)[0].commit_metadata == {"source": "retry"}
+    session = ttf.Session()
+    session.register_tstable("series", root)
+    assert (
+        session.sql("SELECT ts, value FROM series ORDER BY ts").to_pydict()
+        == expected_rows
+    )
+
+
+def test_fragmented_keep_new_sql_scan_across_row_groups_and_schemas(tmp_path):
+    root = str(tmp_path / "table")
+    table = ttf.TimeSeriesTable.create(
+        table_root=root, index_column="k", index_type="int64", index_granularity=1
+    )
+    keys = range(1025)
+    table.append(pa.table({"k": keys, "value": keys}), max_rows_per_row_group=31)
+    table.add_columns(pa.schema([pa.field("label", pa.string())]))
+    even = keys[::2]
+    table.append(
+        pa.table(
+            {"k": even, "value": [-k for k in even], "label": ["new"] * len(even)}
+        ),
+        on_existing="keep_new",
+        max_rows_per_row_group=31,
+    )
+
+    session = ttf.Session()
+    session.register_tstable("series", root)
+    assert session.sql("SELECT COUNT(*) FROM series").column(0).to_pylist() == [
+        len(keys)
+    ]
+    assert session.sql("SELECT COUNT(label) FROM series").column(0).to_pylist() == [
+        len(even)
+    ]
+    result = session.sql(
+        "SELECT label, value FROM series WHERE k BETWEEN 121 AND 190 ORDER BY k LIMIT 7"
+    )
+    assert result.to_pydict() == {
+        "label": [None, "new", None, "new", None, "new", None],
+        "value": [121, -122, 123, -124, 125, -126, 127],
+    }
+
+    physical_rows = session.sql(
+        "SELECT k, file_row_index() AS pos, input_file_name() AS path FROM series "
+        "WHERE k BETWEEN 121 AND 124 ORDER BY k"
+    ).to_pydict()
+    assert physical_rows["pos"] == [121, 61, 123, 62]
+    old_path, new_path = physical_rows["path"][:2]
+    assert old_path != new_path
+    assert physical_rows["path"] == [old_path, new_path, old_path, new_path]
+    limited = session.sql(
+        "SELECT file_row_index(), input_file_name() FROM series LIMIT 1"
+    )
+    assert limited.num_rows == 1
+    assert limited.column(1)[0].as_py() in (old_path, new_path)
+
+
+@pytest.mark.parametrize("on_existing", ["keep_existing", "keep_new"])
+def test_duplicate_new_key_in_stream_preserves_typed_error(tmp_path, on_existing):
+    table, root = _create_table(tmp_path)
+    batch = _batch()
+    table.append(_batch(20))
+    reader = pa.RecordBatchReader.from_batches(batch.schema, [batch, batch])
+    with pytest.raises(ttf.DuplicateIndexIntervalError) as excinfo:
+        table.append(reader, on_existing=on_existing)
+    assert excinfo.value.example_identity == {"symbol": "A"}
+    assert getattr(excinfo.value, "table_root", None) == root
+    assert table.version() == 2
 
 
 def test_commit_metadata_belongs_to_the_successful_append(tmp_path):
@@ -270,6 +410,8 @@ def test_append_byte_limit_splits_binary_batches_and_round_trips(tmp_path):
         ({"max_bytes_per_row_group": 0}, ValueError),
         ({"max_rows_per_row_group": -1}, ValueError),
         ({"max_bytes_per_row_group": -1}, ValueError),
+        ({"on_existing": "skip_identical"}, ValueError),
+        ({"on_existing": None}, TypeError),
         ({"commit_retries": -1}, OverflowError),
         ({"commit_retries": 2**32}, OverflowError),
         ({"commit_retries": 1.5}, TypeError),
@@ -635,6 +777,40 @@ def test_append_retries_compatible_concurrent_appends_by_default(tmp_path):
     }
 
 
+def test_keep_existing_replay_after_concurrent_overlap(tmp_path):
+    writer, root = _create_table(tmp_path)
+    original = _batch()
+    writer.append(original.slice(0, 1))
+    stale = ttf.TimeSeriesTable.open(root)
+    writer.append(original.slice(1, 1))
+
+    incoming = pa.table(
+        {"ts": [0, 10, 20], "symbol": ["A"] * 3, "value": [9.0, 9.0, 9.0]}
+    )
+    files_before = _data_and_coverage_files(root)
+    with pytest.raises(ttf.IndexIntervalOverlapError) as excinfo:
+        stale.append(incoming.to_reader(), on_existing="keep_existing")
+    assert excinfo.value.conflict_count == 1
+    assert excinfo.value.example_index_interval == "[10, 20)"
+    assert stale.version() == 2
+    reopened = ttf.TimeSeriesTable.open(root)
+    assert reopened.version() == 3
+    assert _data_and_coverage_files(root) == files_before
+    _assert_default_rows(root)
+
+    report = reopened.append(incoming.to_reader(), on_existing="keep_existing")
+    assert report.rows_skipped == 2
+    assert report.appended_segment is not None
+    assert report.appended_segment.row_count == 1
+    assert report.appended_segment.committed_version == 4
+    session = ttf.Session()
+    session.register_tstable("series", root)
+    assert session.sql("SELECT ts, value FROM series ORDER BY ts").to_pydict() == {
+        "ts": [0, 10, 20],
+        "value": [1.0, 2.0, 9.0],
+    }
+
+
 def test_append_zero_retries_preserves_strict_version_checking(tmp_path):
     winner, root = _create_table(tmp_path)
     winner.append(_batch())
@@ -828,3 +1004,169 @@ def test_append_releases_gil_while_consuming_slow_native_stream(tmp_path):
     assert table.version() == 2
     assert baseline > 0
     assert during_append >= max(1, int(baseline * 0.2))
+
+
+def _coverage_path(root, version, action):
+    commit = json.loads((root / "_timeseries_log" / f"{version:010}.json").read_bytes())
+    return root / next(
+        a[action]["coverage_path"] for a in commit["actions"] if action in a
+    )
+
+
+@pytest.mark.parametrize("entity_columns", [[], ["symbol"]])
+@pytest.mark.parametrize("second_key", [2, None], ids=["distinct-keys", "null-index"])
+def test_keep_new_rejects_undercounted_segment(tmp_path, entity_columns, second_key):
+    table = ttf.TimeSeriesTable.create(
+        table_root=str(tmp_path),
+        index_column="ts",
+        index_type="int64",
+        index_granularity=1,
+        entity_columns=entity_columns,
+    )
+    original = pa.table({"ts": [1, second_key], "symbol": ["A", "A"]})
+    table.append(original)
+    path = tmp_path / "_timeseries_log" / "0000000002.json"
+    commit = json.loads(path.read_bytes())
+    segment = next(
+        action["AddSegment"] for action in commit["actions"] if "AddSegment" in action
+    )
+    segment["row_count"] = 1
+    path.write_text(json.dumps(commit))
+
+    table = ttf.TimeSeriesTable.open(str(tmp_path))
+    files = _data_and_coverage_files(tmp_path)
+    with pytest.raises(ttf.TimeseriesTableError, match="row count differ"):
+        table.append(original.slice(0, 1), on_existing="keep_new")
+    assert table.version() == ttf.TimeSeriesTable.open(str(tmp_path)).version() == 2
+    assert _data_and_coverage_files(tmp_path) == files
+    session = ttf.Session()
+    session.register_tstable("prices", str(tmp_path))
+    assert session.sql("SELECT ts FROM prices ORDER BY ts NULLS LAST").column(
+        0
+    ).to_pylist() == [1, second_key]
+
+
+@pytest.mark.parametrize("entity_columns", [[], ["symbol"]])
+def test_keep_new_rejects_swapped_segment_coverage(tmp_path, entity_columns):
+    table = ttf.TimeSeriesTable.create(
+        table_root=str(tmp_path),
+        index_column="ts",
+        index_type="int64",
+        index_granularity=1,
+        entity_columns=entity_columns,
+    )
+    even = pa.table({"ts": [0, 2], "symbol": ["A", "A"]})
+    odd = pa.table({"ts": [1, 3], "symbol": ["A", "A"]})
+    table.append(even)
+    table.append(odd)
+    a = _coverage_path(tmp_path, 2, "AddSegment")
+    b = _coverage_path(tmp_path, 3, "AddSegment")
+    original = a.read_bytes()
+    a.write_bytes(b.read_bytes())
+    b.write_bytes(original)
+    files = _data_and_coverage_files(tmp_path)
+    with pytest.raises(ttf.TimeseriesTableError, match="content ID mismatch"):
+        table.append(even, on_existing="keep_new")
+    assert table.version() == ttf.TimeSeriesTable.open(str(tmp_path)).version() == 3
+    assert _data_and_coverage_files(tmp_path) == files
+    session = ttf.Session()
+    session.register_tstable("prices", str(tmp_path))
+    assert session.sql("SELECT ts FROM prices ORDER BY ts").column(0).to_pylist() == [
+        0,
+        1,
+        2,
+        3,
+    ]
+
+
+@pytest.mark.parametrize("entity_columns", [[], ["symbol"]])
+def test_keep_existing_recovers_from_wrong_snapshot(tmp_path, entity_columns):
+    def create(root):
+        return ttf.TimeSeriesTable.create(
+            table_root=str(root),
+            index_column="ts",
+            index_type="int64",
+            index_granularity=1,
+            entity_columns=entity_columns,
+        )
+
+    root = tmp_path / "prices"
+    table = create(root)
+    table.append(pa.table({"ts": [0], "symbol": ["A"]}))
+    new = pa.table({"ts": [9], "symbol": ["A"]})
+    backup = tmp_path / "backup"
+    create(backup).append(new)
+    _coverage_path(root, 2, "UpdateTableCoverage").write_bytes(
+        _coverage_path(backup, 2, "UpdateTableCoverage").read_bytes()
+    )
+    report = table.append(new, on_existing="keep_existing")
+    assert report.rows_skipped == 0
+    segment = report.appended_segment
+    assert segment is not None and segment.row_count == 1
+    assert table.version() == 3
+    session = ttf.Session()
+    session.register_tstable("prices", str(root))
+    assert session.sql("SELECT ts FROM prices ORDER BY ts").column(0).to_pylist() == [
+        0,
+        9,
+    ]
+
+
+@pytest.mark.parametrize("entity_columns", [[], ["symbol"]])
+@pytest.mark.parametrize("segment_sidecar", ["unrelated", "truncated", "missing"])
+def test_legacy_coverage_without_content_ids_uses_visible_parquet_keys(
+    tmp_path, entity_columns, segment_sidecar
+):
+    table = ttf.TimeSeriesTable.create(
+        table_root=str(tmp_path),
+        index_column="ts",
+        index_type="int64",
+        index_granularity=1,
+        entity_columns=entity_columns,
+    )
+    batch = pa.table({"ts": [0, 1], "symbol": ["A", "A"]})
+    table.append(batch)
+    table.append(batch.slice(0, 1), on_existing="keep_new")
+
+    # Restore legacy paths for both the snapshot and the partially replaced segment.
+    commit_path = tmp_path / "_timeseries_log" / "0000000003.json"
+    commit = json.loads(commit_path.read_bytes())
+    backup = tmp_path / "backup"
+    other = ttf.TimeSeriesTable.create(
+        table_root=str(backup),
+        index_column="ts",
+        index_type="int64",
+        index_granularity=1,
+        entity_columns=entity_columns,
+    )
+    new = pa.table({"ts": [9], "symbol": ["A"]})
+    other.append(new)
+    for action in commit["actions"]:
+        if "UpdateTableCoverage" in action:
+            kind = "UpdateTableCoverage"
+        elif "AddSegment" in action and "deletion_vector" in action["AddSegment"]:
+            kind = "AddSegment"
+        else:
+            continue
+        path = Path(action[kind]["coverage_path"]).with_name("legacy.roar")
+        if kind == "UpdateTableCoverage" or segment_sidecar == "unrelated":
+            (tmp_path / path).write_bytes(_coverage_path(backup, 2, kind).read_bytes())
+        elif segment_sidecar == "truncated":
+            (tmp_path / path).write_bytes(b"x")
+        action[kind]["coverage_path"] = path.as_posix()
+    commit_path.write_text(json.dumps(commit))
+    table = ttf.TimeSeriesTable.open(str(tmp_path))
+    report = table.append(new, on_existing="keep_existing")
+    assert report.rows_skipped == 0
+    segment = report.appended_segment
+    assert segment is not None and segment.row_count == 1
+    # The legacy segment contains physical keys 0 and 1, but only 1 is visible.
+    # Counting both would make the replacements disagree with table coverage.
+    table.append(batch, on_existing="keep_new")
+    session = ttf.Session()
+    session.register_tstable("prices", str(tmp_path))
+    assert session.sql("SELECT ts FROM prices ORDER BY ts").column(0).to_pylist() == [
+        0,
+        1,
+        9,
+    ]
