@@ -1458,6 +1458,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vacuum_preview_and_apply_reject_the_same_invalid_publication_time() -> TestResult {
+        let dir = TempDir::new()?;
+        let location = TableLocation::local(dir.path());
+        let table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
+        table.log.commit_with_expected_version(1, vec![]).await?;
+        table.log.commit_with_expected_version(2, vec![]).await?;
+        let missing = dir.path().join(layout::publication_time_rel_path(2));
+        fs::remove_file(&missing)?;
+        fs::write(
+            dir.path().join(layout::publication_time_rel_path(3)),
+            b"invalid",
+        )?;
+        let orphan = "data/_managed/append/00000000-0000-0000-0000-000000000004.parquet";
+        write_new(location.as_ref(), Path::new(orphan), b"incomplete").await?;
+        mark_expired(&dir.path().join(orphan))?;
+
+        for mode in [VacuumMode::DryRun, VacuumMode::Apply] {
+            assert!(matches!(
+                table.vacuum(expired_cutoff(), mode).await,
+                Err(TableError::Vacuum {
+                    source: VacuumError::Commit {
+                        source: CommitError::InvalidPublicationTime { version: 3, .. }
+                    }
+                })
+            ));
+            assert!(!missing.exists());
+            assert!(!dir.path().join(layout::oldest_retained_rel_path()).exists());
+            assert!(dir.path().join(orphan).exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn vacuum_fails_closed_when_retained_history_is_corrupt() -> TestResult {
         let temp = TempDir::new()?;
         let location = TableLocation::local(temp.path());

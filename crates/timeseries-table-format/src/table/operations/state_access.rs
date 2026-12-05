@@ -84,8 +84,8 @@ impl TimeSeriesTable {
     /// The preview respects the persisted retention boundary and does not expire any versions.
     ///
     /// # Errors
-    /// Returns [`TableError::StateAccess`] if the handle has expired or the retention
-    /// boundary or a required commit cannot be read or decoded.
+    /// Returns [`TableError::StateAccess`] if the handle has expired or a required retention
+    /// boundary, commit, or publication record cannot be read or decoded.
     pub async fn versions_to_retain_since(
         &self,
         cutoff: DateTime<Utc>,

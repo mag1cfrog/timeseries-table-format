@@ -105,9 +105,6 @@ impl<'a> SnapshotRetention<'a> {
         if commit.timestamp >= self.cutoff {
             self.first_retained.get_or_insert(predecessor);
         }
-        if self.first_retained.is_some() && self.unobserved_versions.is_none() {
-            return Ok(());
-        }
         let published = if version > 1 {
             log.publication_time(version).await?
         } else {
