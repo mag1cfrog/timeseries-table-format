@@ -1,8 +1,10 @@
 import gc
 import inspect
 import json
+import os
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pyarrow as pa
@@ -775,6 +777,39 @@ def test_append_retries_compatible_concurrent_appends_by_default(tmp_path):
         "ts": [0, 10, 20, 30, 40, 50],
         "value": [1.0, 2.0, 1.0, 2.0, 1.0, 2.0],
     }
+
+
+def test_keep_existing_reports_conflict_after_vacuum_removes_stale_coverage(tmp_path):
+    writer, root = _create_table(tmp_path)
+    original = _batch()
+    writer.append(original.slice(0, 1))
+    writer.append(original.slice(1, 1))
+    stale = ttf.TimeSeriesTable.open(root)
+    writer.compact()
+    writer.append(_batch(20))
+    # Make expiration independent of the test machine's clock resolution.
+    log = Path(root) / "_timeseries_log"
+    old = "2000-01-01T00:00:00Z"
+    for version in range(1, writer.version() + 1):
+        path = log / f"{version:010}.json"
+        commit = json.loads(path.read_text())
+        commit["timestamp"] = old
+        path.write_text(json.dumps(commit))
+        if version > 1:
+            (log / f"{version:010}.published").write_text(old)
+    for path in _data_and_coverage_files(root):
+        os.utime(path, (0, 0))
+
+    applied = writer.vacuum(datetime(2001, 1, 1, tzinfo=timezone.utc), apply=True)
+    assert applied.oldest_retained_version_after == 5
+    assert applied.deleted_files > 0
+    remaining = _data_and_coverage_files(root)
+    with pytest.raises(ttf.ConflictError) as excinfo:
+        stale.append(original, on_existing="keep_existing")
+    assert (excinfo.value.expected, excinfo.value.found) == (3, 5)
+    assert stale.version() == 3
+    assert _data_and_coverage_files(root) == remaining
+    assert writer.append(original, on_existing="keep_existing").rows_skipped == 2
 
 
 def test_keep_existing_replay_after_concurrent_overlap(tmp_path):
