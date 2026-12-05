@@ -110,6 +110,15 @@ pub enum CommitError {
         current: u64,
     },
 
+    /// A recorded publication time could not be decoded.
+    #[snafu(display("Invalid publication time for version {version}: {source}"))]
+    InvalidPublicationTime {
+        /// Version named by the publication record.
+        version: u64,
+        /// Timestamp parsing failure.
+        source: chrono::ParseError,
+    },
+
     /// The persisted retention boundary is outside committed history or malformed.
     #[snafu(display("Invalid OLDEST_RETAINED {contents:?} for committed version {current}"))]
     InvalidRetentionPointer {

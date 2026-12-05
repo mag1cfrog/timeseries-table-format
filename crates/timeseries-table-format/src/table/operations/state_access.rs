@@ -73,7 +73,7 @@ impl TimeSeriesTable {
 
     /// Preview the contiguous range of versions to retain for an inclusive UTC cutoff.
     ///
-    /// A version stays in the range until its successor's commit timestamp is strictly
+    /// A version stays in the range until its successor's observed publication time is strictly
     /// before the cutoff. The first commit at or after the cutoff therefore protects
     /// its predecessor and every later version, even if a writer's clock goes backwards.
     /// The range ends at this handle's version. An expired handle returns a snapshot-expired error.
@@ -90,18 +90,23 @@ impl TimeSeriesTable {
     ) -> Result<RangeInclusive<u64>, TableError> {
         let latest = self.state.version;
         let retained = self.ensure_snapshot_retained().await?;
-        for version in 1..=latest {
-            let commit = self
-                .log
-                .load_commit(version)
-                .await
-                .map_err(TableStateAccessError::from)
-                .context(crate::table::error::StateAccessSnafu)?;
-            if let Some(oldest) = commit.retained_predecessor(cutoff) {
-                return Ok(oldest.max(retained)..=latest);
+        let result: Result<_, CommitError> = async {
+            for version in 1..=latest {
+                let commit = self.log.load_commit(version).await?;
+                if let Some(first) = self
+                    .log
+                    .retained_predecessor(&commit, latest, cutoff)
+                    .await?
+                {
+                    return Ok(first.max(retained)..=latest);
+                }
             }
+            Ok(latest..=latest)
         }
-        Ok(latest..=latest)
+        .await;
+        result
+            .map_err(TableStateAccessError::from)
+            .context(crate::table::error::StateAccessSnafu)
     }
 
     /// Return published versions in this handle's snapshot, newest first.

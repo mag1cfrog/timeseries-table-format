@@ -155,7 +155,8 @@ async fn addition_is_one_metadata_commit_and_composes_with_append_scan_and_optim
             assert_eq!(after.get(path), Some(bytes), "changed {path:?}");
         }
     }
-    assert_eq!(after.len(), objects.len() + 1);
+    assert!(after.contains_key(&layout::publication_time_rel_path(version)));
+    assert_eq!(after.len(), objects.len() + 2);
     let commit = table.log.load_commit(version).await?;
     assert_eq!(commit.actions, vec![LogAction::UpdateTableMeta(expected)]);
     assert_eq!(

@@ -54,6 +54,12 @@ pub(crate) fn set_commit_timestamp(
     let path = root.join(crate::storage::layout::commit_rel_path(version));
     let mut commit: crate::transaction_log::Commit =
         serde_json::from_slice(&std::fs::read(&path)?)?;
+    if version > 1 {
+        std::fs::write(
+            root.join(crate::storage::layout::publication_time_rel_path(version)),
+            timestamp.to_rfc3339(),
+        )?;
+    }
     commit.timestamp = timestamp;
     std::fs::write(path, serde_json::to_vec(&commit)?)?;
     Ok(())

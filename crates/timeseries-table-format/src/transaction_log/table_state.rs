@@ -94,7 +94,7 @@ impl TransactionLogStore {
     /// checkpoint or missing subsequent commit is reported as an error.
     pub async fn rebuild_table_state(&self) -> Result<TableState, CommitError> {
         let (checkpoint, current) = self.load_checkpoint_for_replay().await?;
-        self.replay_commits(checkpoint, current, |_, _, _| {})
+        self.replay_commits(checkpoint, current, None, |_, _, _, _| {})
             .await
             .map(|(state, _)| state)
     }
@@ -104,23 +104,32 @@ impl TransactionLogStore {
     /// unknown action so checkpoint writers can reject an incomplete snapshot.
     pub(crate) async fn replay_full_history<F>(
         &self,
-        observe: F,
+        mut observe: F,
     ) -> Result<(TableState, Option<u64>), CommitError>
     where
         F: FnMut(&Commit, &HashMap<String, SegmentMeta>, Option<&TableCoveragePointer>),
     {
         let current = self.load_current_version().await?;
-        self.replay_commits(None, current, observe).await
+        self.replay_commits(None, current, None, |commit, segments, coverage, _| {
+            observe(commit, segments, coverage)
+        })
+        .await
     }
 
-    async fn replay_commits<F>(
+    pub(crate) async fn replay_commits<F>(
         &self,
         checkpoint: Option<TableState>,
         current_version: u64,
+        retention_cutoff: Option<chrono::DateTime<chrono::Utc>>,
         mut observe: F,
     ) -> Result<(TableState, Option<u64>), CommitError>
     where
-        F: FnMut(&Commit, &HashMap<String, SegmentMeta>, Option<&TableCoveragePointer>),
+        F: FnMut(
+            &Commit,
+            &HashMap<String, SegmentMeta>,
+            Option<&TableCoveragePointer>,
+            Option<u64>,
+        ),
     {
         #[cfg(feature = "test-counters")]
         REBUILD_TABLE_STATE_COUNT.with(|c| c.set(c.get() + 1));
@@ -143,13 +152,21 @@ impl TransactionLogStore {
         };
         let mut persisted_segment_layouts = Vec::new();
         let mut first_unknown_action_version = None;
+        let mut first_retained = None;
         for v in (base_version + 1)..=current_version {
             let (commit, has_unknown_action) = self.load_commit_with_unknown_action_flag(v).await?;
             if has_unknown_action {
                 first_unknown_action_version.get_or_insert(v);
             }
 
-            observe(&commit, &segments, table_coverage.as_ref());
+            if let Some(cutoff) = retention_cutoff
+                && first_retained.is_none()
+            {
+                first_retained = self
+                    .retained_predecessor(&commit, current_version, cutoff)
+                    .await?;
+            }
+            observe(&commit, &segments, table_coverage.as_ref(), first_retained);
             let mut commit_has_subsecond_coverage = false;
             for action in commit.actions {
                 match action {

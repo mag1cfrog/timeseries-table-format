@@ -404,33 +404,35 @@ async fn retained_paths(
     published_oldest: u64,
 ) -> Result<(RangeInclusive<u64>, HashMap<String, u64>), VacuumError> {
     let mut paths = HashMap::new();
-    let mut oldest = None;
+    let latest = table.log.load_current_version().await?;
+    let mut first_in_window = None;
     let (state, unknown_action) = table
         .log
-        .replay_full_history(|commit, segments, coverage| {
-            if oldest.is_none() {
-                oldest = commit
-                    .retained_predecessor(cutoff)
-                    .map(|version| version.max(published_oldest));
-            }
-            let Some(first) = oldest.filter(|&v| v < commit.version) else {
-                return;
-            };
-            if first == commit.version - 1 {
-                retain_snapshot_paths(
-                    &mut paths,
-                    segments.values(),
-                    coverage.map(|pointer| pointer.coverage_path.as_str()),
-                    first,
-                );
-            }
-            retain_published_additions(&mut paths, commit);
-        })
+        .replay_commits(
+            None,
+            latest,
+            Some(cutoff),
+            |commit, segments, coverage, first| {
+                first_in_window = first.map(|v| v.max(published_oldest));
+                let Some(oldest) = first_in_window.filter(|&v| v < commit.version) else {
+                    return;
+                };
+                if oldest == commit.version - 1 {
+                    retain_snapshot_paths(
+                        &mut paths,
+                        segments.values(),
+                        coverage.map(|pointer| pointer.coverage_path.as_str()),
+                        oldest,
+                    );
+                }
+                retain_published_additions(&mut paths, commit);
+            },
+        )
         .await?;
     if let Some(version) = unknown_action {
         return Err(VacuumError::UnknownAction { version });
     }
-    let oldest = oldest.unwrap_or(state.version);
+    let oldest = first_in_window.unwrap_or(state.version);
     if oldest == state.version {
         retain_snapshot_paths(
             &mut paths,
@@ -656,6 +658,11 @@ impl TimeSeriesTable {
             }
             let oldest = self.log.load_oldest_retained_version().await?;
             let (versions, retained) = retained_paths(self, older_than, oldest).await?;
+            if mode == VacuumMode::Apply {
+                self.log
+                    .record_missing_publication_time(*versions.end())
+                    .await?;
+            }
             let mut files =
                 storage::list_files(self.location().as_ref(), Path::new("data")).await?;
             files.extend(
@@ -1261,6 +1268,83 @@ mod tests {
             ));
             assert!(dir.path().join(orphan).is_file());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apply_recovers_missing_publication_time_after_current_advances() -> TestResult {
+        let dir = TempDir::new()?;
+        let table =
+            TimeSeriesTable::create(TableLocation::local(dir.path()), make_basic_table_meta())
+                .await?;
+        // An old writer or a process stopped immediately after publishing CURRENT leaves no time.
+        let path = dir.path().join(layout::publication_time_rel_path(2));
+        storage::inject_atomic_write_failure(path.clone());
+        assert_eq!(table.log.commit_with_expected_version(1, vec![]).await?, 2);
+        let cutoff = Utc::now();
+        let preview = table.vacuum(cutoff, VacuumMode::DryRun).await?;
+        assert_eq!(preview.oldest_retained_version_after, 1);
+        assert!(!path.exists());
+        let applied = table.vacuum(cutoff, VacuumMode::Apply).await?;
+        assert_eq!(applied.oldest_retained_version_after, 1);
+        let observed: DateTime<Utc> = fs::read_to_string(path)?.parse()?;
+        assert!(observed >= cutoff);
+        assert_eq!(
+            table
+                .vacuum(observed, VacuumMode::DryRun)
+                .await?
+                .oldest_retained_version_after,
+            1
+        );
+        assert_eq!(
+            table
+                .vacuum(Utc::now(), VacuumMode::Apply)
+                .await?
+                .oldest_retained_version_after,
+            2
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retain_files_until_replacement_is_published() -> TestResult {
+        let tmp = TempDir::new()?;
+        let location = TableLocation::local(tmp.path());
+        let table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
+        let previous = "_coverage/table/previous.roar";
+        let next = "_coverage/table/next.roar";
+        let action = |path: &str| LogAction::UpdateTableCoverage {
+            index_kind: table.index_spec().kind.clone(),
+            coverage_path: path.into(),
+        };
+        for path in [previous, next] {
+            write_new(location.as_ref(), Path::new(path), b"coverage").await?;
+            mark_expired(&tmp.path().join(path))?;
+        }
+        table
+            .log
+            .commit_with_expected_version(1, vec![action(previous)])
+            .await?;
+        let mut pause =
+            storage::pause_atomic_write_before_rename(tmp.path().join(layout::current_rel_path()));
+        let mut writer = Box::pin(
+            table
+                .log
+                .commit_with_expected_version(2, vec![action(next)]),
+        );
+        tokio::select! {
+            () = pause.wait_until_paused() => {},
+            r = &mut writer => panic!("did not reach pause {r:?}"),
+        }
+        assert_eq!(table.current_version().await?, 2);
+        let cutoff = Utc::now();
+        pause.release();
+        writer.await?;
+        let preview = table.vacuum(cutoff, VacuumMode::DryRun).await?;
+        assert_eq!(
+            artifact(&preview, previous).disposition,
+            VacuumArtifactDisposition::Retained
+        );
         Ok(())
     }
 

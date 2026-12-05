@@ -67,13 +67,6 @@ pub struct Commit {
     pub actions: Vec<LogAction>,
 }
 
-impl Commit {
-    /// A commit in the window protects the snapshot it superseded.
-    pub(crate) fn retained_predecessor(&self, cutoff: DateTime<Utc>) -> Option<u64> {
-        (self.timestamp >= cutoff).then(|| self.version.saturating_sub(1).max(1))
-    }
-}
-
 /// Provenance of one published version, without its segment and coverage actions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommitHistoryEntry {

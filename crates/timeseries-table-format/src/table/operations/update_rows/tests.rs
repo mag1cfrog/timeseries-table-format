@@ -691,6 +691,8 @@ async fn every_intervening_mutation_conflicts_and_cleans_the_update_attempt() ->
                     == layout::commit_rel_path(concurrent.state.version)
                         .to_string_lossy()
                         .replace('\\', "/")
+                    || path.strip_prefix(dir.path())?
+                        == layout::publication_time_rel_path(concurrent.state.version)
                     || concurrent
                         .state
                         .segments

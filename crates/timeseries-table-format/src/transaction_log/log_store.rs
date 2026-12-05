@@ -15,7 +15,7 @@ use crate::metadata::protocol::RawTableProtocolRequirements;
 use crate::storage::{self, StorageError, TableLocation};
 use crate::transaction_log::actions::{Commit, LogAction};
 use crate::transaction_log::*;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use snafu::Backtrace;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -232,6 +232,76 @@ impl TransactionLogStore {
         Ok((commit, unknown_actions))
     }
 
+    async fn publication_time(&self, version: u64) -> Result<Option<DateTime<Utc>>, CommitError> {
+        let path = storage::layout::publication_time_rel_path(version);
+        match storage::read_bounded_string(self.location.as_ref(), &path, 64).await {
+            Ok(text) => text
+                .trim()
+                .parse()
+                .map(Some)
+                .map_err(|source| CommitError::InvalidPublicationTime { version, source }),
+            Err(StorageError::NotFound { .. }) => Ok(None),
+            Err(source) => Err(CommitError::Storage { source }),
+        }
+    }
+
+    async fn record_publication_time(
+        &self,
+        version: u64,
+        lock: &storage::PublicationLock,
+    ) -> Result<(), StorageError> {
+        storage::write_atomic_with_publication(
+            self.location.as_ref(),
+            &storage::layout::publication_time_rel_path(version),
+            Utc::now().to_rfc3339().as_bytes(),
+            Some(lock),
+            || {},
+        )
+        .await
+    }
+
+    /// An interrupted or older writer may have published CURRENT without recording the time.
+    /// Observing it now starts a conservative window, even if the table stays idle.
+    pub(crate) async fn record_missing_publication_time(
+        &self,
+        version: u64,
+    ) -> Result<(), CommitError> {
+        if version > 1 && self.publication_time(version).await?.is_none() {
+            let lock = self.acquire_commit_lock().await?;
+            if self.load_current_version().await? == version
+                && self.publication_time(version).await?.is_none()
+            {
+                self.record_publication_time(version, &lock)
+                    .await
+                    .map_err(|source| CommitError::Storage { source })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn retained_predecessor(
+        &self,
+        commit: &Commit,
+        latest: u64,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Option<u64>, CommitError> {
+        if commit.timestamp >= cutoff {
+            return Ok(Some(commit.version.saturating_sub(1).max(1)));
+        }
+        if commit.version == 1 {
+            return Ok(None);
+        }
+        let published_by = match self.publication_time(commit.version).await? {
+            Some(time) => time,
+            // Older writers observed CURRENT before constructing the next commit.
+            None if commit.version < latest => {
+                self.load_commit(commit.version + 1).await?.timestamp
+            }
+            None => return Ok(Some(commit.version - 1)),
+        };
+        Ok((published_by >= cutoff).then_some(commit.version - 1))
+    }
+
     pub(crate) async fn load_oldest_retained_version(&self) -> Result<u64, CommitError> {
         let path = storage::layout::oldest_retained_rel_path();
         let location = self.location.as_ref();
@@ -438,6 +508,13 @@ impl TransactionLogStore {
         // No live cooperating writer can own this log while we hold the lock.
         // Do not adopt its contents: CURRENT alone determines committed state.
         let commit_rel = Self::commit_rel_path(version);
+        // A restored log may contain a time belonging to an unpublished version.
+        storage::remove_file_if_exists(
+            self.location.as_ref(),
+            &storage::layout::publication_time_rel_path(version),
+        )
+        .await
+        .map_err(|source| CommitError::Storage { source })?;
         let cleanup =
             match storage::regular_file_metadata(self.location.as_ref(), &commit_rel).await {
                 Ok(_) => storage::remove_file(self.location.as_ref(), &commit_rel).await,
@@ -527,6 +604,12 @@ impl TransactionLogStore {
             return Err(error);
         }
 
+        if version > 1
+            && let Err(error) = self.record_publication_time(version, &commit_lock).await
+        {
+            // CURRENT is durable. A missing time only extends retention until vacuum observes it.
+            tracing::warn!(version, %error, "Could not record commit publication time");
+        }
         span.record("committed_version", version);
         span.record("outcome", "succeeded");
         Ok(version)
