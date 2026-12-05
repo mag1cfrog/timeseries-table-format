@@ -270,7 +270,7 @@ to check which filenames are eligible or where to keep your own append sources.
 
 Compare `oldest_retained_version_before` and `oldest_retained_version_after` to see which
 snapshots expire. For example, a change from 5 to 8 expires versions 5, 6, and 7.
-Dry-run shows the proposed change. Apply shows the actual change, even when it deletes zero files.
+Dry-run shows the proposed change. A successful apply reports the actual change, even when it deletes zero files.
 
 The report includes file counts, byte counts, and one line per file. Artifact paths are quoted and
 escaped. The reason values are:
@@ -288,6 +288,23 @@ If apply mode stops on a deletion error, the CLI prints a partial report before 
 Files marked `deleted` were completed before the failure. Files still marked `removable` were not
 deleted and can be retried. `already_absent` means vacuum found a candidate missing before
 deletion; its last observed size is counted in `already_absent_bytes`, not `deleted_bytes`.
+
+If apply publishes `OLDEST_RETAINED` and then fails to sync the log directory, the CLI exits
+before printing a report or deleting files. Earlier snapshots may already be unavailable.
+Run a dry-run with the original cutoff and read `oldest_retained_version_before` to see the
+current boundary. Once storage is healthy, retry apply with the same cutoff.
+
+```bash
+# Use the timestamp from the original --older-than argument or the saved preview.
+cutoff=2026-08-01T00:00:00Z
+tstable vacuum --table ./data/my_table --older-than "$cutoff"
+tstable vacuum --table ./data/my_table --older-than "$cutoff" --apply
+```
+
+If the failed apply used a rolling window and you did not save its exact cutoff, run a fresh
+dry-run with the same window. Its later cutoff may expire more snapshots. Check
+`oldest_retained_version_after` and the removable files, then use that preview's `older_than`
+value for the retry.
 
 ---
 
