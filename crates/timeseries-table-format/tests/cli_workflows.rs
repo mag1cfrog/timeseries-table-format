@@ -1964,6 +1964,50 @@ async fn sigint_stops_shell_builtin_with_blocked_output()
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn shell_saves_new_history_under_restrictive_umasks() -> StdResult<(), Box<dyn std::error::Error>> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let tmp = TempDir::new()?;
+    let table = create_table_with_segment(&tmp, "trades")?;
+    for mask in ["0277", "0477"] {
+        let history = tmp.path().join(format!("history-{mask}"));
+        let run = |input: &str| {
+            assert_cmd::Command::new("sh")
+                .args([
+                    "-c",
+                    "umask \"$1\"; shift; exec \"$@\"",
+                    "sh",
+                    mask,
+                    cli_bin(),
+                    "shell",
+                    "--table",
+                ])
+                .arg(&table)
+                .arg("--history")
+                .arg(&history)
+                .env("TERM", "dumb")
+                .write_stdin(input)
+                .timeout(std::time::Duration::from_secs(10))
+                .output()
+        };
+        let first = run("help\nexit\n")?;
+        assert_cli_success(&first);
+        let stderr = String::from_utf8_lossy(&first.stderr);
+        assert!(!stderr.contains("failed to save history"), "{stderr}");
+        assert_eq!(fs::metadata(&history)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&history)?, "#V2\nhelp\nexit\n");
+
+        assert_cli_success(&run("alias next\nexit\n")?);
+        assert_eq!(
+            fs::read_to_string(&history)?,
+            "#V2\nhelp\nexit\nalias next\nexit\n"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sigint_stops_shell_while_the_history_file_is_locked()

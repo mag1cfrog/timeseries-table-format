@@ -1146,14 +1146,28 @@ fn append_session_history(
     }
     // Rustyline's append falls back to truncate-before-lock for a missing
     // file or a full buffer of new entries. Keep both paths non-destructive.
-    let mut options = std::fs::File::options();
-    options.write(true).create(true).truncate(false);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    if !path.try_exists()? {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Publish with owner read/write access already set, even under a restrictive umask.
+        // Concurrent first-time savers must append to the same file.
+        let new_history = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        new_history
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        match new_history.persist_noclobber(path) {
+            Ok(_) => (),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.error.into()),
+        }
     }
-    options.open(path)?;
+    #[cfg(not(unix))]
+    std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
     if added < rustyline::Config::default().max_history_size() {
         return rl.append_history(path);
     }
