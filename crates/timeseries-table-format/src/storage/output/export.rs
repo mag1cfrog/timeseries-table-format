@@ -1,6 +1,8 @@
 //! Recoverable staging for CLI exports to a local file.
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 #[cfg(unix)]
 use unix::ExportDirectory;
 
@@ -167,6 +169,11 @@ impl ExportDirectory {
     fn still_names(&self, name: &OsStr, _file: &File) -> io::Result<bool> {
         self.0.join(name).try_exists()
     }
+    #[cfg(windows)]
+    fn reclaim(&self, name: &OsStr) -> io::Result<()> {
+        windows::reclaim(&self.0.join(name))
+    }
+    #[cfg(not(windows))]
     fn reclaim(&self, name: &OsStr) -> io::Result<()> {
         let path = self.0.join(name);
         if !std::fs::symlink_metadata(&path)?.is_file() {
