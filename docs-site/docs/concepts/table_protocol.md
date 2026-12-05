@@ -57,8 +57,17 @@ before preparing its input or creating artifacts.
 The first `keep_new` append that replaces some of a segment's visible rows adds
 `deletion_vectors` to both required feature sets in the same protocol-7 commit.
 The transaction log records a deletion-vector sidecar in the descriptor for that
-Parquet file. The sidecar's bitmap identifies physical row positions to hide.
-The coverage bitmap continues to identify occupied index intervals.
+Parquet file. Its bitmap contains every row position hidden in that file for
+this snapshot. Positions start at zero and count across all row groups in the
+original file. The coverage bitmap continues to identify occupied index intervals.
+
+The deletion vector's `physical_row_count` counts all rows in the original
+file. The segment's `row_count` counts visible rows and equals
+`physical_row_count` minus the number of positions in the deletion bitmap.
+For example, suppose a file has five rows. One commit replaces the row at
+position 1, then another replaces the row at position 3. The second snapshot's
+bitmap contains `{1, 3}`. For that segment, `physical_row_count` is still 5
+and `row_count` is 3.
 
 Replacing an entire segment removes it from the new snapshot without activating
 this feature. A client that lacks reader support for `deletion_vectors` cannot
