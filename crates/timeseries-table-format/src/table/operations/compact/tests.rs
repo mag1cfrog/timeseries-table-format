@@ -179,8 +179,7 @@ async fn retention_gives_old_compaction_inputs_the_full_window_after_replacement
 }
 
 #[tokio::test]
-async fn vacuum_dry_run_lists_compaction_inputs_only_after_their_last_snapshot_expires()
--> TestResult {
+async fn vacuum_reclaims_compaction_inputs_only_after_their_last_snapshot_expires() -> TestResult {
     use crate::table::{VacuumArtifactDisposition, VacuumArtifactReason, VacuumMode};
     use std::collections::BTreeSet;
 
@@ -249,6 +248,10 @@ async fn vacuum_dry_run_lists_compaction_inputs_only_after_their_last_snapshot_e
             assert!(dir.path().join(&file.path).is_file());
         }
     }
+    let boundary = before.vacuum(replaced, VacuumMode::Apply).await?;
+    assert_eq!(boundary.deleted_files, 3); // Only superseded table coverage snapshots.
+    let expected_rows = rows(&before).await?;
+    assert_eq!(rows(&table).await?, expected_rows);
     // Recent physical writes still get the file-age window after snapshot references expire.
     let touched = before.state().segments.keys().next().unwrap();
     let later_cutoff = replaced + chrono::Duration::seconds(1);
@@ -264,14 +267,26 @@ async fn vacuum_dry_run_lists_compaction_inputs_only_after_their_last_snapshot_e
         .unwrap();
     assert_eq!(recent.disposition, VacuumArtifactDisposition::Retained);
     assert_eq!(recent.reason, VacuumArtifactReason::WithinRetention);
-    let applied = table
-        .vacuum(
-            replaced + chrono::Duration::nanoseconds(1),
-            VacuumMode::Apply,
-        )
-        .await?;
-    assert_eq!(applied.deleted_files, 0);
-    assert_eq!(rows(&before).await?, rows(&table).await?);
+    let applied = before.vacuum(later_cutoff, VacuumMode::Apply).await?;
+    assert_eq!(applied.deleted_files, 7);
+    assert_eq!(applied.deleted_bytes, report.removable_bytes);
+    for file in &report.artifacts {
+        assert_eq!(
+            dir.path().join(&file.path).is_file(),
+            file.disposition != VacuumArtifactDisposition::Removable,
+            "{}",
+            file.path
+        );
+    }
+    let reopened = TimeSeriesTable::open(table.location().clone()).await?;
+    assert_eq!(rows(&reopened).await?, expected_rows);
+    assert_eq!(
+        reopened
+            .vacuum(later_cutoff, VacuumMode::Apply)
+            .await?
+            .deleted_files,
+        0
+    );
     Ok(())
 }
 

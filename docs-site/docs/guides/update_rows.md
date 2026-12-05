@@ -85,8 +85,8 @@ values, Parquet pages, and metadata prevent a hard process-memory guarantee. The
 measures the completed Rust operation on a 262,144-row workload with about 1 GiB of selected values.
 The Python adapter uses that operation without collecting the input in Python.
 
-Existing retained history protects replaced files and sidecars. A vacuum age cutoff does not
-expire those snapshots or guarantee that their files will be reclaimed. This API does not add
+Vacuum can reclaim replaced files and sidecars once their last snapshot falls outside the
+retention window. Allow enough time for scans using older snapshots to finish. This API does not add
 time-travel queries, row insertion/deletion, merge/upsert, or automatic recomputation.
 
 Value updates preserve schema and coverage. Newly planned SQL queries through an existing

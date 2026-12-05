@@ -240,18 +240,17 @@ read their original files.
       members: true
       show_source: false
 
-## Vacuum expired orphan files
+## Vacuum files outside the retention window
 
 An interrupted append can leave an incomplete Parquet file under `data/_managed/append/` without
 adding it to the transaction log. An interrupted entity rewrite can leave files under
 `data/_staged/entity-rewrite/`. `TimeSeriesTable.vacuum(older_than, *, apply=False)` finds expired
-files in these reserved directories. The default dry-run protects the snapshot immediately before
+files in these reserved directories. Vacuum protects the snapshot immediately before
 the first commit at or after the cutoff and all later snapshots. If all commits are older, it
 protects the latest snapshot. A replaced Parquet file or coverage sidecar can appear as
 `removable` once its last snapshot falls outside this range.
 
-Choose a timezone-aware cutoff older than the longest writer operation you expect, then inspect
-the plan:
+Preview the candidates with a timezone-aware cutoff:
 
 ```python
 from datetime import datetime, timedelta, timezone
@@ -264,8 +263,7 @@ for artifact in plan.artifacts:
         print(artifact.path, artifact.size_bytes, artifact.reason)
 ```
 
-To delete expired orphan files, use `apply=True`. Apply protects every file referenced in the full
-commit history, including compaction inputs listed in the preview.
+Use `apply=True` to delete eligible files, including compaction inputs outside the window.
 
 ```python
 report = table.vacuum(cutoff, apply=True)
@@ -273,9 +271,10 @@ print(report.deleted_files, report.deleted_bytes)
 ```
 
 The cutoff is exclusive. Files modified at or after it are retained, and a future cutoff raises
-`ValueError`. Both modes retain unrecognized files. Apply rechecks each candidate's size and modification time before deletion and
-retains it if either value differs from planning. This check is best effort, not atomic with
-deletion, so leave enough retention time for active writers to finish.
+`ValueError`. Both modes retain unrecognized files. Apply holds the table commit lock while checking
+for newly published references and deleting candidates. It keeps files whose size or modification
+time changed during planning. Choose a window long enough for active readers and writers to finish.
+A handle or scan that still uses an older snapshot can lose access to its files after vacuum.
 
 Parquet files elsewhere under `data/` are not vacuum candidates. This includes append source files
 inside the table root.

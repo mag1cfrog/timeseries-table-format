@@ -868,12 +868,16 @@ async fn vacuum_retains_historical_sources_and_sidecars_after_updates() -> TestR
             version,
         )
         .await?;
-    let before = files(dir.path())?;
-    let report = table
-        .vacuum(chrono::Utc::now(), crate::VacuumMode::Apply)
-        .await?;
-    assert_eq!(report.deleted_files, 0);
-    assert_eq!(files(dir.path())?, before);
+    let replaced = table.log.load_commit(table.state.version).await?.timestamp;
+    table.vacuum(replaced, crate::VacuumMode::Apply).await?;
+    for segment in old.state.segments.values() {
+        assert!(dir.path().join(&segment.path).is_file());
+        assert!(
+            dir.path()
+                .join(segment.coverage_path.as_ref().unwrap())
+                .is_file()
+        );
+    }
     assert_eq!(values(&old, "value").await?[&(0, "A".into())], Some(0));
     assert_eq!(values(&table, "value").await?[&(0, "A".into())], Some(90));
     Ok(())

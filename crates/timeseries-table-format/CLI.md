@@ -224,7 +224,7 @@ committing it to the transaction log. An interrupted entity rewrite can do the s
 `data/_staged/entity-rewrite/`. Vacuum finds expired files in these reserved directories, along
 with unreferenced coverage artifacts. It is a dry-run unless you pass `--apply`.
 
-Start by choosing a cutoff older than the longest writer operation you expect:
+Choose a cutoff that covers your longest active reader or writer, then preview the candidates:
 
 ```bash
 tstable vacuum \
@@ -232,7 +232,7 @@ tstable vacuum \
   --older-than 2026-08-01T00:00:00Z
 ```
 
-To delete eligible orphan files, run the same command with `--apply`:
+To delete eligible files, run the same command with `--apply`:
 
 ```bash
 tstable vacuum \
@@ -245,17 +245,17 @@ tstable vacuum \
 |------|----------|-------------|
 | `--table` | Yes | Path to an existing table |
 | `--older-than` | Yes | Exclusive RFC3339 cutoff; must not be in the future |
-| `--apply` | | Delete eligible orphan files. Omit for a dry-run. |
+| `--apply` | | Delete eligible files. Omit for a dry-run. |
 
-Dry-run keeps the snapshot immediately before the first commit at or after the cutoff and all
+Vacuum keeps the snapshot immediately before the first commit at or after the cutoff and all
 later snapshots. If every commit is older, it keeps the latest snapshot. A replaced file can
 appear as `removable` once all snapshots that use it fall outside this range.
 
 Both modes keep files modified at or after the cutoff and files outside the reserved path shapes.
-Apply also keeps every file referenced in the full commit history, including old compaction inputs. It
-rechecks each candidate's size and modification time before deletion and retains it if either value
-differs from planning. This check is best effort, not atomic with deletion, so leave enough
-retention time for the longest expected write to finish.
+Apply takes the commit lock and rechecks retained references if the table advanced during planning.
+It checks each candidate's size and modification time before deleting it. Choose a window
+long enough for active readers and writers to finish. Once vacuum removes a file, a scan
+using an older snapshot can fail even though the commit is still listed in history.
 
 Parquet files elsewhere under `data/` are not vacuum candidates. This includes source files passed
 to `append`, even when the source is inside the table root.

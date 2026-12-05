@@ -193,7 +193,7 @@ enum Command {
         #[arg(long, value_name = "RFC3339")]
         older_than: DateTime<FixedOffset>,
 
-        /// Delete orphan files, preserving all historical references. Omit for a retention preview.
+        /// Delete eligible files outside the retention window. Omit for a dry-run.
         #[arg(long, default_value_t = false)]
         apply: bool,
     },

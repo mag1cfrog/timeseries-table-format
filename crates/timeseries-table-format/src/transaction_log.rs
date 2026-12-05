@@ -146,8 +146,8 @@ pub enum CommitError {
         backtrace: Backtrace,
     },
 
-    /// Another local writer owns the commit and recovery critical section.
-    #[snafu(display("Another writer is publishing a commit at {path}"))]
+    /// A writer or vacuum operation holds the table commit lock.
+    #[snafu(display("The table commit lock is busy at {path}"))]
     CommitInProgress {
         /// Table-relative path of the persistent commit lock.
         path: String,

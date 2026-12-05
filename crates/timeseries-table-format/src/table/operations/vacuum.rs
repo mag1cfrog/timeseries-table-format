@@ -67,7 +67,7 @@ impl VacuumArtifactDisposition {
 pub enum VacuumArtifactReason {
     /// A retained commit references this path.
     ReferencedByCommit {
-        /// First retained snapshot using the path in dry-run, or first log reference in apply.
+        /// First retained snapshot that uses the path.
         version: u64,
     },
     /// The file modification time is at or after the required cutoff.
@@ -240,7 +240,7 @@ pub enum VacuumError {
     },
 
     /// An unrecognized action may refer to files outside the known snapshot state.
-    #[snafu(display("Cannot preview snapshot retention: unknown action in version {version}"))]
+    #[snafu(display("Cannot determine snapshot retention: unknown action in version {version}"))]
     UnknownAction {
         /// First commit containing an unrecognized action.
         version: u64,
@@ -392,61 +392,41 @@ fn retain_published_additions(paths: &mut HashMap<String, u64>, commit: &Commit)
 
 async fn retained_paths(
     table: &TimeSeriesTable,
-    snapshot_cutoff: Option<DateTime<Utc>>,
+    cutoff: DateTime<Utc>,
 ) -> Result<(u64, HashMap<String, u64>), VacuumError> {
     let mut paths = HashMap::new();
     let mut in_window = false;
     let (state, unknown_action) = table
         .log
         .replay_full_history(|commit, segments, coverage| {
-            if let Some(cutoff) = snapshot_cutoff {
-                if !in_window {
-                    let Some(oldest) = commit.retained_predecessor(cutoff) else {
-                        return;
-                    };
-                    retain_snapshot_paths(
-                        &mut paths,
-                        segments.values(),
-                        coverage.map(|pointer| pointer.coverage_path.as_str()),
-                        oldest,
-                    );
-                    in_window = true;
-                }
-                retain_published_additions(&mut paths, commit);
-            } else {
-                for action in &commit.actions {
-                    match action {
-                        LogAction::AddSegment(segment) => {
-                            retain_segment(&mut paths, segment, commit.version)
-                        }
-                        LogAction::RemoveSegment { path }
-                        | LogAction::UpdateTableCoverage {
-                            coverage_path: path,
-                            ..
-                        } => {
-                            paths.entry(path.clone()).or_insert(commit.version);
-                        }
-                        LogAction::UpdateTableMeta(_) => {}
-                    }
-                }
+            if !in_window {
+                let Some(oldest) = commit.retained_predecessor(cutoff) else {
+                    return;
+                };
+                retain_snapshot_paths(
+                    &mut paths,
+                    segments.values(),
+                    coverage.map(|pointer| pointer.coverage_path.as_str()),
+                    oldest,
+                );
+                in_window = true;
             }
+            retain_published_additions(&mut paths, commit);
         })
         .await?;
-    if snapshot_cutoff.is_some() {
-        if let Some(version) = unknown_action {
-            return Err(VacuumError::UnknownAction { version });
-        }
-        if !in_window {
-            retain_snapshot_paths(
-                &mut paths,
-                state.segments.values(),
-                state
-                    .table_coverage
-                    .as_ref()
-                    .map(|pointer| pointer.coverage_path.as_str()),
-                state.version,
-            );
-        }
+    if let Some(version) = unknown_action {
+        return Err(VacuumError::UnknownAction { version });
+    }
+    if !in_window {
+        retain_snapshot_paths(
+            &mut paths,
+            state.segments.values(),
+            state
+                .table_coverage
+                .as_ref()
+                .map(|pointer| pointer.coverage_path.as_str()),
+            state.version,
+        );
     }
     state
         .table_meta
@@ -537,23 +517,84 @@ async fn prepare_candidate_for_delete(
     Ok(true)
 }
 
+async fn apply_vacuum_candidates(
+    table: &TimeSeriesTable,
+    older_than: DateTime<Utc>,
+    planned_version: u64,
+    mut artifacts: Vec<VacuumArtifact>,
+) -> Result<VacuumReport, VacuumError> {
+    // Hold the writer lock from the version check through the last unlink.
+    let _lock = table.log.acquire_commit_lock().await?;
+    let (table_version, updated_paths) =
+        if table.log.load_current_version().await? == planned_version {
+            (planned_version, HashMap::new())
+        } else {
+            retained_paths(table, older_than).await?
+        };
+    let mut delete_failure = None;
+    for artifact in &mut artifacts {
+        if artifact.disposition != VacuumArtifactDisposition::Removable {
+            continue;
+        }
+        if let Some(version) = updated_paths.get(&artifact.path) {
+            artifact.disposition = VacuumArtifactDisposition::Retained;
+            artifact.reason = VacuumArtifactReason::ReferencedByCommit { version: *version };
+            continue;
+        }
+        match prepare_candidate_for_delete(table, artifact).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(source) => {
+                delete_failure = Some((artifact.path.clone(), source));
+                break;
+            }
+        }
+        match storage::remove_file(table.location().as_ref(), Path::new(&artifact.path)).await {
+            Ok(()) => {
+                artifact.disposition = VacuumArtifactDisposition::Deleted;
+            }
+            Err(StorageError::NotFound { .. }) => {
+                artifact.disposition = VacuumArtifactDisposition::AlreadyAbsent;
+            }
+            Err(source) => {
+                delete_failure = Some((artifact.path.clone(), source));
+                break;
+            }
+        }
+    }
+    if let Some((path, source)) = delete_failure {
+        return Err(VacuumError::Delete {
+            path,
+            source,
+            partial_report: Box::new(VacuumReport::new(
+                table_version,
+                older_than,
+                VacuumMode::Apply,
+                artifacts,
+            )),
+        });
+    }
+    Ok(VacuumReport::new(
+        table_version,
+        older_than,
+        VacuumMode::Apply,
+        artifacts,
+    ))
+}
+
 impl TimeSeriesTable {
     /// Inspect or delete expired files unreachable from retained table history.
     ///
-    /// Vacuum considers regular files below `data/` and `_coverage/`. It never
-    /// deletes transaction-log files, expires snapshots, or rewrites history.
-    /// `older_than` is required and exclusive: files modified at or after the
-    /// cutoff are retained, and a future cutoff is rejected. Choose a cutoff
-    /// older than the longest expected writer duration so active writers remain
-    /// inside the retention window.
+    /// Both modes protect files live in any retained snapshot, using
+    /// [`Self::versions_to_retain_since`] at the latest published version. They also
+    /// keep files modified at or after `older_than`. A future cutoff is rejected.
+    /// Only managed files under `data/` and `_coverage/` are eligible.
     ///
-    /// Dry-run uses the same cutoff for snapshot retention. It protects files live in
-    /// any version from [`Self::versions_to_retain_since`] at the latest published
-    /// version. Apply still protects references from the full commit history.
-    ///
-    /// Apply rechecks each candidate's size and modification time immediately
-    /// before deletion. The retention cutoff remains the safety boundary because
-    /// that check and deletion are not atomic.
+    /// Apply holds the commit lock through deletion. It rechecks snapshot references
+    /// if CURRENT advanced during planning, and checks each file's size and modification
+    /// time immediately before removal. Choose a cutoff that covers active readers and
+    /// writers: an old handle or scan can still need files from a superseded snapshot.
+    /// Commit history remains available after the data files are gone.
     ///
     /// Apply mode may delete earlier candidates before a later deletion error.
     /// [`VacuumError::Delete`] includes the partial report from that attempt.
@@ -577,8 +618,7 @@ impl TimeSeriesTable {
             if older_than > Utc::now() {
                 return Err(VacuumError::FutureCutoff { older_than });
             }
-            let snapshot_cutoff = (mode == VacuumMode::DryRun).then_some(older_than);
-            let (mut table_version, mut retained) = retained_paths(self, snapshot_cutoff).await?;
+            let (table_version, retained) = retained_paths(self, older_than).await?;
             let mut files =
                 storage::list_files(self.location().as_ref(), Path::new("data")).await?;
             files.extend(
@@ -591,56 +631,13 @@ impl TimeSeriesTable {
                 artifacts.push(classify_artifact(self, file, older_than, &retained).await);
             }
 
-            if mode == VacuumMode::Apply {
-                (table_version, retained) = retained_paths(self, None).await?;
-                let mut delete_failure = None;
-                for artifact in &mut artifacts {
-                    if artifact.disposition != VacuumArtifactDisposition::Removable {
-                        continue;
-                    }
-                    if let Some(version) = retained.get(&artifact.path) {
-                        artifact.disposition = VacuumArtifactDisposition::Retained;
-                        artifact.reason =
-                            VacuumArtifactReason::ReferencedByCommit { version: *version };
-                        continue;
-                    }
-                    match prepare_candidate_for_delete(self, artifact).await {
-                        Ok(true) => {}
-                        Ok(false) => continue,
-                        Err(source) => {
-                            delete_failure = Some((artifact.path.clone(), source));
-                            break;
-                        }
-                    }
-                    match storage::remove_file(self.location().as_ref(), Path::new(&artifact.path))
-                        .await
-                    {
-                        Ok(()) => {
-                            artifact.disposition = VacuumArtifactDisposition::Deleted;
-                        }
-                        Err(StorageError::NotFound { .. }) => {
-                            artifact.disposition = VacuumArtifactDisposition::AlreadyAbsent;
-                        }
-                        Err(source) => {
-                            delete_failure = Some((artifact.path.clone(), source));
-                            break;
-                        }
-                    }
-                }
-                if let Some((path, source)) = delete_failure {
-                    return Err(VacuumError::Delete {
-                        path,
-                        source,
-                        partial_report: Box::new(VacuumReport::new(
-                            table_version,
-                            older_than,
-                            mode,
-                            artifacts,
-                        )),
-                    });
-                }
+            if mode == VacuumMode::Apply
+                && artifacts
+                    .iter()
+                    .any(|file| file.disposition == VacuumArtifactDisposition::Removable)
+            {
+                return apply_vacuum_candidates(self, older_than, table_version, artifacts).await;
             }
-
             Ok(VacuumReport::new(
                 table_version,
                 older_than,
@@ -825,7 +822,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dry_run_rejects_unknown_actions_that_might_reference_files() -> TestResult {
+    async fn vacuum_rejects_unknown_actions_that_might_reference_files() -> TestResult {
         let dir = TempDir::new()?;
         let table =
             TimeSeriesTable::create(TableLocation::local(dir.path()), make_basic_table_meta())
@@ -837,12 +834,14 @@ mod tests {
             .unwrap()
             .push(serde_json::json!({"FutureAction": {}}));
         fs::write(path, serde_json::to_vec(&commit)?)?;
-        assert!(matches!(
-            table.vacuum(expired_cutoff(), VacuumMode::DryRun).await,
-            Err(TableError::Vacuum {
-                source: VacuumError::UnknownAction { version: 1 }
-            })
-        ));
+        for mode in [VacuumMode::DryRun, VacuumMode::Apply] {
+            assert!(matches!(
+                table.vacuum(expired_cutoff(), mode).await,
+                Err(TableError::Vacuum {
+                    source: VacuumError::UnknownAction { version: 1 }
+                })
+            ));
+        }
         Ok(())
     }
 
@@ -1156,6 +1155,55 @@ mod tests {
         assert_eq!(report.deleted_bytes, 0);
         assert_eq!(report.already_absent_files, 1);
         assert_eq!(report.already_absent_bytes, b"new contents".len() as u128);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apply_protects_a_candidate_referenced_after_planning() -> TestResult {
+        let temp = TempDir::new()?;
+        let location = TableLocation::local(temp.path());
+        let table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
+        let path = "_coverage/table/reused.roar";
+        write_new(location.as_ref(), Path::new(path), b"coverage").await?;
+        mark_expired(&temp.path().join(path))?;
+        let cutoff = expired_cutoff();
+        let plan = table.vacuum(cutoff, VacuumMode::DryRun).await?;
+        assert_eq!(
+            artifact(&plan, path).disposition,
+            VacuumArtifactDisposition::Removable
+        );
+
+        let lock = table.log.acquire_commit_lock().await?;
+        assert!(matches!(
+            table.vacuum(cutoff, VacuumMode::Apply).await,
+            Err(TableError::Vacuum {
+                source: VacuumError::Commit {
+                    source: CommitError::CommitInProgress { .. }
+                }
+            })
+        ));
+        assert!(temp.path().join(path).is_file());
+        drop(lock);
+
+        table
+            .log
+            .commit_with_expected_version(
+                plan.table_version,
+                vec![LogAction::UpdateTableCoverage {
+                    index_kind: table.index_spec().kind.clone(),
+                    coverage_path: path.into(),
+                }],
+            )
+            .await?;
+        let applied =
+            apply_vacuum_candidates(&table, cutoff, plan.table_version, plan.artifacts).await?;
+        assert_eq!(applied.table_version, 2);
+        assert_eq!(
+            artifact(&applied, path).reason,
+            VacuumArtifactReason::ReferencedByCommit { version: 2 }
+        );
+        assert_eq!(applied.deleted_files, 0);
+        assert!(temp.path().join(path).is_file());
         Ok(())
     }
 

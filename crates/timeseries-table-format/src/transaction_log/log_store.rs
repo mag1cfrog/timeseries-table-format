@@ -120,6 +120,20 @@ impl TransactionLogStore {
         }
     }
 
+    /// Exclude commit publication while updating CURRENT or reclaiming files.
+    pub(crate) async fn acquire_commit_lock(
+        &self,
+    ) -> Result<storage::PublicationLock, CommitError> {
+        let path = storage::layout::commit_lock_rel_path();
+        storage::try_acquire_publication_lock(self.location.as_ref(), &path)
+            .await
+            .map_err(|source| CommitError::Storage { source })?
+            .ok_or_else(|| CommitError::CommitInProgress {
+                path: path.display().to_string(),
+                backtrace: Backtrace::capture(),
+            })
+    }
+
     pub(crate) async fn check_current_version(&self, expected: u64) -> Result<(), CommitError> {
         let span = tracing::Span::current();
         let current = self.load_current_version().await.inspect_err(|_| {
@@ -372,24 +386,17 @@ impl TransactionLogStore {
             }
         };
 
-        let lock_rel = storage::layout::commit_lock_rel_path();
-        let commit_lock =
-            match storage::try_acquire_publication_lock(self.location.as_ref(), &lock_rel).await {
-                Ok(Some(lock)) => lock,
-                Ok(None) => {
-                    span.record("failure_stage", "commit_lock");
-                    span.record("outcome", "conflict");
-                    return Err(CommitError::CommitInProgress {
-                        path: lock_rel.display().to_string(),
-                        backtrace: Backtrace::capture(),
-                    });
-                }
-                Err(source) => {
-                    span.record("failure_stage", "commit_lock");
-                    span.record("outcome", "failed");
-                    return Err(CommitError::Storage { source });
-                }
-            };
+        let commit_lock = self.acquire_commit_lock().await.inspect_err(|error| {
+            span.record("failure_stage", "commit_lock");
+            span.record(
+                "outcome",
+                if matches!(error, CommitError::CommitInProgress { .. }) {
+                    "conflict"
+                } else {
+                    "failed"
+                },
+            );
+        })?;
         self.check_current_version(expected).await?;
 
         if expected == 0 {
