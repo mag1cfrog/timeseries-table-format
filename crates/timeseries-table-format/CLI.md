@@ -224,15 +224,17 @@ committing it to the transaction log. An interrupted entity rewrite can do the s
 `data/_staged/entity-rewrite/`. Vacuum finds expired files in these reserved directories, along
 with unreferenced coverage artifacts. It is a dry-run unless you pass `--apply`.
 
-Choose a cutoff that covers your longest active reader or writer, then preview the candidates:
+Vacuum defaults to seven days on both new and existing tables. To use a longer rolling
+window for a recurring maintenance job, specify the number of days:
 
 ```bash
 tstable vacuum \
   --table ./data/my_table \
-  --older-than 2026-08-01T00:00:00Z
+  --retention-days 30
 ```
 
-To delete eligible files, run the same command with `--apply`:
+Each invocation measures the window from its UTC start time. To apply the exact cutoff
+from a preview, pass the report's `older_than` timestamp:
 
 ```bash
 tstable vacuum \
@@ -244,7 +246,8 @@ tstable vacuum \
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--table` | Yes | Path to an existing table |
-| `--older-than` | Yes | Exclusive RFC3339 cutoff; must not be in the future |
+| `--older-than` | | Exclusive RFC3339 cutoff at or before the current time |
+| `--retention-days` | | Number of 24-hour periods to retain (default 7). Zero uses the current time. Choose this or `--older-than`. |
 | `--apply` | | Delete eligible files. Omit for a dry-run. |
 
 Vacuum keeps the snapshot immediately before the first commit at or after the cutoff and all

@@ -2550,7 +2550,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// Vacuum protects the latest snapshot and any snapshot superseded at or after the cutoff.
         /// Apply can remove older files still needed by a stale handle or scan.
         ///
-        /// `older_than` must be timezone-aware and must not be in the future. Files modified at
+        /// An explicit cutoff must be timezone-aware and must not be in the future. Files modified at
         /// or after it are retained. Choose a window long enough for active readers and writers.
         /// Apply rechecks file size and modification time before deletion. It preserves
         /// transaction-log files and commit history.
@@ -2558,7 +2558,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// Parameters
         /// ----------
         /// older_than:
-        ///     Exclusive retention cutoff as a timezone-aware `datetime.datetime`.
+        ///     Exclusive cutoff as a timezone-aware `datetime.datetime`. Omit it or pass None
+        ///     to retain the last seven days.
         /// apply:
         ///     Delete eligible files when true. The default is a read-only retention preview.
         ///
@@ -2574,17 +2575,19 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         ///     a `table_root` attribute. A deletion failure raises `VacuumApplyError`, whose
         ///     `partial_report` records deletions completed before the failure.
         /// TypeError
-        ///     If `older_than` is not a timezone-aware `datetime.datetime`.
+        ///     If an explicit cutoff is not a timezone-aware `datetime.datetime`.
         /// ValueError
         ///     If `older_than` is in the future.
-        #[pyo3(signature = (older_than, *, apply=false))]
+        #[pyo3(signature = (older_than=None, *, apply=false))]
         fn vacuum(
             &self,
             py: Python<'_>,
-            older_than: &Bound<'_, PyAny>,
+            older_than: Option<&Bound<'_, PyAny>>,
             apply: bool,
         ) -> PyResult<VacuumReport> {
-            let older_than = datetime_to_utc(older_than, "older_than")?;
+            let older_than = older_than
+                .map(|value| datetime_to_utc(value, "older_than"))
+                .transpose()?;
             let rt = tokio_runner::global_runtime()?;
             let table_root_for_err = self.table_root.clone();
             let entity_columns_for_err = self.inner.index_spec().entity_columns.clone();

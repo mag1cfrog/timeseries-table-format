@@ -587,7 +587,8 @@ impl TimeSeriesTable {
     ///
     /// Both modes protect files live in any retained snapshot, using
     /// [`Self::versions_to_retain_since`] at the latest published version. They also
-    /// keep files modified at or after `older_than`. A future cutoff is rejected.
+    /// keep files modified at or after `older_than`. Pass `None` for the default
+    /// seven-day window. A future cutoff is rejected.
     /// Only managed files under `data/` and `_coverage/` are eligible.
     ///
     /// Apply holds the commit lock through deletion. It rechecks snapshot references
@@ -611,11 +612,15 @@ impl TimeSeriesTable {
     )]
     pub async fn vacuum(
         &self,
-        older_than: DateTime<Utc>,
+        older_than: impl Into<Option<DateTime<Utc>>>,
         mode: VacuumMode,
     ) -> Result<VacuumReport, TableError> {
         let result: Result<VacuumReport, VacuumError> = async {
-            if older_than > Utc::now() {
+            let now = Utc::now();
+            let older_than = older_than
+                .into()
+                .unwrap_or_else(|| now - chrono::TimeDelta::days(7));
+            if older_than > now {
                 return Err(VacuumError::FutureCutoff { older_than });
             }
             let (table_version, retained) = retained_paths(self, older_than).await?;

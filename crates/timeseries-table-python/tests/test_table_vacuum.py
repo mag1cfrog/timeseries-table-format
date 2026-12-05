@@ -42,6 +42,13 @@ def test_vacuum_defaults_to_dry_run_and_requires_apply_to_delete(tmp_path):
     with pytest.raises(ValueError, match="future"):
         table.vacuum(datetime.now(timezone.utc) + timedelta(hours=1))
 
+    week = timedelta(days=7)
+    start = datetime.now(timezone.utc)
+    default = table.vacuum()
+    assert start - week <= default.older_than <= datetime.now(timezone.utc) - week
+    assert default.mode == "dry_run"
+    assert orphan.exists()
+
     dry_run = table.vacuum(older_than)
 
     assert isinstance(dry_run, ttf.VacuumReport)

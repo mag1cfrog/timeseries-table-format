@@ -18,7 +18,7 @@ use arrow::{
     error::ArrowError,
     record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader},
 };
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use parquet::{arrow::arrow_reader::ParquetRecordBatchReaderBuilder, errors::ParquetError};
 use snafu::ResultExt;
@@ -190,8 +190,12 @@ enum Command {
         table: PathBuf,
 
         /// Exclusive retention cutoff in RFC3339 format; must not be in the future
-        #[arg(long, value_name = "RFC3339")]
-        older_than: DateTime<FixedOffset>,
+        #[arg(long, value_name = "RFC3339", conflicts_with = "rolling_cutoff")]
+        older_than: Option<DateTime<Utc>>,
+
+        /// Keep the last N whole 24-hour periods, measured from invocation time (default: 7)
+        #[arg(long = "retention-days", value_name = "DAYS", value_parser = parse_retention_days)]
+        rolling_cutoff: Option<DateTime<Utc>>,
 
         /// Delete eligible files outside the retention window. Omit for a dry-run.
         #[arg(long, default_value_t = false)]
@@ -572,7 +576,16 @@ fn print_vacuum_report(report: &VacuumReport) {
     }
 }
 
-async fn cmd_vacuum(table: &Path, older_than: DateTime<FixedOffset>, apply: bool) -> CliResult<()> {
+fn parse_retention_days(input: &str) -> Result<DateTime<Utc>, String> {
+    let days = input
+        .parse::<u32>()
+        .map_err(|_| "expected a nonnegative whole number of days")?;
+    Utc::now()
+        .checked_sub_signed(TimeDelta::days(i64::from(days)))
+        .ok_or_else(|| "retention window exceeds the supported date range".into())
+}
+
+async fn cmd_vacuum(table: &Path, older_than: Option<DateTime<Utc>>, apply: bool) -> CliResult<()> {
     let location = parse_table_root(table)?;
     let table_handle = open_table(location, table).await?;
     let mode = if apply {
@@ -580,10 +593,7 @@ async fn cmd_vacuum(table: &Path, older_than: DateTime<FixedOffset>, apply: bool
     } else {
         VacuumMode::DryRun
     };
-    let report = match table_handle
-        .vacuum(older_than.with_timezone(&Utc), mode)
-        .await
-    {
+    let report = match table_handle.vacuum(older_than, mode).await {
         Ok(report) => report,
         Err(source) => {
             if let timeseries_table_format::table::TableError::Vacuum {
@@ -681,8 +691,9 @@ async fn run() -> CliResult<()> {
         Command::Vacuum {
             table,
             older_than,
+            rolling_cutoff,
             apply,
-        } => cmd_vacuum(&table, older_than, apply).await,
+        } => cmd_vacuum(&table, older_than.or(rolling_cutoff), apply).await,
 
         Command::Query {
             table,

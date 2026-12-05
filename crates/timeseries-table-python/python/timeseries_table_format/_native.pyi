@@ -596,13 +596,14 @@ class TimeSeriesTable:
         """
         ...
 
-    def vacuum(self, older_than: datetime, *, apply: bool = False) -> VacuumReport:
+    def vacuum(self, older_than: datetime | None = None, *, apply: bool = False) -> VacuumReport:
         """Inspect or delete expired files unreachable from retained table history.
 
         Vacuum protects the latest snapshot and any snapshot superseded at or after the cutoff.
         Apply can remove older files still needed by a stale handle or scan.
 
-        `older_than` must be timezone-aware, must not be in the future, and should be older
+        Omit `older_than` or pass None to use the default seven-day retention window.
+        An explicit cutoff must be timezone-aware, must not be in the future, and should be older
         than the longest expected reader or writer duration. The default is a non-mutating dry-run.
         Vacuum preserves transaction-log files and commit history.
 
