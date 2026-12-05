@@ -99,23 +99,17 @@ impl TransactionLogStore {
             .map(|(state, _)| state)
     }
 
-    /// Observe each commit with its live segments and table coverage immediately before
-    /// applying its actions. Replay includes every commit and reports the first
-    /// unknown action so checkpoint writers can reject an incomplete snapshot.
-    pub(crate) async fn replay_full_history<F>(
+    /// Rebuild state from every commit through CURRENT and report the first version
+    /// with an unknown action so checkpoint writers can reject an incomplete snapshot.
+    pub(crate) async fn replay_full_history(
         &self,
-        mut observe: F,
-    ) -> Result<(TableState, Option<u64>), CommitError>
-    where
-        F: FnMut(&Commit, &HashMap<String, SegmentMeta>, Option<&TableCoveragePointer>),
-    {
+    ) -> Result<(TableState, Option<u64>), CommitError> {
         let current = self.load_current_version().await?;
-        self.replay_commits(None, current, None, |commit, segments, coverage, _| {
-            observe(commit, segments, coverage)
-        })
-        .await
+        self.replay_commits(None, current, None, |_, _, _, _| {})
+            .await
     }
 
+    /// Observe each commit with its live segments and table coverage before applying its actions.
     pub(crate) async fn replay_commits<F>(
         &self,
         checkpoint: Option<TableState>,
@@ -544,7 +538,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_full_history_observes_the_snapshot_before_each_commit() -> TestResult {
+    async fn replay_commits_observes_the_snapshot_before_each_commit() -> TestResult {
         let (_tmp, store) = create_test_log_store();
         let segment = sample_segment("seg1");
         store
@@ -556,13 +550,13 @@ mod tests {
                 ],
             )
             .await?;
-        store
+        let current = store
             .commit_with_expected_version(1, vec![LogAction::RemoveSegment { path: segment.path }])
             .await?;
         let mut observed_versions = Vec::new();
 
         let (state, _) = store
-            .replay_full_history(|commit, live, _| {
+            .replay_commits(None, current, None, |commit, live, _, _| {
                 observed_versions.push((commit.version, live.len()))
             })
             .await?;
