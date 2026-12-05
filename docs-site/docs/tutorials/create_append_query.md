@@ -69,8 +69,10 @@ starting and committed versions are equal, so it does not create another table
 version. Replaced source files may remain on disk until a future vacuum
 operation removes unreferenced files.
 
-This operation is specific to entity layout. It does not combine small files or
-accept a target file size.
+If `keep_new` replaces only some rows in a segment, `optimize()` can also
+rewrite that segment with just its visible rows. This works with or without
+entity columns. The operation does not combine small files or accept a target
+file size.
 
 ## 4. Query with SQL
 
