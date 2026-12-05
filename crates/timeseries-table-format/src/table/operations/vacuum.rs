@@ -1,6 +1,10 @@
 //! Retention-aware removal of unreferenced table-managed artifacts.
 
-use std::{collections::HashMap, ops::RangeInclusive, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::RangeInclusive,
+    path::Path,
+};
 
 use chrono::{DateTime, Utc};
 use parquet::arrow::async_reader::AsyncFileReader;
@@ -398,6 +402,30 @@ fn retain_published_additions(paths: &mut HashMap<String, u64>, commit: &Commit)
     retain_snapshot_paths(paths, added.into_values(), coverage, commit.version);
 }
 
+const VACUUM_DIRECTORIES: [&str; 2] = ["data", "_coverage"];
+
+async fn include_retained_file_aliases(
+    table: &TimeSeriesTable,
+    retained: &mut HashMap<String, u64>,
+    listed: HashSet<&str>,
+) -> Result<(), StorageError> {
+    let aliases = storage::listed_file_aliases(
+        table.location().as_ref(),
+        &VACUUM_DIRECTORIES,
+        &listed,
+        retained.keys(),
+    )
+    .await?;
+    for (reference, alias) in aliases {
+        let version = retained[&reference];
+        retained
+            .entry(alias)
+            .and_modify(|first| *first = (*first).min(version))
+            .or_insert(version);
+    }
+    Ok(())
+}
+
 async fn retained_paths(
     table: &TimeSeriesTable,
     cutoff: DateTime<Utc>,
@@ -551,7 +579,13 @@ async fn apply_vacuum_candidates(
     let versions = if table.log.load_current_version().await? != *planned_versions.end()
         || retained > *planned_versions.start()
     {
-        let (versions, paths) = retained_paths(table, older_than, retained).await?;
+        let (versions, mut paths) = retained_paths(table, older_than, retained).await?;
+        include_retained_file_aliases(
+            table,
+            &mut paths,
+            artifacts.iter().map(|file| file.path.as_str()).collect(),
+        )
+        .await?;
         // Reclassify the whole plan before publishing the boundary, including the entries
         // that a partial report would return if deletion later stops.
         for file in &mut artifacts {
@@ -686,12 +720,19 @@ impl TimeSeriesTable {
                 return Err(VacuumError::FutureCutoff { older_than });
             }
             let oldest = self.log.load_oldest_retained_version().await?;
-            let (versions, retained) = retained_paths(self, older_than, oldest).await?;
-            let mut files =
-                storage::list_files(self.location().as_ref(), Path::new("data")).await?;
-            files.extend(
-                storage::list_files(self.location().as_ref(), Path::new("_coverage")).await?,
-            );
+            let (versions, mut retained) = retained_paths(self, older_than, oldest).await?;
+            let mut files = Vec::new();
+            for directory in VACUUM_DIRECTORIES {
+                files.extend(
+                    storage::list_files(self.location().as_ref(), Path::new(directory)).await?,
+                );
+            }
+            include_retained_file_aliases(
+                self,
+                &mut retained,
+                files.iter().map(|file| file.path.as_str()).collect(),
+            )
+            .await?;
             files.sort_by(|left, right| left.path.cmp(&right.path));
 
             let mut artifacts = Vec::with_capacity(files.len());
@@ -843,6 +884,55 @@ mod tests {
             file_size: None,
             coverage_path: Some(coverage_path.to_string()),
         })
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn vacuum_protects_coverage_referenced_through_a_directory_symlink() -> TestResult {
+        let dir = TempDir::new()?;
+        let location = TableLocation::local(dir.path());
+        let table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
+        let segments = dir.path().join("_coverage/segments");
+        fs::create_dir_all(&segments)?;
+        std::os::unix::fs::symlink("segments", dir.path().join("_coverage/table"))?;
+        let referenced = "_coverage/table/live.roar";
+        let listed = "_coverage/segments/live.roar";
+        let orphan = "_coverage/segments/orphan.roar";
+        for path in [referenced, orphan] {
+            write_new(location.as_ref(), Path::new(path), b"coverage").await?;
+            mark_expired(&dir.path().join(path))?;
+        }
+        let cutoff = expired_cutoff();
+        let stale = table.vacuum(cutoff, VacuumMode::DryRun).await?;
+        assert_eq!(stale.removable_files, 2);
+        table
+            .log
+            .commit_with_expected_version(
+                1,
+                vec![LogAction::UpdateTableCoverage {
+                    index_kind: table.index_spec().kind.clone(),
+                    coverage_path: referenced.into(),
+                }],
+            )
+            .await?;
+
+        let preview = table.vacuum(cutoff, VacuumMode::DryRun).await?;
+        assert_eq!(
+            artifact(&preview, listed).reason,
+            VacuumArtifactReason::ReferencedByCommit { version: 2 }
+        );
+        assert_eq!(preview.removable_files, 1);
+        let applied =
+            apply_vacuum_candidates(&table, cutoff, 1..=stale.table_version, stale.artifacts)
+                .await?;
+        assert_eq!(
+            artifact(&applied, listed).reason,
+            VacuumArtifactReason::ReferencedByCommit { version: 2 }
+        );
+        assert_eq!(applied.deleted_files, 1);
+        assert!(!dir.path().join(orphan).exists());
+        assert_eq!(fs::read(dir.path().join(referenced))?, b"coverage");
+        Ok(())
     }
 
     #[tokio::test]
