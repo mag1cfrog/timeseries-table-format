@@ -60,6 +60,17 @@ impl TimeSeriesTable {
             .context(crate::table::error::StateAccessSnafu)
     }
 
+    /// Check this handle's version and return the oldest retained version.
+    pub(super) async fn ensure_snapshot_retained(&self) -> Result<u64, TableError> {
+        let oldest = self.oldest_retained_version().await?;
+        let version = self.state.version;
+        if version < oldest {
+            return Err(TableStateAccessError::SnapshotExpired { version, oldest })
+                .context(crate::table::error::StateAccessSnafu);
+        }
+        Ok(oldest)
+    }
+
     /// Preview the contiguous range of versions to retain for an inclusive UTC cutoff.
     ///
     /// A version stays in the range until its successor's commit timestamp is strictly
@@ -78,14 +89,7 @@ impl TimeSeriesTable {
         cutoff: DateTime<Utc>,
     ) -> Result<RangeInclusive<u64>, TableError> {
         let latest = self.state.version;
-        let retained = self.oldest_retained_version().await?;
-        if latest < retained {
-            return Err(TableStateAccessError::SnapshotExpired {
-                version: latest,
-                oldest: retained,
-            })
-            .context(crate::table::error::StateAccessSnafu);
-        }
+        let retained = self.ensure_snapshot_retained().await?;
         for version in 1..=latest {
             let commit = self
                 .log

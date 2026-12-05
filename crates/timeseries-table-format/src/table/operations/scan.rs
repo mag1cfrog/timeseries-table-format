@@ -578,11 +578,15 @@ impl TimeSeriesTable {
     ///
     /// Input rows need not be ordered. The returned batches and rows have no
     /// ordering guarantee; callers that need ordered results must sort them.
+    ///
+    /// If vacuum has expired this snapshot, call [`Self::refresh`] before retrying.
+    /// A stream already returned by this method can lose access to files during vacuum.
     pub async fn scan_range<S, E>(&self, start: S, end: E) -> Result<TimeSeriesScan, TableError>
     where
         S: Into<IndexValue>,
         E: Into<IndexValue>,
     {
+        self.ensure_snapshot_retained().await?;
         let start = start.into();
         let end = end.into();
         let stream = self.build_scan_stream(start, end).context(ScanSnafu)?;

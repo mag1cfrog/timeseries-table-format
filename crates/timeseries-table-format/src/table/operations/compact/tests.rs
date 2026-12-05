@@ -323,6 +323,38 @@ async fn vacuum_reclaims_compaction_inputs_only_after_their_last_snapshot_expire
 }
 
 #[tokio::test]
+async fn expired_handle_rejects_new_range_scans_until_refreshed() -> TestResult {
+    use crate::table::{TableStateAccessError, VacuumMode};
+
+    let (dir, mut table) = populated().await?;
+    let mut reader = table.clone();
+    let expected = rows(&reader).await?;
+    let compact = table.compact().await?;
+    let replaced = utc_datetime(2025, 6, 1, 0, 0, 0);
+    for version in 1..=compact.committed_version {
+        set_commit_timestamp(dir.path(), version, replaced)?;
+    }
+    let cutoff = replaced + chrono::Duration::nanoseconds(1);
+    table.vacuum(cutoff, VacuumMode::DryRun).await?;
+    assert_eq!(rows(&reader).await?, expected);
+
+    // All files have recent mtimes. The snapshot expires even if every file still exists.
+    let applied = table.vacuum(cutoff, VacuumMode::Apply).await?;
+    assert_eq!(applied.deleted_files, 0);
+    let start = utc_datetime(1970, 1, 1, 0, 0, 0);
+    let end = utc_datetime(1970, 1, 2, 0, 0, 0);
+    assert!(matches!(
+        reader.scan_range(start, end).await,
+        Err(TableError::StateAccess {
+            source: TableStateAccessError::SnapshotExpired { version, oldest }
+        }) if version == compact.starting_version && oldest == compact.committed_version
+    ));
+    assert!(reader.refresh().await?);
+    assert_eq!(rows(&reader).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_maintenance_handles_fail_before_creating_rewrites() -> TestResult {
     let (dir, mut stale) = populated().await?;
     let version = stale.state().version;
