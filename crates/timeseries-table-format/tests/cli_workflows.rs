@@ -1118,6 +1118,50 @@ fn cli_vacuum_defaults_to_dry_run_and_requires_apply_to_delete()
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_vacuum_preserves_live_coverage_across_a_bind_mount()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    let namespace = ["--user", "--map-root-user", "--mount"];
+    if !Command::new("unshare")
+        .args(namespace)
+        .arg("true")
+        .output()
+        .is_ok_and(|probe| probe.status.success())
+    {
+        eprintln!("skipping bind mount test: private mount namespace unavailable");
+        return Ok(());
+    }
+    let tmp = TempDir::new()?;
+    let root = create_table_with_segment(&tmp, "table")?;
+    let segments = root.join("_coverage/segments");
+    let snapshots = root.join("_coverage/table");
+    for entry in std::fs::read_dir(&snapshots)? {
+        let entry = entry?;
+        std::fs::rename(entry.path(), segments.join(entry.file_name()))?;
+    }
+    let live: Vec<_> = std::fs::read_dir(&segments)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<_>>()?;
+    assert_eq!(live.len(), 2);
+    let output = Command::new("unshare")
+        .args(namespace)
+        .args([
+            "sh",
+            "-ec",
+            r#"mount --bind _coverage/segments _coverage/table
+exec "$1" vacuum --table . --retention-days 0 --apply"#,
+            "sh",
+            cli_bin(),
+        ])
+        .current_dir(&root)
+        .output()?;
+    assert_cli_success(&output);
+    assert!(String::from_utf8(output.stdout)?.contains("deleted_files: 0\n"));
+    assert!(live.iter().all(|file| file.is_file()));
+    Ok(())
+}
+
 #[test]
 fn cli_vacuum_reports_snapshot_expiration_without_deleting_files()
 -> StdResult<(), Box<dyn std::error::Error>> {

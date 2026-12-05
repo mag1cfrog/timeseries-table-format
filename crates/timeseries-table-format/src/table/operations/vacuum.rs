@@ -1,10 +1,6 @@
 //! Retention-aware removal of unreferenced table-managed artifacts.
 
-use std::{
-    collections::{HashMap, HashSet},
-    ops::RangeInclusive,
-    path::Path,
-};
+use std::{collections::HashMap, ops::RangeInclusive, path::Path};
 
 use chrono::{DateTime, Utc};
 use parquet::arrow::async_reader::AsyncFileReader;
@@ -404,24 +400,27 @@ fn retain_published_additions(paths: &mut HashMap<String, u64>, commit: &Commit)
 
 const VACUUM_DIRECTORIES: [&str; 2] = ["data", "_coverage"];
 
-async fn include_retained_file_aliases(
+async fn include_retained_file_aliases<'a>(
     table: &TimeSeriesTable,
     retained: &mut HashMap<String, u64>,
-    listed: HashSet<&str>,
+    listed: impl Iterator<Item = &'a str>,
 ) -> Result<(), StorageError> {
-    let aliases = storage::listed_file_aliases(
-        table.location().as_ref(),
-        &VACUUM_DIRECTORIES,
-        &listed,
-        retained.keys(),
-    )
-    .await?;
-    for (reference, alias) in aliases {
-        let version = retained[&reference];
-        retained
-            .entry(alias)
-            .and_modify(|first| *first = (*first).min(version))
-            .or_insert(version);
+    let location = table.location().as_ref();
+    let mut first_versions = HashMap::<_, u64>::new();
+    for (key, &version) in retained.iter() {
+        if let Some(id) = storage::local_object_id(location, Path::new(key)).await? {
+            let first = first_versions.entry(id).or_insert(version);
+            *first = (*first).min(version);
+        }
+    }
+    if !first_versions.is_empty() {
+        for key in listed {
+            if let Some(id) = storage::local_object_id(location, Path::new(key)).await?
+                && let Some(&version) = first_versions.get(&id)
+            {
+                retained.insert(key.to_owned(), version);
+            }
+        }
     }
     Ok(())
 }
@@ -583,7 +582,7 @@ async fn apply_vacuum_candidates(
         include_retained_file_aliases(
             table,
             &mut paths,
-            artifacts.iter().map(|file| file.path.as_str()).collect(),
+            artifacts.iter().map(|file| file.path.as_str()),
         )
         .await?;
         // Reclassify the whole plan before publishing the boundary, including the entries
@@ -730,7 +729,7 @@ impl TimeSeriesTable {
             include_retained_file_aliases(
                 self,
                 &mut retained,
-                files.iter().map(|file| file.path.as_str()).collect(),
+                files.iter().map(|file| file.path.as_str()),
             )
             .await?;
             files.sort_by(|left, right| left.path.cmp(&right.path));

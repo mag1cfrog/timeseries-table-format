@@ -4,11 +4,10 @@ use parquet::arrow::async_reader::AsyncFileReader;
 use snafu::{Backtrace, prelude::*};
 #[cfg(test)]
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{LazyLock, Mutex},
 };
 use std::{
-    collections::HashSet,
     io,
     path::{Path, PathBuf},
     time::SystemTime,
@@ -1222,61 +1221,39 @@ pub(crate) async fn list_files(
     }
 }
 
-/// Match referenced keys reached through symlinks to the names emitted by `list_files`.
-pub(crate) async fn listed_file_aliases<'a>(
-    location: &StorageLocation,
-    directories: &[&str],
-    listed: &HashSet<&str>,
-    referenced: impl Iterator<Item = &'a String>,
-) -> StorageResult<Vec<(String, String)>> {
-    async fn resolve(path: PathBuf) -> StorageResult<Option<PathBuf>> {
-        match fs::canonicalize(&path).await {
-            Ok(target) => Ok(Some(target)),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(StorageBackendError::from(error)).context(OtherIoSnafu {
-                path: path.display().to_string(),
-            }),
-        }
-    }
+#[cfg(unix)]
+pub(crate) type LocalObjectId = (u64, u64);
+#[cfg(not(unix))]
+pub(crate) type LocalObjectId = PathBuf;
 
-    let mut roots = Vec::new();
-    for &directory in directories {
-        if let Some(target) = resolve(join_local(location, Path::new(directory))?).await? {
-            roots.push((directory, target));
-        }
-    }
-    let overlap = roots.iter().enumerate().any(|(i, (_, a))| {
-        roots[..i]
-            .iter()
-            .any(|(_, b)| a.starts_with(b) || b.starts_with(a))
+/// Identify the target after following links. Unix device and inode also survive bind mounts.
+pub(crate) async fn local_object_id(
+    location: &StorageLocation,
+    key: &Path,
+) -> StorageResult<Option<LocalObjectId>> {
+    let path = join_local(location, key)?;
+    #[cfg(unix)]
+    let result = fs::metadata(&path).await.map(|metadata| {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
     });
-    let mut aliases = Vec::new();
-    for key in referenced {
-        // Listing skips symlink entries. With disjoint roots a listed key has only one listed name.
-        if !overlap && listed.contains(key.as_str()) {
-            continue;
+    #[cfg(not(unix))]
+    let result = fs::canonicalize(&path).await;
+
+    match result {
+        Ok(id) => Ok(Some(id)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
         }
-        let Some(target) = resolve(join_local(location, Path::new(key))?).await? else {
-            continue;
-        };
-        for (directory, root) in &roots {
-            if let Ok(suffix) = target.strip_prefix(root) {
-                let (alias, _) =
-                    normalize_relative_storage_path(&Path::new(directory).join(suffix))?;
-                if alias != *key && listed.contains(alias.as_str()) {
-                    aliases.push((key.clone(), alias));
-                }
-            }
-        }
+        Err(error) => Err(StorageBackendError::from(error)).context(OtherIoSnafu {
+            path: key.display().to_string(),
+        }),
     }
-    Ok(aliases)
 }
 
 #[cfg(test)]
