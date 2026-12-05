@@ -44,7 +44,9 @@ def test_compact_reports_merge_and_no_op(table, tmp_path):
         setattr(report, "source_segments_replaced", 0)
     with pytest.raises(ttf.ConflictError) as exc:
         stale.compact()
-    assert (exc.value.expected, exc.value.found, exc.value.table_root) == (3, 4, root)
+    assert getattr(exc.value, "expected") == 3
+    assert getattr(exc.value, "found") == 4
+    assert getattr(exc.value, "table_root") == root
     assert table.compact().no_op
     assert table.version() == 4
     assert ttf.TimeSeriesTable.open(root).version() == 4
