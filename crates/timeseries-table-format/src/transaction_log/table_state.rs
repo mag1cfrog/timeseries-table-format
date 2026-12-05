@@ -94,19 +94,20 @@ impl TransactionLogStore {
     /// checkpoint or missing subsequent commit is reported as an error.
     pub async fn rebuild_table_state(&self) -> Result<TableState, CommitError> {
         let (checkpoint, current) = self.load_checkpoint_for_replay().await?;
-        self.replay_commits(checkpoint, current, |_, _| {})
+        self.replay_commits(checkpoint, current, |_, _, _| {})
             .await
             .map(|(state, _)| state)
     }
 
-    /// Replay every commit for callers that need the history. Report the first
+    /// Observe each commit with its live segments and table coverage immediately before
+    /// applying its actions. Replay includes every commit and reports the first
     /// unknown action so checkpoint writers can reject an incomplete snapshot.
     pub(crate) async fn replay_full_history<F>(
         &self,
         observe: F,
     ) -> Result<(TableState, Option<u64>), CommitError>
     where
-        F: FnMut(u64, &LogAction),
+        F: FnMut(&Commit, &HashMap<String, SegmentMeta>, Option<&TableCoveragePointer>),
     {
         let current = self.load_current_version().await?;
         self.replay_commits(None, current, observe).await
@@ -119,7 +120,7 @@ impl TransactionLogStore {
         mut observe: F,
     ) -> Result<(TableState, Option<u64>), CommitError>
     where
-        F: FnMut(u64, &LogAction),
+        F: FnMut(&Commit, &HashMap<String, SegmentMeta>, Option<&TableCoveragePointer>),
     {
         #[cfg(feature = "test-counters")]
         REBUILD_TABLE_STATE_COUNT.with(|c| c.set(c.get() + 1));
@@ -148,9 +149,9 @@ impl TransactionLogStore {
                 first_unknown_action_version.get_or_insert(v);
             }
 
+            observe(&commit, &segments, table_coverage.as_ref());
             let mut commit_has_subsecond_coverage = false;
             for action in commit.actions {
-                observe(v, &action);
                 match action {
                     LogAction::AddSegment(meta) => {
                         validate_persisted_storage_path(&meta.path, "segment path")?;
@@ -526,7 +527,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_full_history_observes_each_action_once() -> TestResult {
+    async fn replay_full_history_observes_the_snapshot_before_each_commit() -> TestResult {
         let (_tmp, store) = create_test_log_store();
         let segment = sample_segment("seg1");
         store
@@ -544,11 +545,13 @@ mod tests {
         let mut observed_versions = Vec::new();
 
         let (state, _) = store
-            .replay_full_history(|version, _| observed_versions.push(version))
+            .replay_full_history(|commit, live, _| {
+                observed_versions.push((commit.version, live.len()))
+            })
             .await?;
 
         assert_eq!(state.version, 2);
-        assert_eq!(observed_versions, [1, 1, 2]);
+        assert_eq!(observed_versions, [(1, 0), (2, 1)]);
         Ok(())
     }
 

@@ -492,7 +492,7 @@ async fn retry_reclaims_temporary_file_after_process_kill() -> TestResult {
         let reopened = TimeSeriesTable::open(location).await?;
         assert_eq!(
             reopened.state(),
-            &store.replay_full_history(|_, _| {}).await?.0
+            &store.replay_full_history(|_, _, _| {}).await?.0
         );
     }
     Ok(())

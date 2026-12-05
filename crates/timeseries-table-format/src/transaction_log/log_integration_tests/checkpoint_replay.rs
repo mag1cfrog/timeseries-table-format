@@ -48,7 +48,7 @@ async fn open_and_refresh_replay_only_commits_after_the_checkpoint() -> TestResu
             }],
         )
         .await?;
-    let (expected, _) = store.replay_full_history(|_, _| {}).await?;
+    let (expected, _) = store.replay_full_history(|_, _, _| {}).await?;
     for version in 1..=2 {
         fs::remove_file(tmp.path().join(layout::commit_rel_path(version)))?;
     }

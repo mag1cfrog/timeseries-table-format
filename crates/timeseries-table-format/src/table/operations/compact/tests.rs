@@ -179,6 +179,103 @@ async fn retention_gives_old_compaction_inputs_the_full_window_after_replacement
 }
 
 #[tokio::test]
+async fn vacuum_dry_run_lists_compaction_inputs_only_after_their_last_snapshot_expires()
+-> TestResult {
+    use crate::table::{VacuumArtifactDisposition, VacuumArtifactReason, VacuumMode};
+    use std::collections::BTreeSet;
+
+    let (dir, mut table) = populated().await?;
+    let before = table.clone();
+    let old = utc_datetime(2025, 1, 1, 0, 0, 0);
+    let replaced = utc_datetime(2025, 6, 1, 0, 0, 0);
+    for version in 1..=before.state().version {
+        set_commit_timestamp(dir.path(), version, old)?;
+    }
+    let compact = table.compact().await?;
+    set_commit_timestamp(dir.path(), compact.committed_version, replaced)?;
+    table.write_checkpoint().await?;
+
+    let mut inputs = BTreeSet::new();
+    for segment in before.state().segments.values() {
+        inputs.insert(segment.path.clone());
+        inputs.insert(segment.coverage_path.clone().unwrap());
+    }
+    let live_coverage = &table.state().table_coverage.as_ref().unwrap().coverage_path;
+    let mut old_snapshots = BTreeSet::new();
+    for directory in ["data", "_coverage"] {
+        for file in storage::list_files(table.location().as_ref(), Path::new(directory)).await? {
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(&file.path))?
+                .set_modified(old.into())?;
+            if file.path.starts_with("_coverage/table/") && &file.path != live_coverage {
+                old_snapshots.insert(file.path);
+            }
+        }
+    }
+    assert_eq!(inputs.len(), 8);
+    assert_eq!(old_snapshots.len(), 3);
+    let mut expired = old_snapshots.clone();
+    expired.extend(inputs);
+    for (cutoff, expected) in [
+        (replaced, old_snapshots),
+        (replaced + chrono::Duration::nanoseconds(1), expired),
+    ] {
+        // A stale handle and a checkpoint at CURRENT must still preview the full history.
+        let report = before.vacuum(cutoff, VacuumMode::DryRun).await?;
+        assert_eq!(report.table_version, compact.committed_version);
+        assert_eq!(report.removable_files, expected.len());
+        for file in &report.artifacts {
+            if expected.contains(&file.path) {
+                assert_eq!(
+                    file.disposition,
+                    VacuumArtifactDisposition::Removable,
+                    "{}",
+                    file.path
+                );
+                assert_eq!(file.reason, VacuumArtifactReason::Unreferenced);
+            } else {
+                assert_eq!(
+                    file.disposition,
+                    VacuumArtifactDisposition::Retained,
+                    "{}",
+                    file.path
+                );
+                assert!(matches!(
+                    file.reason,
+                    VacuumArtifactReason::ReferencedByCommit { .. }
+                ));
+            }
+            assert!(dir.path().join(&file.path).is_file());
+        }
+    }
+    // Recent physical writes still get the file-age window after snapshot references expire.
+    let touched = before.state().segments.keys().next().unwrap();
+    let later_cutoff = replaced + chrono::Duration::seconds(1);
+    std::fs::File::options()
+        .write(true)
+        .open(dir.path().join(touched))?
+        .set_modified(later_cutoff.into())?;
+    let report = table.vacuum(later_cutoff, VacuumMode::DryRun).await?;
+    let recent = report
+        .artifacts
+        .iter()
+        .find(|file| &file.path == touched)
+        .unwrap();
+    assert_eq!(recent.disposition, VacuumArtifactDisposition::Retained);
+    assert_eq!(recent.reason, VacuumArtifactReason::WithinRetention);
+    let applied = table
+        .vacuum(
+            replaced + chrono::Duration::nanoseconds(1),
+            VacuumMode::Apply,
+        )
+        .await?;
+    assert_eq!(applied.deleted_files, 0);
+    assert_eq!(rows(&before).await?, rows(&table).await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_maintenance_handles_fail_before_creating_rewrites() -> TestResult {
     let (dir, mut stale) = populated().await?;
     let version = stale.state().version;

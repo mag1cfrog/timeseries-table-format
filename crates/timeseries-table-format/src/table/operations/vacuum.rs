@@ -12,7 +12,7 @@ use crate::{
     metadata::protocol::TableProtocolError,
     storage::{self, StorageError, StorageFileMetadata},
     table::{TableError, TimeSeriesTable},
-    transaction_log::{CommitError, LogAction, TableKind},
+    transaction_log::{Commit, CommitError, LogAction, SegmentMeta, TableKind},
 };
 
 /// Whether vacuum reports candidates or removes them.
@@ -67,7 +67,7 @@ impl VacuumArtifactDisposition {
 pub enum VacuumArtifactReason {
     /// A retained commit references this path.
     ReferencedByCommit {
-        /// Earliest retained commit that references the path.
+        /// First retained snapshot using the path in dry-run, or first log reference in apply.
         version: u64,
     },
     /// The file modification time is at or after the required cutoff.
@@ -239,6 +239,13 @@ pub enum VacuumError {
         source: CommitError,
     },
 
+    /// An unrecognized action may refer to files outside the known snapshot state.
+    #[snafu(display("Cannot preview snapshot retention: unknown action in version {version}"))]
+    UnknownAction {
+        /// First commit containing an unrecognized action.
+        version: u64,
+    },
+
     /// Listing or inspecting table-managed storage failed.
     #[snafu(context(false), display("Vacuum storage error: {source}"))]
     Storage {
@@ -340,29 +347,107 @@ async fn parquet_footer_is_valid(table: &TimeSeriesTable, path: &str) -> bool {
     file.get_metadata(None).await.is_ok()
 }
 
-async fn retained_paths(
-    table: &TimeSeriesTable,
-) -> Result<(u64, HashMap<String, u64>), VacuumError> {
-    let mut paths = HashMap::new();
-    let (state, _) = table
-        .log
-        .replay_full_history(|version, action| match action {
+fn retain_segment(paths: &mut HashMap<String, u64>, segment: &SegmentMeta, version: u64) {
+    paths.entry(segment.path.clone()).or_insert(version);
+    if let Some(path) = &segment.coverage_path {
+        paths.entry(path.clone()).or_insert(version);
+    }
+}
+
+fn retain_snapshot_paths<'a>(
+    paths: &mut HashMap<String, u64>,
+    segments: impl Iterator<Item = &'a SegmentMeta>,
+    coverage_path: Option<&str>,
+    version: u64,
+) {
+    for segment in segments {
+        retain_segment(paths, segment, version);
+    }
+    if let Some(path) = coverage_path {
+        paths.entry(path.to_owned()).or_insert(version);
+    }
+}
+
+fn retain_published_additions(paths: &mut HashMap<String, u64>, commit: &Commit) {
+    // A commit can add and remove the same path or change table coverage twice.
+    // Readers see only the references still present after its last action.
+    let mut added = HashMap::new();
+    let mut coverage = None;
+    for action in &commit.actions {
+        match action {
             LogAction::AddSegment(segment) => {
-                paths.entry(segment.path.clone()).or_insert(version);
-                if let Some(path) = &segment.coverage_path {
-                    paths.entry(path.clone()).or_insert(version);
-                }
+                added.insert(&segment.path, segment);
             }
             LogAction::RemoveSegment { path } => {
-                paths.entry(path.clone()).or_insert(version);
+                added.remove(path);
             }
             LogAction::UpdateTableCoverage { coverage_path, .. } => {
-                paths.entry(coverage_path.clone()).or_insert(version);
+                coverage = Some(coverage_path.as_str())
             }
             LogAction::UpdateTableMeta(_) => {}
+        }
+    }
+    retain_snapshot_paths(paths, added.into_values(), coverage, commit.version);
+}
+
+async fn retained_paths(
+    table: &TimeSeriesTable,
+    snapshot_cutoff: Option<DateTime<Utc>>,
+) -> Result<(u64, HashMap<String, u64>), VacuumError> {
+    let mut paths = HashMap::new();
+    let mut in_window = false;
+    let (state, unknown_action) = table
+        .log
+        .replay_full_history(|commit, segments, coverage| {
+            if let Some(cutoff) = snapshot_cutoff {
+                if !in_window {
+                    let Some(oldest) = commit.retained_predecessor(cutoff) else {
+                        return;
+                    };
+                    retain_snapshot_paths(
+                        &mut paths,
+                        segments.values(),
+                        coverage.map(|pointer| pointer.coverage_path.as_str()),
+                        oldest,
+                    );
+                    in_window = true;
+                }
+                retain_published_additions(&mut paths, commit);
+            } else {
+                for action in &commit.actions {
+                    match action {
+                        LogAction::AddSegment(segment) => {
+                            retain_segment(&mut paths, segment, commit.version)
+                        }
+                        LogAction::RemoveSegment { path }
+                        | LogAction::UpdateTableCoverage {
+                            coverage_path: path,
+                            ..
+                        } => {
+                            paths.entry(path.clone()).or_insert(commit.version);
+                        }
+                        LogAction::UpdateTableMeta(_) => {}
+                    }
+                }
+            }
         })
-        .await
-        .map_err(VacuumError::from)?;
+        .await?;
+    if snapshot_cutoff.is_some() {
+        if let Some(version) = unknown_action {
+            return Err(VacuumError::UnknownAction { version });
+        }
+        if !in_window {
+            retain_snapshot_paths(
+                &mut paths,
+                state.segments.values(),
+                state
+                    .table_coverage
+                    .as_ref()
+                    .map(|pointer| pointer.coverage_path.as_str()),
+                state.version,
+            );
+        }
+    }
     state
         .table_meta
         .ensure_write_compatible()
@@ -462,6 +547,10 @@ impl TimeSeriesTable {
     /// older than the longest expected writer duration so active writers remain
     /// inside the retention window.
     ///
+    /// Dry-run uses the same cutoff for snapshot retention. It protects files live in
+    /// any version from [`Self::versions_to_retain_since`] at the latest published
+    /// version. Apply still protects references from the full commit history.
+    ///
     /// Apply rechecks each candidate's size and modification time immediately
     /// before deletion. The retention cutoff remains the safety boundary because
     /// that check and deletion are not atomic.
@@ -488,7 +577,8 @@ impl TimeSeriesTable {
             if older_than > Utc::now() {
                 return Err(VacuumError::FutureCutoff { older_than });
             }
-            let (mut table_version, mut retained) = retained_paths(self).await?;
+            let snapshot_cutoff = (mode == VacuumMode::DryRun).then_some(older_than);
+            let (mut table_version, mut retained) = retained_paths(self, snapshot_cutoff).await?;
             let mut files =
                 storage::list_files(self.location().as_ref(), Path::new("data")).await?;
             files.extend(
@@ -502,7 +592,7 @@ impl TimeSeriesTable {
             }
 
             if mode == VacuumMode::Apply {
-                (table_version, retained) = retained_paths(self).await?;
+                (table_version, retained) = retained_paths(self, None).await?;
                 let mut delete_failure = None;
                 for artifact in &mut artifacts {
                     if artifact.disposition != VacuumArtifactDisposition::Removable {
@@ -596,7 +686,8 @@ mod tests {
         coverage::EntityIdentity,
         storage::{TableLocation, inject_cleanup_failure, layout, open_new_output_sink, write_new},
         table::test_util::{
-            TestResult, TestRow, make_basic_table_meta, utc_datetime, write_test_parquet,
+            TestResult, TestRow, make_basic_table_meta, set_commit_timestamp, utc_datetime,
+            write_test_parquet,
         },
         transaction_log::{
             FileFormat, IndexValue, SegmentEntityLayout, SegmentMeta, TransactionLogStore,
@@ -671,6 +762,88 @@ mod tests {
             file_size: None,
             coverage_path: Some(coverage_path.to_string()),
         })
+    }
+
+    #[tokio::test]
+    async fn dry_run_keeps_sidecars_visible_in_any_retained_snapshot() -> TestResult {
+        let dir = TempDir::new()?;
+        let location = TableLocation::local(dir.path());
+        let table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
+        let data = "data/segment.parquet";
+        let transient = "_coverage/segments/transient.roar";
+        let published = "_coverage/segments/published.roar";
+        let interim_table = "_coverage/table/interim.roar";
+        let published_table = "_coverage/table/published.roar";
+        for path in [transient, published, interim_table, published_table] {
+            write_new(location.as_ref(), Path::new(path), b"coverage").await?;
+            mark_expired(&dir.path().join(path))?;
+        }
+        let remove = LogAction::RemoveSegment { path: data.into() };
+        let coverage = |path: &str| LogAction::UpdateTableCoverage {
+            index_kind: table.index_spec().kind.clone(),
+            coverage_path: path.into(),
+        };
+        table
+            .log
+            .commit_with_expected_version(
+                1,
+                vec![
+                    LogAction::AddSegment(referenced_segment(data, transient)?),
+                    remove.clone(),
+                    LogAction::AddSegment(referenced_segment(data, published)?),
+                    coverage(interim_table),
+                    coverage(published_table),
+                ],
+            )
+            .await?;
+        table
+            .log
+            .commit_with_expected_version(2, vec![remove, coverage("_coverage/table/latest.roar")])
+            .await?;
+        let cutoff = utc_datetime(2025, 6, 1, 0, 0, 0);
+        for (version, timestamp) in [
+            (1, cutoff - Duration::days(1)),
+            (2, cutoff),
+            (3, cutoff - Duration::days(1)),
+        ] {
+            set_commit_timestamp(dir.path(), version, timestamp)?;
+        }
+        let report = table.vacuum(cutoff, VacuumMode::DryRun).await?;
+        for path in [published, published_table] {
+            assert_eq!(
+                artifact(&report, path).reason,
+                VacuumArtifactReason::ReferencedByCommit { version: 2 }
+            );
+        }
+        for path in [transient, interim_table] {
+            assert_eq!(
+                artifact(&report, path).disposition,
+                VacuumArtifactDisposition::Removable
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dry_run_rejects_unknown_actions_that_might_reference_files() -> TestResult {
+        let dir = TempDir::new()?;
+        let table =
+            TimeSeriesTable::create(TableLocation::local(dir.path()), make_basic_table_meta())
+                .await?;
+        let path = dir.path().join(layout::commit_rel_path(1));
+        let mut commit: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        commit["actions"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"FutureAction": {}}));
+        fs::write(path, serde_json::to_vec(&commit)?)?;
+        assert!(matches!(
+            table.vacuum(expired_cutoff(), VacuumMode::DryRun).await,
+            Err(TableError::Vacuum {
+                source: VacuumError::UnknownAction { version: 1 }
+            })
+        ));
+        Ok(())
     }
 
     #[tokio::test]

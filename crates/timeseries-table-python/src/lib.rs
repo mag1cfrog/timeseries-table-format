@@ -1725,7 +1725,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         disposition: String,
         /// Stable snake-case classification reason.
         reason: String,
-        /// Earliest retained commit referencing the path, when applicable.
+        /// First retained snapshot using the path in dry-run, or first log reference in apply.
         referenced_by_commit_version: Option<u64>,
     }
 
@@ -2547,6 +2547,9 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
         /// Inspect or delete expired files unreachable from retained table history.
         ///
+        /// Dry-run previews files outside the snapshot retention window. A file replaced
+        /// at the cutoff stays protected. Apply keeps files referenced anywhere in table history.
+        ///
         /// `older_than` must be timezone-aware and must not be in the future. Files modified at
         /// or after it are retained. Choose a cutoff older than the longest expected writer
         /// duration. Apply rechecks each candidate's size and modification time immediately
@@ -2558,7 +2561,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// older_than:
         ///     Exclusive retention cutoff as a timezone-aware `datetime.datetime`.
         /// apply:
-        ///     Delete candidates when true. The default is a non-mutating dry-run.
+        ///     Delete eligible orphan files when true. The default is a read-only retention preview.
         ///
         /// Returns
         /// -------

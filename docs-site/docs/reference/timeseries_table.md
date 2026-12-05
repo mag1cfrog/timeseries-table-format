@@ -245,8 +245,10 @@ read their original files.
 An interrupted append can leave an incomplete Parquet file under `data/_managed/append/` without
 adding it to the transaction log. An interrupted entity rewrite can leave files under
 `data/_staged/entity-rewrite/`. `TimeSeriesTable.vacuum(older_than, *, apply=False)` finds expired
-files in these reserved directories that no valid retained commit references. The default dry-run
-does not modify the table.
+files in these reserved directories. The default dry-run protects the snapshot immediately before
+the first commit at or after the cutoff and all later snapshots. If all commits are older, it
+protects the latest snapshot. A replaced Parquet file or coverage sidecar can appear as
+`removable` once its last snapshot falls outside this range.
 
 Choose a timezone-aware cutoff older than the longest writer operation you expect, then inspect
 the plan:
@@ -262,7 +264,8 @@ for artifact in plan.artifacts:
         print(artifact.path, artifact.size_bytes, artifact.reason)
 ```
 
-Apply the same retention policy after reviewing the plan:
+To delete expired orphan files, use `apply=True`. Apply protects every file referenced in the full
+commit history, including compaction inputs listed in the preview.
 
 ```python
 report = table.vacuum(cutoff, apply=True)
@@ -270,8 +273,7 @@ print(report.deleted_files, report.deleted_bytes)
 ```
 
 The cutoff is exclusive. Files modified at or after it are retained, and a future cutoff raises
-`ValueError`. Vacuum also retains files referenced anywhere in valid retained history and
-unrecognized files. Apply rechecks each candidate's size and modification time before deletion and
+`ValueError`. Both modes retain unrecognized files. Apply rechecks each candidate's size and modification time before deletion and
 retains it if either value differs from planning. This check is best effort, not atomic with
 deletion, so leave enough retention time for active writers to finish.
 
@@ -289,8 +291,7 @@ Apply mode can remove some files before a later deletion fails. In that case,
 `VacuumApplyError.path` identifies the file that failed. The exception is also a `StorageError`,
 so existing storage-error handlers continue to catch it.
 
-Vacuum is orphan-file cleanup. It does not expire snapshots, choose a transaction-log retention
-boundary, rewrite history, or delete transaction-log files. It scans `data/` and `_coverage/`, but
+The preview leaves all snapshots readable. Vacuum scans `data/` and `_coverage/`, but
 only reserved Parquet paths and recognized coverage paths can be removed.
 
 ::: timeseries_table_format.VacuumArtifact

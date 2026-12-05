@@ -599,6 +599,9 @@ class TimeSeriesTable:
     def vacuum(self, older_than: datetime, *, apply: bool = False) -> VacuumReport:
         """Inspect or delete expired files unreachable from retained table history.
 
+        Dry-run previews files outside the snapshot retention window. A file replaced
+        at the cutoff stays protected. Apply keeps files referenced anywhere in table history.
+
         `older_than` must be timezone-aware, must not be in the future, and should be older
         than the longest expected writer duration. The default is a non-mutating dry-run.
         Vacuum does not expire snapshots, rewrite history, or delete transaction-log files.

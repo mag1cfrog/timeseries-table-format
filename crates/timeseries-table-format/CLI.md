@@ -232,7 +232,7 @@ tstable vacuum \
   --older-than 2026-08-01T00:00:00Z
 ```
 
-Review the removable files, then run the same command with `--apply`:
+To delete eligible orphan files, run the same command with `--apply`:
 
 ```bash
 tstable vacuum \
@@ -245,10 +245,14 @@ tstable vacuum \
 |------|----------|-------------|
 | `--table` | Yes | Path to an existing table |
 | `--older-than` | Yes | Exclusive RFC3339 cutoff; must not be in the future |
-| `--apply` | | Delete removable files; omit for a dry-run |
+| `--apply` | | Delete eligible orphan files. Omit for a dry-run. |
 
-Files modified at or after the cutoff are retained. Vacuum also retains files referenced by any
-valid retained commit and files whose names are not recognized as table-managed artifacts. Apply
+Dry-run keeps the snapshot immediately before the first commit at or after the cutoff and all
+later snapshots. If every commit is older, it keeps the latest snapshot. A replaced file can
+appear as `removable` once all snapshots that use it fall outside this range.
+
+Both modes keep files modified at or after the cutoff and files outside the reserved path shapes.
+Apply also keeps every file referenced in the full commit history, including old compaction inputs. It
 rechecks each candidate's size and modification time before deletion and retains it if either value
 differs from planning. This check is best effort, not atomic with deletion, so leave enough
 retention time for the longest expected write to finish.
@@ -273,8 +277,7 @@ Files marked `deleted` were completed before the failure. Files still marked `re
 deleted and can be retried. `already_absent` means vacuum found a candidate missing before
 deletion; its last observed size is counted in `already_absent_bytes`, not `deleted_bytes`.
 
-Vacuum is orphan-file cleanup. It does not expire snapshots, choose a transaction-log retention
-boundary, rewrite table history, or delete transaction-log files. It scans regular files under
+The preview leaves all snapshots readable. Vacuum scans regular files under
 `data/` and `_coverage/`, but only the reserved Parquet paths above and recognized coverage paths
 can be removed.
 

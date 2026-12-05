@@ -56,7 +56,6 @@ impl TimeSeriesTable {
         cutoff: DateTime<Utc>,
     ) -> Result<RangeInclusive<u64>, TableError> {
         let latest = self.state.version;
-        let mut oldest = 1;
         for version in 1..=latest {
             let commit = self
                 .log
@@ -64,12 +63,11 @@ impl TimeSeriesTable {
                 .await
                 .map_err(TableStateAccessError::from)
                 .context(crate::table::error::StateAccessSnafu)?;
-            if commit.timestamp >= cutoff {
-                break;
+            if let Some(oldest) = commit.retained_predecessor(cutoff) {
+                return Ok(oldest..=latest);
             }
-            oldest = version;
         }
-        Ok(oldest..=latest)
+        Ok(latest..=latest)
     }
 
     /// Return published versions in this handle's snapshot, newest first.
