@@ -257,13 +257,13 @@ tstable vacuum \
 | `--retention-days` | | Number of 24-hour periods to retain (default 7). Zero uses the current time. Choose this or `--older-than`. |
 | `--apply` | | Permanently expire old snapshots and delete eligible files. Snapshots can expire even when zero files are deleted. Omit for a dry-run. |
 
-Vacuum always keeps the latest snapshot. For a commit published at or after the cutoff, it
+Vacuum always keeps the latest snapshot. For a commit prepared or published at or after the cutoff, it
 also keeps the preceding snapshot and all later snapshots. A replaced file can appear as
 `removable` once all snapshots that use it fall outside this range.
 
 If a publication timestamp is missing, dry-run keeps the preceding snapshot, even when
 later commits exist. `--apply` records any missing observations that still protect snapshots.
-The retention window for each predecessor starts at that observation. See [Snapshot retention](https://mag1cfrog.github.io/timeseries-table-format/concepts/table_root/#snapshot-retention).
+The later of the preparation time and the recorded observation starts the predecessor's retention window. See [Snapshot retention](https://mag1cfrog.github.io/timeseries-table-format/concepts/table_root/#snapshot-retention).
 
 Both modes keep files modified at or after the cutoff and files outside the reserved path shapes.
 Apply takes the commit lock and rechecks retained references if the table advanced during planning.

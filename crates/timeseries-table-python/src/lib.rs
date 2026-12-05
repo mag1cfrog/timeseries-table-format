@@ -2626,7 +2626,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
         /// Inspect or delete expired files unreachable from retained table history.
         ///
-        /// Vacuum protects the latest snapshot and any snapshot superseded at or after the cutoff.
+        /// Vacuum protects the latest snapshot and any snapshot whose successor was prepared
+        /// or published at or after the cutoff.
         /// Apply can remove older files still needed by a stale handle or scan.
         ///
         /// An explicit cutoff must be timezone-aware and must not be in the future. Files modified at

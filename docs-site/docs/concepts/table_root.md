@@ -81,15 +81,16 @@ Tables start at version 1 and need no retention file until the boundary advances
 When `CURRENT` advances, readers see the new snapshot and all its file replacements together.
 For versions after the first, the writer then records the observed UTC time in a file such as
 `0000000002.published`. A slow commit therefore gives the files it replaces their full
-retention window. The window uses the UTC clocks of the process recording the observation
-and the process choosing the cutoff.
+retention window. Vacuum compares the cutoff with the later of the commit's preparation
+time and its observed publication time. If the writer's UTC clock moves backwards before
+publication, the later preparation time keeps the preceding snapshot available for longer.
 
 If a writer stops after publishing version 4 but before recording its time, vacuum keeps
 version 3 and its files. The next writer records its observation of version 4 before
 publishing version 5. On tables with gaps left by older writers, an applied vacuum records
-the missing observations that still protect snapshots. Each recovered observation starts a
-full retention window. If recording one fails, apply stops before advancing the boundary or
-deleting files. A retry keeps the observations already recorded.
+the missing observations that still protect snapshots. Vacuum uses the recovered observation as the
+publication time, so the predecessor stays available for at least a full window after recovery. If recording an observation fails, apply stops before advancing the boundary
+or deleting files. A retry keeps the observations already recorded.
 
 A dry-run leaves the boundary in place. Once vacuum advances it, a longer retention
 window cannot restore the expired versions.

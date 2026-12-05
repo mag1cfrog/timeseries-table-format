@@ -276,13 +276,13 @@ original files until [vacuum expires those snapshots](#vacuum-files-outside-the-
 cleanup of old segments, coverage files, and temporary row-update files. This includes
 segments replaced by compaction or row updates and files left by interrupted writes.
 Vacuum always keeps the latest snapshot. For a commit
-published at or after the cutoff, it also keeps the preceding snapshot and all later snapshots.
+prepared or published at or after the cutoff, it also keeps the preceding snapshot and all later snapshots.
 A replaced Parquet file or coverage sidecar can appear as `removable` once its last snapshot
 falls outside this range.
 
 If a publication timestamp is missing, a preview keeps the preceding snapshot, even when
 later commits exist. `table.vacuum(apply=True)` records any missing observations that still
-protect snapshots. The retention window for each predecessor starts at that observation.
+protect snapshots. The later of the preparation time and the recorded observation starts the predecessor's retention window.
 See [Snapshot retention](../concepts/table_root.md#snapshot-retention).
 
 Call `table.vacuum()` to preview candidates using the default seven-day retention window.

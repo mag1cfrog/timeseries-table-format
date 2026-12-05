@@ -210,6 +210,47 @@ async fn vacuum_preserves_compaction_inputs_until_a_missing_publication_has_aged
 }
 
 #[tokio::test]
+async fn compaction_uses_the_later_time_when_the_clock_moves_back_before_publication() -> TestResult
+{
+    use crate::table::VacuumMode;
+
+    let (dir, mut table) = populated().await?;
+    let compact = table.compact().await?;
+    let prepared = utc_datetime(2025, 6, 1, 0, 0, 0);
+    let published = prepared - chrono::Duration::hours(1);
+    for version in 1..=compact.starting_version {
+        set_commit_timestamp(dir.path(), version, published)?;
+    }
+    set_commit_timestamp(dir.path(), compact.committed_version, prepared)?;
+    std::fs::write(
+        dir.path()
+            .join(layout::publication_time_rel_path(compact.committed_version)),
+        published.to_rfc3339(),
+    )?;
+
+    for (cutoff, oldest) in [
+        (
+            published + chrono::Duration::minutes(1),
+            compact.starting_version,
+        ),
+        (prepared, compact.starting_version),
+        (
+            prepared + chrono::Duration::nanoseconds(1),
+            compact.committed_version,
+        ),
+    ] {
+        assert_eq!(
+            table
+                .vacuum(cutoff, VacuumMode::Apply)
+                .await?
+                .oldest_retained_version_after,
+            oldest
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn retention_gives_old_compaction_inputs_the_full_window_after_replacement() -> TestResult {
     use chrono::Duration;
 

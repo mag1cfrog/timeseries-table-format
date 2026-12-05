@@ -75,9 +75,9 @@ impl TimeSeriesTable {
 
     /// Preview the contiguous range of versions to retain for an inclusive UTC cutoff.
     ///
-    /// A version stays in the range until its successor's observed publication time is strictly
-    /// before the cutoff. The first commit at or after the cutoff therefore protects
-    /// its predecessor and every later version, even if a writer's clock goes backwards.
+    /// A commit protects its predecessor and all later versions if either its preparation time
+    /// or its observed publication time reaches the cutoff. A missing publication observation
+    /// also protects the predecessor.
     /// The range ends at this handle's version. An expired handle returns a snapshot-expired error.
     /// Call [`Self::refresh`] to include newer commits.
     ///
