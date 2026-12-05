@@ -998,8 +998,9 @@ def test_keep_existing_recovers_from_wrong_snapshot(tmp_path, entity_columns):
 
 
 @pytest.mark.parametrize("entity_columns", [[], ["symbol"]])
+@pytest.mark.parametrize("segment_sidecar", ["unrelated", "truncated", "missing"])
 def test_legacy_coverage_without_content_ids_uses_visible_parquet_keys(
-    tmp_path, entity_columns
+    tmp_path, entity_columns, segment_sidecar
 ):
     table = ttf.TimeSeriesTable.create(
         table_root=str(tmp_path),
@@ -1012,8 +1013,7 @@ def test_legacy_coverage_without_content_ids_uses_visible_parquet_keys(
     table.append(batch)
     table.append(batch.slice(0, 1), on_existing="keep_new")
 
-    # Restore a snapshot with legacy file names. Put a valid but unrelated bitmap
-    # at each unversioned coverage path, including the partially replaced segment's.
+    # Restore legacy paths for both the snapshot and the partially replaced segment.
     commit_path = tmp_path / "_timeseries_log" / "0000000003.json"
     commit = json.loads(commit_path.read_bytes())
     backup = tmp_path / "backup"
@@ -1034,7 +1034,10 @@ def test_legacy_coverage_without_content_ids_uses_visible_parquet_keys(
         else:
             continue
         path = Path(action[kind]["coverage_path"]).with_name("legacy.roar")
-        (tmp_path / path).write_bytes(_coverage_path(backup, 2, kind).read_bytes())
+        if kind == "UpdateTableCoverage" or segment_sidecar == "unrelated":
+            (tmp_path / path).write_bytes(_coverage_path(backup, 2, kind).read_bytes())
+        elif segment_sidecar == "truncated":
+            (tmp_path / path).write_bytes(b"x")
         action[kind]["coverage_path"] = path.as_posix()
     commit_path.write_text(json.dumps(commit))
     table = ttf.TimeSeriesTable.open(str(tmp_path))

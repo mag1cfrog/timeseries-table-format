@@ -25,15 +25,10 @@ pub(in crate::table::operations) enum CoverageSource<'a> {
     Snapshot,
 }
 
-impl<'a> CoverageSource<'a> {
+impl CoverageSource<'_> {
     // Current paths contain a content ID and may end in a per-attempt UUID.
     // Older paths without an ID need independent coverage from the data files.
-    fn segment_to_rescan(
-        self,
-        path: &Path,
-        index: &IndexSpec,
-        bytes: &[u8],
-    ) -> Result<Option<&'a SegmentMeta>, CoverageSidecarError> {
+    fn content_digest(self, path: &Path) -> Option<&str> {
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -44,17 +39,20 @@ impl<'a> CoverageSource<'a> {
                 .split_once('-')
                 .and_then(|(_, name)| name.strip_prefix("tblcov-")),
         };
-        let Some(digest) = id
-            .and_then(|id| id.split('-').next())
+        id.and_then(|id| id.split('-').next())
             .filter(|digest| digest.len() == 32 && digest.bytes().all(|c| c.is_ascii_hexdigit()))
-        else {
-            return match self {
-                Self::Segment(segment) => Ok(Some(segment)),
-                Self::Snapshot => Err(CoverageSidecarError::UnverifiedSnapshot {
-                    path: path.display().to_string(),
-                }),
-            };
-        };
+    }
+
+    fn verify_digest(
+        self,
+        path: &Path,
+        digest: Option<&str>,
+        index: &IndexSpec,
+        bytes: &[u8],
+    ) -> Result<(), CoverageSidecarError> {
+        let digest = digest.ok_or_else(|| CoverageSidecarError::UnverifiedSnapshot {
+            path: path.display().to_string(),
+        })?;
         let computed_id = match (self, index.entity_columns.is_empty()) {
             (Self::Segment(_), true) => segment_coverage_id_v2(index, bytes),
             (Self::Segment(_), false) => segment_entity_coverage_id_v1(index, bytes),
@@ -66,7 +64,7 @@ impl<'a> CoverageSource<'a> {
                 path: path.display().to_string(),
             });
         }
-        Ok(None)
+        Ok(())
     }
 }
 
@@ -76,9 +74,8 @@ impl TimeSeriesTable {
         path: &Path,
         source: CoverageSource<'_>,
     ) -> Result<Coverage, CoverageSidecarError> {
-        let bytes = read_all_bytes(self.location().as_ref(), path).await?;
-        let coverage = coverage_from_bytes(&bytes)?;
-        if let Some(segment) = source.segment_to_rescan(path, self.index_spec(), &bytes)? {
+        let digest = source.content_digest(path);
+        if let (CoverageSource::Segment(segment), None) = (source, digest) {
             let selection = segment.visible_row_selection(self.location()).await?;
             return Ok(compute_selected_global_coverage(
                 self.location(),
@@ -88,6 +85,9 @@ impl TimeSeriesTable {
             )
             .await?);
         }
+        let bytes = read_all_bytes(self.location().as_ref(), path).await?;
+        let coverage = coverage_from_bytes(&bytes)?;
+        source.verify_digest(path, digest, self.index_spec(), &bytes)?;
         Ok(coverage)
     }
 
@@ -96,21 +96,23 @@ impl TimeSeriesTable {
         path: &Path,
         source: CoverageSource<'_>,
     ) -> Result<EntityCoverage, CoverageSidecarError> {
-        let bytes = read_all_bytes(self.location().as_ref(), path).await?;
-        let coverage = entity_coverage_from_bytes(&bytes)?;
-        ensure_entity_coverage_identity_schema(&coverage, self)?;
-        if let Some(segment) = source.segment_to_rescan(path, self.index_spec(), &bytes)? {
+        let digest = source.content_digest(path);
+        if let (CoverageSource::Segment(segment), None) = (source, digest) {
             let selection = segment.visible_row_selection(self.location()).await?;
-            let actual = compute_selected_entity_coverage(
+            let coverage = compute_selected_entity_coverage(
                 self.location(),
                 Path::new(&segment.path),
                 self.index_spec(),
                 selection,
             )
             .await?;
-            ensure_entity_coverage_identity_schema(&actual, self)?;
-            return Ok(actual);
+            ensure_entity_coverage_identity_schema(&coverage, self)?;
+            return Ok(coverage);
         }
+        let bytes = read_all_bytes(self.location().as_ref(), path).await?;
+        let coverage = entity_coverage_from_bytes(&bytes)?;
+        ensure_entity_coverage_identity_schema(&coverage, self)?;
+        source.verify_digest(path, digest, self.index_spec(), &bytes)?;
         Ok(coverage)
     }
 }
