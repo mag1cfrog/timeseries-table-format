@@ -744,12 +744,22 @@ async fn apply_vacuum_candidates(
 }
 
 impl TimeSeriesTable {
+    /// Run vacuum with the default retention window of seven days.
+    /// See [`Self::vacuum`] for snapshot expiration and file deletion behavior.
+    pub async fn vacuum_with_default_retention(
+        &self,
+        mode: VacuumMode,
+    ) -> Result<VacuumReport, TableError> {
+        self.vacuum(Utc::now() - chrono::TimeDelta::days(7), mode)
+            .await
+    }
+
     /// Inspect or delete expired files unreachable from retained table history.
     ///
     /// Both modes protect files live in any retained snapshot, using
     /// [`Self::versions_to_retain_since`] at the latest published version. They also
-    /// keep files modified at or after `older_than`. Pass `None` for the default
-    /// seven-day window. A future cutoff is rejected.
+    /// keep files modified at or after `older_than`. Use [`Self::vacuum_with_default_retention`]
+    /// for the default seven-day window. A future cutoff is rejected.
     /// Only managed files under `data/` and `_coverage/` are eligible.
     ///
     /// Apply publishes the oldest retained version before deleting files, even when there
@@ -775,15 +785,11 @@ impl TimeSeriesTable {
     )]
     pub async fn vacuum(
         &self,
-        older_than: impl Into<Option<DateTime<Utc>>>,
+        older_than: DateTime<Utc>,
         mode: VacuumMode,
     ) -> Result<VacuumReport, TableError> {
         let result: Result<VacuumReport, VacuumError> = async {
-            let now = Utc::now();
-            let older_than = older_than
-                .into()
-                .unwrap_or_else(|| now - chrono::TimeDelta::days(7));
-            if older_than > now {
+            if older_than > Utc::now() {
                 return Err(VacuumError::FutureCutoff { older_than });
             }
             let oldest = self.log.load_oldest_retained_version().await?;
@@ -1996,6 +2002,26 @@ mod tests {
         );
         assert!(!temp.path().join(first).exists());
         assert!(temp.path().join(failed).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vacuum_accepts_an_inferred_cutoff_and_offers_a_seven_day_default() -> TestResult {
+        let temp = TempDir::new()?;
+        let table =
+            TimeSeriesTable::create(TableLocation::local(temp.path()), make_basic_table_meta())
+                .await?;
+        let explicit = table
+            .vacuum("2025-01-01T00:00:00Z".parse()?, VacuumMode::DryRun)
+            .await?;
+        assert_eq!(explicit.older_than, utc_datetime(2025, 1, 1, 0, 0, 0));
+
+        let week = Duration::days(7);
+        let before = Utc::now() - week;
+        let preview = table
+            .vacuum_with_default_retention(VacuumMode::DryRun)
+            .await?;
+        assert!((before..=Utc::now() - week).contains(&preview.older_than));
         Ok(())
     }
 
