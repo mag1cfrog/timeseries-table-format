@@ -296,6 +296,10 @@ reason. `already_absent` means vacuum found a candidate missing before deletion;
 size is counted in `already_absent_bytes`, not `deleted_bytes`. The report also provides matching
 file and byte totals.
 
+For `reason == "referenced_by_commit"`, `referenced_by_commit_version` is the first retained
+snapshot that uses the file. For example, if version 2 added the file and version 3 still
+uses it, the field reports 3 once version 3 is the oldest retained snapshot.
+
 Apply mode can remove some files before a later deletion fails. In that case,
 `VacuumApplyError.partial_report` records the completed deletions and the remaining candidates;
 `VacuumApplyError.path` identifies the file that failed. The exception is also a `StorageError`,

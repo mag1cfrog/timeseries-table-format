@@ -277,7 +277,7 @@ escaped. The reason values are:
 
 | Reason | Meaning |
 |--------|---------|
-| `referenced_by_commit` | A retained commit references the file |
+| `referenced_by_commit` | `referenced_by_commit_version` is the first retained snapshot that uses the file, including files inherited from an earlier version |
 | `within_retention` | The file is not older than the cutoff |
 | `changed_since_planning` | The file's size or modification time differed from planning |
 | `unrecognized_artifact` | The file is inside a scanned directory but its path is not reserved |

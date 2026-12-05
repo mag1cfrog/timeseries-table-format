@@ -65,7 +65,7 @@ impl VacuumArtifactDisposition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VacuumArtifactReason {
-    /// A retained commit references this path.
+    /// A retained snapshot uses this path, possibly through an earlier commit.
     ReferencedByCommit {
         /// First retained snapshot that uses the path.
         version: u64,
@@ -76,7 +76,7 @@ pub enum VacuumArtifactReason {
     ChangedSincePlanning,
     /// The file is below a scanned directory but does not have a reserved managed shape.
     UnrecognizedArtifact,
-    /// The file is expired and no retained commit references it.
+    /// The file is expired and no retained snapshot uses it.
     Unreferenced,
     /// The expired, unreferenced Parquet file has no readable valid footer.
     InvalidOrUnreadableParquet,
