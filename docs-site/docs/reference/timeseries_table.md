@@ -307,7 +307,7 @@ Apply mode can remove some files before a later deletion fails. In that case,
 `VacuumApplyError.path` identifies the file that failed. The exception is also a `StorageError`,
 so existing storage-error handlers continue to catch it.
 
-**Recovering from a directory sync failure.** If apply publishes `OLDEST_RETAINED`
+**Recovering from a directory sync failure on Unix.** If apply publishes `OLDEST_RETAINED`
 and then fails to sync the log directory, Python raises
 a `StorageError` without a partial report. Earlier snapshots may already be unavailable even
 though this attempt has not deleted any files.
@@ -322,8 +322,10 @@ print(preview.oldest_retained_version_before)
 ```
 
 The `before` field shows the boundary the dry-run observed. The `after` field shows what
-apply would retain. Once storage is healthy, retry with the same cutoff to confirm the
-boundary is durable and finish deleting eligible files.
+apply would retain. Once storage is healthy, retry with the same cutoff. On Unix, apply
+syncs the log directory before deleting eligible files. On non-Unix systems, including
+Windows, apply skips directory sync, so a successful retry cannot confirm that the
+boundary will survive a power loss.
 
 ```python
 report = table.vacuum(cutoff, apply=True)
