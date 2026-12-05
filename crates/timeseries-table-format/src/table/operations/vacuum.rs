@@ -453,20 +453,40 @@ async fn include_retained_file_aliases<'a>(
     listed: impl Iterator<Item = &'a str>,
 ) -> Result<(), StorageError> {
     let location = table.location().as_ref();
-    let mut first_versions = HashMap::<_, u64>::new();
+    let mut resolver = storage::FileLinkResolver::default();
+    let mut references = HashMap::<_, HashMap<_, u64>>::new();
     for (key, &version) in retained.iter() {
-        if let Some(id) = storage::local_object_id(location, Path::new(key)).await? {
-            let first = first_versions.entry(id).or_insert(version);
+        if let Some((id, entry)) = resolver.identify(location, Path::new(key)).await? {
+            let first = references
+                .entry(id)
+                .or_default()
+                .entry(entry)
+                .or_insert(version);
             *first = (*first).min(version);
         }
     }
-    if !first_versions.is_empty() {
-        for key in listed {
-            if let Some(id) = storage::local_object_id(location, Path::new(key)).await?
-                && let Some(&version) = first_versions.get(&id)
-            {
-                retained.insert(key.to_owned(), version);
-            }
+    if references.is_empty() {
+        return Ok(());
+    }
+    for key in listed {
+        let Some((id, entry)) = resolver.identify(location, Path::new(key)).await? else {
+            continue;
+        };
+        let Some(versions) = references.get(&id) else {
+            continue;
+        };
+        // With an uncertain directory entry, protect every possible name for the inode.
+        let version = if entry.is_some() {
+            versions
+                .get(&entry)
+                .into_iter()
+                .chain(versions.get(&None))
+                .min()
+        } else {
+            versions.values().min()
+        };
+        if let Some(&version) = version {
+            retained.insert(key.to_owned(), version);
         }
     }
     Ok(())
@@ -972,6 +992,57 @@ mod tests {
         assert_eq!(applied.deleted_files, 1);
         assert!(!dir.path().join(orphan).exists());
         assert_eq!(fs::read(dir.path().join(referenced))?, b"coverage");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vacuum_removes_only_unreferenced_hard_links() -> TestResult {
+        let dir = TempDir::new()?;
+        let location = TableLocation::local(dir.path());
+        let table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
+        let live = "_coverage/table/live.roar";
+        let orphans = ["_coverage/table/old.roar", "_coverage/segments/live.roar"];
+        write_new(location.as_ref(), Path::new(live), b"coverage").await?;
+        fs::create_dir_all(dir.path().join("_coverage/segments"))?;
+        for orphan in orphans {
+            fs::hard_link(dir.path().join(live), dir.path().join(orphan))?;
+        }
+        std::os::unix::fs::symlink(live, dir.path().join("current.roar"))?;
+        mark_expired(&dir.path().join(live))?;
+        let cutoff = expired_cutoff();
+        let stale = table.vacuum(cutoff, VacuumMode::DryRun).await?;
+        table
+            .log
+            .commit_with_expected_version(
+                1,
+                vec![LogAction::UpdateTableCoverage {
+                    index_kind: table.index_spec().kind.clone(),
+                    coverage_path: "current.roar".into(),
+                }],
+            )
+            .await?;
+
+        let preview = table.vacuum(cutoff, VacuumMode::DryRun).await?;
+        assert_eq!(
+            artifact(&preview, live).reason,
+            VacuumArtifactReason::ReferencedByCommit { version: 2 }
+        );
+        assert_eq!(preview.removable_files, 2);
+        for orphan in orphans {
+            assert_eq!(
+                artifact(&preview, orphan).disposition,
+                VacuumArtifactDisposition::Removable
+            );
+        }
+        let applied =
+            apply_vacuum_candidates(&table, cutoff, 1..=stale.table_version, stale.artifacts)
+                .await?;
+        assert_eq!(applied.deleted_files, 2);
+        assert_eq!(fs::read(dir.path().join("current.roar"))?, b"coverage");
+        for orphan in orphans {
+            assert!(!dir.path().join(orphan).exists());
+        }
         Ok(())
     }
 

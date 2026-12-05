@@ -1,13 +1,17 @@
+#[cfg(any(test, unix))]
+use std::collections::HashMap;
+
 #[cfg(test)]
 use futures::channel::oneshot;
 use parquet::arrow::async_reader::AsyncFileReader;
 use snafu::{Backtrace, prelude::*};
 #[cfg(test)]
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{LazyLock, Mutex},
 };
 use std::{
+    ffi::OsString,
     io,
     path::{Path, PathBuf},
     time::SystemTime,
@@ -1226,6 +1230,12 @@ pub(crate) type LocalObjectId = (u64, u64);
 #[cfg(not(unix))]
 pub(crate) type LocalObjectId = PathBuf;
 
+#[cfg(unix)]
+fn unix_object_id(metadata: &std::fs::Metadata) -> LocalObjectId {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
 /// Identify the target after following links. Unix device and inode also survive bind mounts.
 pub(crate) async fn local_object_id(
     location: &StorageLocation,
@@ -1233,13 +1243,16 @@ pub(crate) async fn local_object_id(
 ) -> StorageResult<Option<LocalObjectId>> {
     let path = join_local(location, key)?;
     #[cfg(unix)]
-    let result = fs::metadata(&path).await.map(|metadata| {
-        use std::os::unix::fs::MetadataExt;
-        (metadata.dev(), metadata.ino())
-    });
+    let result = fs::metadata(&path)
+        .await
+        .map(|metadata| unix_object_id(&metadata));
     #[cfg(not(unix))]
     let result = fs::canonicalize(&path).await;
 
+    optional_lookup(key, result)
+}
+
+fn optional_lookup<T>(key: &Path, result: io::Result<T>) -> StorageResult<Option<T>> {
     match result {
         Ok(id) => Ok(Some(id)),
         Err(error)
@@ -1253,6 +1266,79 @@ pub(crate) async fn local_object_id(
         Err(error) => Err(StorageBackendError::from(error)).context(OtherIoSnafu {
             path: key.display().to_string(),
         }),
+    }
+}
+
+/// An inode alone suffices unless multiple names can be unlinked independently.
+pub(crate) type HardLinkEntry = (LocalObjectId, OsString);
+
+#[derive(Default)]
+pub(crate) struct FileLinkResolver {
+    #[cfg(unix)]
+    directories: HashMap<LocalObjectId, HashMap<OsString, u64>>,
+}
+
+impl FileLinkResolver {
+    pub(crate) async fn identify(
+        &mut self,
+        location: &StorageLocation,
+        key: &Path,
+    ) -> StorageResult<Option<(LocalObjectId, Option<HardLinkEntry>)>> {
+        #[cfg(not(unix))]
+        return Ok(local_object_id(location, key).await?.map(|id| (id, None)));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let path = join_local(location, key)?;
+            let result = async {
+                let metadata = fs::metadata(&path).await?;
+                let id = unix_object_id(&metadata);
+                let entry = if metadata.nlink() > 1 {
+                    self.hard_link_entry(&path, id).await?
+                } else {
+                    None
+                };
+                Ok((id, entry))
+            }
+            .await;
+            optional_lookup(key, result)
+        }
+    }
+
+    #[cfg(unix)]
+    async fn hard_link_entry(
+        &mut self,
+        path: &Path,
+        file: LocalObjectId,
+    ) -> io::Result<Option<HardLinkEntry>> {
+        use std::collections::hash_map::Entry;
+        let target = fs::canonicalize(path).await?;
+        let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+            return Ok(None);
+        };
+        let directory = unix_object_id(&fs::metadata(parent).await?);
+        if file.0 != directory.0 {
+            return Ok(None);
+        }
+        let names = match self.directories.entry(directory) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let mut names = HashMap::new();
+                let mut children = match fs::read_dir(parent).await {
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        return Ok(None);
+                    }
+                    result => result?,
+                };
+                while let Some(child) = children.next_entry().await? {
+                    names.insert(child.file_name(), child.ino());
+                }
+                entry.insert(names)
+            }
+        };
+        // An alternate spelling or file mount may resolve without naming this inode in the directory.
+        Ok((names.get(name) == Some(&file.1)).then(|| (directory, name.to_owned())))
     }
 }
 
