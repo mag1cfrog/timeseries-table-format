@@ -200,20 +200,19 @@ impl DataSource for BitmapScan {
         let projector =
             projection.make_projector_with_schema_metadata(&stream.schema(), &self.schema)?;
         let row_number_index = self.row_number_index;
+        let metrics = BaselineMetrics::new(&self.metrics(), partition);
+        let elapsed_compute = metrics.elapsed_compute().clone();
         let batches = stream.map(move |result| {
-            let visible = mask.filter(result?, row_number_index)?;
+            let batch = result?;
+            let _timer = elapsed_compute.timer();
+            let visible = mask.filter(batch, row_number_index)?;
             projector.project_batch(&visible)
         });
         let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&self.schema),
             batches,
         ));
-        Ok(Box::pin(LimitStream::new(
-            stream,
-            0,
-            self.limit,
-            BaselineMetrics::new(&self.metrics(), partition),
-        )))
+        Ok(Box::pin(LimitStream::new(stream, 0, self.limit, metrics)))
     }
 
     fn try_swapping_with_projection(
