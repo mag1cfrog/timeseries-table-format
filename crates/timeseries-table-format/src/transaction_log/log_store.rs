@@ -282,11 +282,34 @@ impl TransactionLogStore {
         Ok(())
     }
 
-    pub(crate) async fn retained_predecessor(
+    /// Read sequential commits, reusing a successor already decoded to bound publication time.
+    pub(crate) async fn read_commit_for_replay(
+        &self,
+        version: u64,
+        latest: u64,
+        cutoff: Option<DateTime<Utc>>,
+        prefetched: &mut Option<(Commit, bool)>,
+    ) -> Result<(Commit, bool, Option<u64>), CommitError> {
+        let (commit, has_unknown_action) = match prefetched.take() {
+            Some(next) => next,
+            None => self.load_commit_with_unknown_action_flag(version).await?,
+        };
+        let first_retained = match cutoff {
+            Some(cutoff) => {
+                self.retained_predecessor(&commit, latest, cutoff, prefetched)
+                    .await?
+            }
+            None => None,
+        };
+        Ok((commit, has_unknown_action, first_retained))
+    }
+
+    async fn retained_predecessor(
         &self,
         commit: &Commit,
         latest: u64,
         cutoff: DateTime<Utc>,
+        prefetched: &mut Option<(Commit, bool)>,
     ) -> Result<Option<u64>, CommitError> {
         if commit.timestamp >= cutoff {
             return Ok(Some(commit.version.saturating_sub(1).max(1)));
@@ -298,7 +321,12 @@ impl TransactionLogStore {
             Some(time) => time,
             // Older writers observed CURRENT before constructing the next commit.
             None if commit.version < latest => {
-                self.load_commit(commit.version + 1).await?.timestamp
+                let next = self
+                    .load_commit_with_unknown_action_flag(commit.version + 1)
+                    .await?;
+                let timestamp = next.0.timestamp;
+                *prefetched = Some(next);
+                timestamp
             }
             None => return Ok(Some(commit.version - 1)),
         };

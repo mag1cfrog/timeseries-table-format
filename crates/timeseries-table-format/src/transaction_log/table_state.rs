@@ -147,19 +147,17 @@ impl TransactionLogStore {
         let mut persisted_segment_layouts = Vec::new();
         let mut first_unknown_action_version = None;
         let mut first_retained = None;
+        let mut prefetched = None;
         for v in (base_version + 1)..=current_version {
-            let (commit, has_unknown_action) = self.load_commit_with_unknown_action_flag(v).await?;
+            let cutoff = retention_cutoff.filter(|_| first_retained.is_none());
+            let (commit, has_unknown_action, retained) = self
+                .read_commit_for_replay(v, current_version, cutoff, &mut prefetched)
+                .await?;
+            first_retained = first_retained.or(retained);
             if has_unknown_action {
                 first_unknown_action_version.get_or_insert(v);
             }
 
-            if let Some(cutoff) = retention_cutoff
-                && first_retained.is_none()
-            {
-                first_retained = self
-                    .retained_predecessor(&commit, current_version, cutoff)
-                    .await?;
-            }
             observe(&commit, &segments, table_coverage.as_ref(), first_retained);
             let mut commit_has_subsecond_coverage = false;
             for action in commit.actions {
@@ -534,6 +532,35 @@ mod tests {
         assert_eq!(state.table_meta, meta);
         assert!(state.segments.contains_key(&seg2.path));
         assert!(!state.segments.contains_key(&seg1.path));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_replay_reads_a_legacy_successor_once_and_keeps_its_unknown_action_flag()
+    -> TestResult {
+        let (dir, store) = create_test_log_store();
+        store
+            .commit_with_expected_version(0, vec![LogAction::UpdateTableMeta(sample_table_meta())])
+            .await?;
+        store.commit_with_expected_version(1, vec![]).await?;
+        store.commit_with_expected_version(2, vec![]).await?;
+        std::fs::remove_file(dir.path().join(layout::publication_time_rel_path(2)))?;
+        let successor = dir.path().join(layout::commit_rel_path(3));
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&successor)?)?;
+        json["actions"] = serde_json::json!([{"FutureAction": {}}]);
+        std::fs::write(&successor, serde_json::to_vec(&json)?)?;
+
+        let cutoff = chrono::Utc::now() + chrono::Duration::days(1);
+        let (state, unknown) = store
+            .replay_commits(None, 3, Some(cutoff), |commit, _, _, _| {
+                if commit.version == 2 {
+                    // Any second read of the prefetched successor must now fail.
+                    std::fs::remove_file(&successor).unwrap();
+                }
+            })
+            .await?;
+        assert_eq!(state.version, 3);
+        assert_eq!(unknown, Some(3));
         Ok(())
     }
 

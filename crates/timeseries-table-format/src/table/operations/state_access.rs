@@ -91,13 +91,13 @@ impl TimeSeriesTable {
         let latest = self.state.version;
         let retained = self.ensure_snapshot_retained().await?;
         let result: Result<_, CommitError> = async {
+            let mut prefetched = None;
             for version in 1..=latest {
-                let commit = self.log.load_commit(version).await?;
-                if let Some(first) = self
+                let (_, _, first) = self
                     .log
-                    .retained_predecessor(&commit, latest, cutoff)
-                    .await?
-                {
+                    .read_commit_for_replay(version, latest, Some(cutoff), &mut prefetched)
+                    .await?;
+                if let Some(first) = first {
                     return Ok(first.max(retained)..=latest);
                 }
             }
