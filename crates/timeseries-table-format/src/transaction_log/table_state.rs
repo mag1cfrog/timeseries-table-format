@@ -94,32 +94,36 @@ impl TransactionLogStore {
     /// checkpoint or missing subsequent commit is reported as an error.
     pub async fn rebuild_table_state(&self) -> Result<TableState, CommitError> {
         let (checkpoint, current) = self.load_checkpoint_for_replay().await?;
-        self.replay_commits(checkpoint, current, |_, _| {})
+        self.replay_commits(checkpoint, current, None, |_, _, _, _| {})
             .await
             .map(|(state, _)| state)
     }
 
-    /// Replay every commit for callers that need the history. Report the first
-    /// unknown action so checkpoint writers can reject an incomplete snapshot.
-    pub(crate) async fn replay_full_history<F>(
+    /// Rebuild state from every commit through CURRENT and report the first version
+    /// with an unknown action so checkpoint writers can reject an incomplete snapshot.
+    pub(crate) async fn replay_full_history(
         &self,
-        observe: F,
-    ) -> Result<(TableState, Option<u64>), CommitError>
-    where
-        F: FnMut(u64, &LogAction),
-    {
+    ) -> Result<(TableState, Option<u64>), CommitError> {
         let current = self.load_current_version().await?;
-        self.replay_commits(None, current, observe).await
+        self.replay_commits(None, current, None, |_, _, _, _| {})
+            .await
     }
 
-    async fn replay_commits<F>(
+    /// Observe each commit with its live segments and table coverage before applying its actions.
+    pub(crate) async fn replay_commits<F>(
         &self,
         checkpoint: Option<TableState>,
         current_version: u64,
+        mut retention: Option<&mut SnapshotRetention<'_>>,
         mut observe: F,
     ) -> Result<(TableState, Option<u64>), CommitError>
     where
-        F: FnMut(u64, &LogAction),
+        F: FnMut(
+            &Commit,
+            &HashMap<String, SegmentMeta>,
+            Option<&TableCoveragePointer>,
+            Option<u64>,
+        ),
     {
         #[cfg(feature = "test-counters")]
         REBUILD_TABLE_STATE_COUNT.with(|c| c.set(c.get() + 1));
@@ -144,14 +148,22 @@ impl TransactionLogStore {
         let mut first_unknown_action_version = None;
         for v in (base_version + 1)..=current_version {
             let (commit, has_unknown_action) = self.load_commit_with_unknown_action_flag(v).await?;
+            if let Some(window) = retention.as_deref_mut() {
+                window.observe(self, &commit).await?;
+            }
             if has_unknown_action {
                 first_unknown_action_version.get_or_insert(v);
             }
 
+            observe(
+                &commit,
+                &segments,
+                table_coverage.as_ref(),
+                retention.as_ref().and_then(|r| r.first_retained),
+            );
             let mut has_deletion_vector = false;
             let mut commit_has_subsecond_coverage = false;
             for action in commit.actions {
-                observe(v, &action);
                 match action {
                     LogAction::AddSegment(meta) => {
                         validate_persisted_storage_path(&meta.path, "segment path")?;
@@ -542,7 +554,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_full_history_observes_each_action_once() -> TestResult {
+    async fn retention_replay_reports_unknown_actions_after_a_missing_observation() -> TestResult {
+        let (dir, store) = create_test_log_store();
+        store
+            .commit_with_expected_version(0, vec![LogAction::UpdateTableMeta(sample_table_meta())])
+            .await?;
+        store.commit_with_expected_version(1, vec![]).await?;
+        store.commit_with_expected_version(2, vec![]).await?;
+        std::fs::remove_file(dir.path().join(layout::publication_time_rel_path(2)))?;
+        let successor = dir.path().join(layout::commit_rel_path(3));
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&successor)?)?;
+        json["actions"] = serde_json::json!([{"FutureAction": {}}]);
+        std::fs::write(&successor, serde_json::to_vec(&json)?)?;
+
+        let cutoff = chrono::Utc::now() + chrono::Duration::days(1);
+        let mut unobserved = Vec::new();
+        let mut retention = SnapshotRetention::new(cutoff, 1, Some(&mut unobserved));
+        let (state, unknown) = store
+            .replay_commits(None, 3, Some(&mut retention), |_, _, _, _| {})
+            .await?;
+        assert_eq!(unobserved, [2]);
+        assert_eq!(state.version, 3);
+        assert_eq!(unknown, Some(3));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replay_commits_observes_the_snapshot_before_each_commit() -> TestResult {
         let (_tmp, store) = create_test_log_store();
         let segment = sample_segment("seg1");
         store
@@ -554,17 +592,19 @@ mod tests {
                 ],
             )
             .await?;
-        store
+        let current = store
             .commit_with_expected_version(1, vec![LogAction::RemoveSegment { path: segment.path }])
             .await?;
         let mut observed_versions = Vec::new();
 
         let (state, _) = store
-            .replay_full_history(|version, _| observed_versions.push(version))
+            .replay_commits(None, current, None, |commit, live, _, _| {
+                observed_versions.push((commit.version, live.len()))
+            })
             .await?;
 
         assert_eq!(state.version, 2);
-        assert_eq!(observed_versions, [1, 1, 2]);
+        assert_eq!(observed_versions, [(1, 0), (2, 1)]);
         Ok(())
     }
 

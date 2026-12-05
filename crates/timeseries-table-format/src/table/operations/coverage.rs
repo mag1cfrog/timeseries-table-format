@@ -6,6 +6,9 @@
 //!   index granularity compatibility.
 //! - Falling back to unioning segment coverage sidecars when the snapshot
 //!   pointer is missing or unreadable (strict vs recovery modes).
+//!
+//! Coverage queries check snapshot retention before reading sidecars. If vacuum
+//! has expired the handle's version, refresh the handle before retrying.
 
 mod error;
 mod sidecar;
@@ -375,11 +378,13 @@ impl TimeSeriesTable {
     /// recovery from segments if needed.
     ///
     /// # Errors
+    /// A failed snapshot retention check returns [`TableError::StateAccess`].
+    ///
     /// Returns [`TableError::CoverageQuery`] containing
     /// [`CoverageQueryError::InvalidRange`] when the endpoints do not match the
     /// table index or `start >= end`, or
     /// [`CoverageQueryError::EntityIdentityRequired`] when the table has entity
-    /// columns. Snapshot and interval mapping failures retain their typed
+    /// columns. Coverage bitmap and interval mapping failures retain their typed
     /// sources in the same operation error.
     ///
     /// # Examples
@@ -399,6 +404,7 @@ impl TimeSeriesTable {
         S: Into<IndexValue>,
         E: Into<IndexValue>,
     {
+        self.ensure_snapshot_retained().await?;
         async {
             self.ensure_global_coverage_query()?;
             let range = self.interval_ids_for_query_range(start, end)?;
@@ -418,6 +424,8 @@ impl TimeSeriesTable {
     /// included. A complete identity not present in the table has zero coverage.
     ///
     /// # Errors
+    /// A failed snapshot retention check returns [`TableError::StateAccess`].
+    ///
     /// Returns a typed entity identity error for missing, duplicate, unexpected,
     /// or unconfigured entity columns. Range and sidecar errors retain the same
     /// behavior as [`TimeSeriesTable::coverage_ratio_for_range`].
@@ -451,6 +459,7 @@ impl TimeSeriesTable {
         S: Into<IndexValue>,
         E: Into<IndexValue>,
     {
+        self.ensure_snapshot_retained().await?;
         async {
             let identity = self.resolve_entity_identity(entity)?;
             let range = self.interval_ids_for_query_range(start, end)?;
@@ -471,11 +480,13 @@ impl TimeSeriesTable {
     /// entity columns.
     ///
     /// # Errors
+    /// A failed snapshot retention check returns [`TableError::StateAccess`].
+    ///
     /// Returns [`TableError::CoverageQuery`] containing
     /// [`CoverageQueryError::InvalidRange`] when the endpoints do not match the
     /// table index or `start >= end`, or
     /// [`CoverageQueryError::EntityIdentityRequired`] when the table has entity
-    /// columns. Snapshot and interval mapping failures retain their typed
+    /// columns. Coverage bitmap and interval mapping failures retain their typed
     /// sources in the same operation error.
     ///
     /// # Examples
@@ -495,6 +506,7 @@ impl TimeSeriesTable {
         S: Into<IndexValue>,
         E: Into<IndexValue>,
     {
+        self.ensure_snapshot_retained().await?;
         async {
             self.ensure_global_coverage_query()?;
             let range = self.interval_ids_for_query_range(start, end)?;
@@ -515,10 +527,12 @@ impl TimeSeriesTable {
     /// entire requested range.
     ///
     /// # Errors
+    /// A failed snapshot retention check returns [`TableError::StateAccess`].
+    ///
     /// Returns a typed entity identity error for missing, duplicate, unexpected,
     /// or unconfigured entity columns. It returns
     /// [`CoverageQueryError::InvalidRange`] inside [`TableError::CoverageQuery`]
-    /// for invalid half-open range endpoints and retains typed snapshot and
+    /// for invalid half-open range endpoints and retains typed coverage bitmap and
     /// interval mapping sources in the same operation error.
     pub async fn max_gap_len_for_entity_range<S, E>(
         &self,
@@ -530,6 +544,7 @@ impl TimeSeriesTable {
         S: Into<IndexValue>,
         E: Into<IndexValue>,
     {
+        self.ensure_snapshot_retained().await?;
         async {
             let identity = self.resolve_entity_identity(entity)?;
             let range = self.interval_ids_for_query_range(start, end)?;
@@ -554,10 +569,12 @@ impl TimeSeriesTable {
     /// - This identity-free query is only valid for tables without configured entity columns.
     ///
     /// # Errors
+    /// A failed snapshot retention check returns [`TableError::StateAccess`].
+    ///
     /// Returns [`TableError::CoverageQuery`] containing
     /// [`CoverageQueryError::InvalidRange`] when `end` does not match the table
     /// index or [`CoverageQueryError::EntityIdentityRequired`] when the table
-    /// has entity columns. Endpoint mapping and snapshot failures retain their
+    /// has entity columns. Endpoint mapping and coverage bitmap failures retain their
     /// typed sources in the same operation error.
     ///
     /// # Examples
@@ -579,6 +596,7 @@ impl TimeSeriesTable {
     where
         E: Into<IndexValue>,
     {
+        self.ensure_snapshot_retained().await?;
         async {
             self.ensure_global_coverage_query()?;
             let end = end.into();
@@ -609,11 +627,13 @@ impl TimeSeriesTable {
     /// `None`, as does a zero-length window.
     ///
     /// # Errors
+    /// A failed snapshot retention check returns [`TableError::StateAccess`].
+    ///
     /// Returns a typed entity identity error for missing, duplicate, unexpected,
     /// or unconfigured entity columns. It returns
     /// [`CoverageQueryError::InvalidRange`] inside [`TableError::CoverageQuery`]
     /// when `end` does not match the table index and retains typed endpoint
-    /// mapping and snapshot sources in the same operation error.
+    /// mapping and coverage bitmap sources in the same operation error.
     pub async fn last_fully_covered_window_for_entity<E>(
         &self,
         entity: &[(&str, EntityValue)],
@@ -623,6 +643,7 @@ impl TimeSeriesTable {
     where
         E: Into<IndexValue>,
     {
+        self.ensure_snapshot_retained().await?;
         async {
             let identity = self.resolve_entity_identity(entity)?;
             let end = end.into();
@@ -1905,6 +1926,107 @@ mod tests {
 
         let none = table.last_fully_covered_window(ts_end, 3).await?;
         assert!(none.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vacuum_expires_global_and_entity_coverage_queries_until_refresh() -> TestResult {
+        use crate::table::{TableStateAccessError, VacuumMode, test_util::set_commit_timestamp};
+
+        let (global_dir, mut global) = make_table().await?;
+        let entity_dir = TempDir::new()?;
+        let mut entity = TimeSeriesTable::create(
+            TableLocation::local(entity_dir.path()),
+            make_basic_table_meta(),
+        )
+        .await?;
+        let start = ts_from_secs(0);
+        let end = ts_from_secs(120);
+        let cutoff = ts_from_secs(1);
+        let identity = [("symbol", EntityValue::from("A"))];
+        for (dir, reader) in [(&global_dir, &mut global), (&entity_dir, &mut entity)] {
+            let row = TestRow {
+                ts_millis: 1_000,
+                symbol: "A",
+                price: 1.0,
+            };
+            append_segment(reader, dir, "data/first.parquet", &[row]).await?;
+            let mut writer = reader.clone();
+            append_segment(
+                &mut writer,
+                dir,
+                "data/second.parquet",
+                &[TestRow {
+                    ts_millis: 61_000,
+                    symbol: "A",
+                    price: 2.0,
+                }],
+            )
+            .await?;
+            for version in 1..=writer.state().version {
+                set_commit_timestamp(dir.path(), version, start)?;
+            }
+            writer.vacuum(cutoff, VacuumMode::DryRun).await?;
+        }
+        assert_eq!(global.coverage_ratio_for_range(start, end).await?, 0.5);
+        assert_eq!(
+            entity
+                .coverage_ratio_for_entity_range(&identity, start, end)
+                .await?,
+            0.5
+        );
+
+        for reader in [&global, &entity] {
+            assert_eq!(
+                reader
+                    .vacuum(cutoff, VacuumMode::Apply)
+                    .await?
+                    .deleted_files,
+                0
+            );
+        }
+        for error in [
+            global
+                .coverage_ratio_for_range(start, end)
+                .await
+                .unwrap_err(),
+            entity
+                .coverage_ratio_for_entity_range(&identity, start, end)
+                .await
+                .unwrap_err(),
+            global.max_gap_len_for_range(start, end).await.unwrap_err(),
+            entity
+                .max_gap_len_for_entity_range(&identity, start, end)
+                .await
+                .unwrap_err(),
+            global.last_fully_covered_window(end, 0).await.unwrap_err(),
+            entity
+                .last_fully_covered_window_for_entity(&identity, end, 0)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    error,
+                    TableError::StateAccess {
+                        source: TableStateAccessError::SnapshotExpired {
+                            version: 2,
+                            oldest: 3
+                        }
+                    }
+                ),
+                "{error:?}"
+            );
+        }
+        assert!(global.refresh().await?);
+        assert!(entity.refresh().await?);
+        assert_eq!(global.coverage_ratio_for_range(start, end).await?, 1.0);
+        assert_eq!(
+            entity
+                .coverage_ratio_for_entity_range(&identity, start, end)
+                .await?,
+            1.0
+        );
         Ok(())
     }
 

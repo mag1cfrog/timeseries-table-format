@@ -15,7 +15,7 @@ use crate::metadata::protocol::RawTableProtocolRequirements;
 use crate::storage::{self, StorageError, TableLocation};
 use crate::transaction_log::actions::{Commit, LogAction};
 use crate::transaction_log::*;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use snafu::Backtrace;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -73,6 +73,59 @@ pub struct TransactionLogStore {
     location: TableLocation,
 }
 
+/// Track the first snapshot protected by a cutoff and any publication observations to repair.
+pub(crate) struct SnapshotRetention<'a> {
+    cutoff: DateTime<Utc>,
+    oldest: u64,
+    pub(crate) first_retained: Option<u64>,
+    unobserved_versions: Option<&'a mut Vec<u64>>,
+}
+
+impl<'a> SnapshotRetention<'a> {
+    pub(crate) fn new(
+        cutoff: DateTime<Utc>,
+        oldest: u64,
+        unobserved_versions: Option<&'a mut Vec<u64>>,
+    ) -> Self {
+        Self {
+            cutoff,
+            oldest,
+            first_retained: None,
+            unobserved_versions,
+        }
+    }
+
+    pub(crate) async fn observe(
+        &mut self,
+        log: &TransactionLogStore,
+        commit: &Commit,
+    ) -> Result<(), CommitError> {
+        let version = commit.version;
+        let predecessor = version.saturating_sub(1).max(self.oldest);
+        if commit.timestamp >= self.cutoff {
+            self.first_retained.get_or_insert(predecessor);
+        }
+        let published = if version > 1 {
+            log.publication_time(version).await?
+        } else {
+            None
+        };
+        match published {
+            None if version > self.oldest => {
+                self.first_retained.get_or_insert(predecessor);
+                if let Some(versions) = &mut self.unobserved_versions {
+                    versions.push(version);
+                }
+            }
+            Some(time) if time >= self.cutoff => {
+                self.first_retained.get_or_insert(predecessor);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 impl TransactionLogStore {
     /// Name of the subdirectory containing the commit log.
     pub const LOG_DIR_NAME: &str = storage::layout::LOG_DIR_NAME;
@@ -118,6 +171,31 @@ impl TransactionLogStore {
                 cleanup_error: Box::new(cleanup_error),
             },
         }
+    }
+
+    /// Exclude commit publication while updating CURRENT or reclaiming files.
+    pub(crate) async fn acquire_commit_lock(
+        &self,
+    ) -> Result<storage::PublicationLock, CommitError> {
+        let path = storage::layout::commit_lock_rel_path();
+        storage::try_acquire_publication_lock(self.location.as_ref(), &path)
+            .await
+            .map_err(|source| CommitError::Storage { source })?
+            .ok_or_else(|| CommitError::CommitInProgress {
+                path: path.display().to_string(),
+                backtrace: Backtrace::capture(),
+            })
+    }
+
+    /// An expired writer must report a version conflict even if vacuum already removed its inputs.
+    pub(crate) async fn check_writer_snapshot_retained(
+        &self,
+        version: u64,
+    ) -> Result<(), CommitError> {
+        if version < self.load_oldest_retained_version().await? {
+            self.check_current_version(version).await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn check_current_version(&self, expected: u64) -> Result<(), CommitError> {
@@ -216,6 +294,72 @@ impl TransactionLogStore {
             });
         }
         Ok((commit, unknown_actions))
+    }
+
+    async fn publication_time(&self, version: u64) -> Result<Option<DateTime<Utc>>, CommitError> {
+        let path = storage::layout::publication_time_rel_path(version);
+        match storage::read_bounded_string(self.location.as_ref(), &path, 64).await {
+            Ok(text) => text
+                .trim()
+                .parse()
+                .map(Some)
+                .map_err(|source| CommitError::InvalidPublicationTime { version, source }),
+            Err(StorageError::NotFound { .. }) => Ok(None),
+            Err(source) => Err(CommitError::Storage { source }),
+        }
+    }
+
+    async fn record_publication_time(
+        &self,
+        version: u64,
+        lock: &storage::PublicationLock,
+    ) -> Result<(), StorageError> {
+        storage::write_atomic_with_publication(
+            self.location.as_ref(),
+            &storage::layout::publication_time_rel_path(version),
+            Utc::now().to_rfc3339().as_bytes(),
+            Some(lock),
+            || {},
+        )
+        .await
+    }
+
+    /// An interrupted or older writer may have published CURRENT without recording the time.
+    /// Observing it now starts a conservative window, even if the table stays idle.
+    pub(crate) async fn record_missing_publication_time(
+        &self,
+        version: u64,
+        lock: &storage::PublicationLock,
+    ) -> Result<(), CommitError> {
+        if version > 1 && self.publication_time(version).await?.is_none() {
+            self.record_publication_time(version, lock)
+                .await
+                .map_err(|source| CommitError::Storage { source })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn load_oldest_retained_version(&self) -> Result<u64, CommitError> {
+        let path = storage::layout::oldest_retained_rel_path();
+        let location = self.location.as_ref();
+        let read_error = |source| CommitError::Storage { source };
+        if !storage::regular_file_exists(location, &path)
+            .await
+            .map_err(read_error)?
+        {
+            return Ok(1);
+        }
+        let contents = storage::read_bounded_string(location, &path, 64)
+            .await
+            .map_err(read_error)?;
+        // Read CURRENT second so a concurrent commit and vacuum can advance both pointers.
+        let current = self.load_current_version().await?;
+        contents
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|version| (1..=current).contains(version))
+            .ok_or(CommitError::InvalidRetentionPointer { contents, current })
     }
 
     /// Load the CURRENT version pointer.
@@ -372,25 +516,25 @@ impl TransactionLogStore {
             }
         };
 
-        let lock_rel = storage::layout::commit_lock_rel_path();
-        let commit_lock =
-            match storage::try_acquire_publication_lock(self.location.as_ref(), &lock_rel).await {
-                Ok(Some(lock)) => lock,
-                Ok(None) => {
-                    span.record("failure_stage", "commit_lock");
-                    span.record("outcome", "conflict");
-                    return Err(CommitError::CommitInProgress {
-                        path: lock_rel.display().to_string(),
-                        backtrace: Backtrace::capture(),
-                    });
-                }
-                Err(source) => {
-                    span.record("failure_stage", "commit_lock");
-                    span.record("outcome", "failed");
-                    return Err(CommitError::Storage { source });
-                }
-            };
+        let commit_lock = self.acquire_commit_lock().await.inspect_err(|error| {
+            span.record("failure_stage", "commit_lock");
+            span.record(
+                "outcome",
+                if matches!(error, CommitError::CommitInProgress { .. }) {
+                    "conflict"
+                } else {
+                    "failed"
+                },
+            );
+        })?;
         self.check_current_version(expected).await?;
+
+        self.record_missing_publication_time(expected, &commit_lock)
+            .await
+            .inspect_err(|_| {
+                span.record("failure_stage", "publication_time_repair");
+                span.record("outcome", "failed");
+            })?;
 
         if expected == 0 {
             // Creating version 1 must not adopt a previous table's checkpoint on reopen.
@@ -401,11 +545,24 @@ impl TransactionLogStore {
             {
                 return Err(CommitError::ExistingCheckpointPointer);
             }
+            // With CURRENT at zero, a leftover retention pointer cannot belong to this table.
+            self.load_oldest_retained_version().await?;
         }
 
         // No live cooperating writer can own this log while we hold the lock.
         // Do not adopt its contents: CURRENT alone determines committed state.
         let commit_rel = Self::commit_rel_path(version);
+        // A restored log may contain a time belonging to an unpublished version.
+        storage::remove_file_if_exists(
+            self.location.as_ref(),
+            &storage::layout::publication_time_rel_path(version),
+        )
+        .await
+        .map_err(|source| {
+            span.record("failure_stage", "stale_publication_time_cleanup");
+            span.record("outcome", "failed");
+            CommitError::Storage { source }
+        })?;
         let cleanup =
             match storage::regular_file_metadata(self.location.as_ref(), &commit_rel).await {
                 Ok(_) => storage::remove_file(self.location.as_ref(), &commit_rel).await,
@@ -495,6 +652,19 @@ impl TransactionLogStore {
             return Err(error);
         }
 
+        if version > 1
+            && self
+                .record_publication_time(version, &commit_lock)
+                .await
+                .is_err()
+        {
+            // CURRENT is durable. A later writer or vacuum can record the observation.
+            tracing::warn!(
+                name: "transaction.publication_time_write_failed",
+                version,
+                "Could not record commit publication time"
+            );
+        }
         span.record("committed_version", version);
         span.record("outcome", "succeeded");
         Ok(version)
@@ -507,7 +677,7 @@ mod tests {
 
     use super::*;
     use crate::storage::layout;
-    use crate::table::test_util::TraceCapture;
+    use crate::table::test_util::{TraceCapture, assert_capture_excludes};
     use serde_json;
     use tempfile::TempDir;
 
@@ -828,6 +998,80 @@ mod tests {
             .publish_commit(0, "test", vec![], at_limit.clone(), || {})
             .await?;
         assert_eq!(store.load_commit(version).await?.commit_metadata, at_limit);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn next_writer_records_the_current_publication_before_publishing_its_own() -> TestResult {
+        let (dir, store) = create_test_log_store();
+        store.commit_with_expected_version(0, vec![]).await?;
+        let marker = dir.path().join(layout::publication_time_rel_path(2));
+        storage::inject_atomic_write_failure(marker.clone());
+        let capture = TraceCapture::default();
+        capture
+            .run(store.commit_with_expected_version(1, vec![]))
+            .await?;
+        assert!(!marker.exists());
+        assert!(capture.events().iter().any(|event| {
+            event.name == "transaction.publication_time_write_failed"
+                && event.level == tracing::Level::WARN
+                && event.fields.get("version").map(String::as_str) == Some("2")
+        }));
+        assert_capture_excludes(&capture, &[&dir.path().display().to_string()]);
+
+        storage::inject_atomic_write_failure(marker.clone());
+        let capture = TraceCapture::default();
+        assert!(matches!(
+            capture
+                .run(store.commit_with_expected_version(2, vec![]))
+                .await,
+            Err(CommitError::Storage { .. })
+        ));
+        assert_commit_span(
+            &capture,
+            &[
+                ("failure_stage", Some("publication_time_repair")),
+                ("outcome", Some("failed")),
+            ],
+        );
+        assert_capture_excludes(&capture, &[&dir.path().display().to_string()]);
+        assert_eq!(store.load_current_version().await?, 2);
+        assert!(!dir.path().join(layout::commit_rel_path(3)).exists());
+        let before_retry = Utc::now();
+        store.commit_with_expected_version(2, vec![]).await?;
+        let observed = store.publication_time(2).await?.unwrap();
+        assert!((before_retry..=Utc::now()).contains(&observed));
+        assert!(store.publication_time(3).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_publication_time_cleanup_failure_is_traced_before_commit() -> TestResult {
+        let (dir, store) = create_test_log_store();
+        store.commit_with_expected_version(0, vec![]).await?;
+        let marker = dir.path().join(layout::publication_time_rel_path(2));
+        std::fs::write(&marker, b"stale")?;
+        storage::inject_cleanup_failure(marker.clone());
+        let capture = TraceCapture::default();
+        assert!(matches!(
+            capture
+                .run(store.commit_with_expected_version(1, vec![]))
+                .await,
+            Err(CommitError::Storage { .. })
+        ));
+        assert_commit_span(
+            &capture,
+            &[
+                ("failure_stage", Some("stale_publication_time_cleanup")),
+                ("outcome", Some("failed")),
+            ],
+        );
+        assert_capture_excludes(&capture, &[&dir.path().display().to_string()]);
+        assert_eq!(store.load_current_version().await?, 1);
+        assert!(!dir.path().join(layout::commit_rel_path(2)).exists());
+        assert_eq!(std::fs::read(&marker)?, b"stale");
+        assert_eq!(store.commit_with_expected_version(1, vec![]).await?, 2);
+        assert!(store.publication_time(2).await?.is_some());
         Ok(())
     }
 

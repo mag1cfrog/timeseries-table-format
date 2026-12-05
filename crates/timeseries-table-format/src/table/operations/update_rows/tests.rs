@@ -691,6 +691,8 @@ async fn every_intervening_mutation_conflicts_and_cleans_the_update_attempt() ->
                     == layout::commit_rel_path(concurrent.state.version)
                         .to_string_lossy()
                         .replace('\\', "/")
+                    || path.strip_prefix(dir.path())?
+                        == layout::publication_time_rel_path(concurrent.state.version)
                     || concurrent
                         .state
                         .segments
@@ -857,6 +859,66 @@ async fn cancellation_during_preparation_and_rewrite_cleans_open_files() -> Test
 }
 
 #[tokio::test]
+async fn vacuum_reclaiming_an_open_update_source_reports_the_winning_version() -> TestResult {
+    use crate::table::{
+        operations::update_rewrite::SOURCE_READER_OPENED, test_util::set_commit_timestamp,
+    };
+
+    let (dir, mut updater) = populated().await?;
+    let mut winner = updater.clone();
+    let base = updater.state.version;
+    let sources: Vec<_> = updater
+        .state
+        .segments
+        .keys()
+        .map(|p| dir.path().join(p))
+        .collect();
+    for path in &sources {
+        std::fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+    }
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut update = Box::pin(SOURCE_READER_OPENED.scope(
+        barrier.clone(),
+        updater.update_rows(
+            reader(batch(&[(0, "A", Some(90))])),
+            vec!["value".into()],
+            base,
+        ),
+    ));
+    tokio::select! {
+        _ = barrier.wait() => {},
+        result = &mut update => panic!("update finished before opening the source: {result:?}"),
+    }
+    winner.optimize().await?;
+    let found = winner.state.version;
+    assert_eq!(found, base + 1);
+    for version in 1..=found {
+        set_commit_timestamp(dir.path(), version, chrono::DateTime::UNIX_EPOCH)?;
+    }
+    let cutoff = chrono::DateTime::UNIX_EPOCH + chrono::Duration::days(1);
+    let report = winner.vacuum(cutoff, crate::VacuumMode::Apply).await?;
+    assert_eq!(report.oldest_retained_version_after, found);
+    assert!(sources.iter().all(|p| !p.exists()));
+
+    let (result, _) = tokio::join!(update, barrier.wait());
+    assert!(
+        matches!(result, Err(TableError::UpdateRows {
+        source: UpdateRowsError::Commit { source: CommitError::Conflict { expected, found: actual, .. } }
+    }) if expected == base && actual == found),
+        "expected a version conflict, got {result:?}"
+    );
+    assert_eq!(updater.state.version, base);
+    let reopened = TimeSeriesTable::open(winner.location().clone()).await?;
+    assert_eq!(reopened.state.version, found);
+    assert_eq!(values(&reopened, "value").await?[&(0, "A".into())], Some(0));
+    Ok(())
+}
+
+#[tokio::test]
 async fn vacuum_retains_historical_sources_and_sidecars_after_updates() -> TestResult {
     let (dir, mut table) = populated().await?;
     let old = table.clone();
@@ -868,12 +930,16 @@ async fn vacuum_retains_historical_sources_and_sidecars_after_updates() -> TestR
             version,
         )
         .await?;
-    let before = files(dir.path())?;
-    let report = table
-        .vacuum(chrono::Utc::now(), crate::VacuumMode::Apply)
-        .await?;
-    assert_eq!(report.deleted_files, 0);
-    assert_eq!(files(dir.path())?, before);
+    let replaced = table.log.load_commit(table.state.version).await?.timestamp;
+    table.vacuum(replaced, crate::VacuumMode::Apply).await?;
+    for segment in old.state.segments.values() {
+        assert!(dir.path().join(&segment.path).is_file());
+        assert!(
+            dir.path()
+                .join(segment.coverage_path.as_ref().unwrap())
+                .is_file()
+        );
+    }
     assert_eq!(values(&old, "value").await?[&(0, "A".into())], Some(0));
     assert_eq!(values(&table, "value").await?[&(0, "A".into())], Some(90));
     Ok(())

@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from datetime_helpers import NoOffset
 
 import timeseries_table_format as ttf
 
@@ -121,10 +122,6 @@ def test_temporal_parameter_preserves_dst_fold(query):
 
 
 def test_temporal_parameter_rejects_timezone_without_offset(query):
-    class NoOffset(dt.tzinfo):
-        def utcoffset(self, value):
-            return None
-
     _, execute = query
     with pytest.raises(TypeError, match="datetime parameter.*timezone-aware"):
         execute("SELECT $1", [dt.datetime(2026, 10, 1, tzinfo=NoOffset())])

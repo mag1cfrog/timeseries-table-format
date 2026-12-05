@@ -57,7 +57,7 @@ See the [DataFusion integration guide](DATAFUSION.md) for setup and examples.
 
 Log actions:
 - `AddSegment`: adds a new segment descriptor (and `coverage_path` if enabled).
-- `RemoveSegment`: removes a segment from the new snapshot; historical files are retained.
+- `RemoveSegment`: removes a segment from the new snapshot. Vacuum preserves the file while any retained snapshot uses it.
 - `UpdateTableMeta`: updates table-level metadata (schema adoption, entity pinning).
 - `UpdateTableCoverage`: points to the latest table coverage snapshot.
 
@@ -233,8 +233,8 @@ Old handles and already planned scans keep their snapshots. Reopened/refreshed h
 newly planned DataFusion queries see replacements; existing SQL registrations need no change
 because the schema is unchanged. Coverage, metadata, and required features are unchanged;
 updates introduce no reader/writer feature. Existing nullable-column requirements still apply.
-Vacuum retains historical referenced source files and sidecars. Its cutoff must predate active
-attempts. Updates do not introduce snapshot expiration. The Python adapter is a separate task.
+Vacuum protects source files and sidecars used by retained snapshots. Choose a retention
+window long enough for active readers and writers. Updates do not introduce snapshot expiration. The Python adapter is a separate task.
 
 ## Error behavior (high level)
 - Missing coverage snapshot when segments exist yields a clear error.

@@ -34,6 +34,7 @@ use crate::{
     },
     storage::{self, FileCleanupGuard, layout::ENTITY_REWRITE_DATA_DIR},
     table::{AppendWriterOptions, TimeSeriesTable},
+    transaction_log::CommitError,
 };
 
 /// Files owned by this attempt, including outputs still being written or verified.
@@ -89,9 +90,46 @@ pub(crate) async fn stage_plan_with_split_outputs<'a>(
     match stage_groups(table, plan, split_outputs, &mut files).await {
         Ok(groups) => Ok(StagedCompaction { groups, files }),
         Err(source) => {
+            let source = table
+                .expired_rewrite_conflict(&source)
+                .await
+                .map(CompactError::from)
+                .unwrap_or(source);
             let failures = files.cleanup();
             Err(source.with_cleanup_failures(failures))
         }
+    }
+}
+
+impl TimeSeriesTable {
+    /// Only missing files referenced by this snapshot can turn a staging error into a conflict.
+    pub(crate) async fn expired_rewrite_conflict(
+        &self,
+        error: &(dyn std::error::Error + Sync + 'static),
+    ) -> Option<CommitError> {
+        let storage::StorageError::NotFound { path, .. } = snafu::ChainCompat::new(error)
+            .find_map(|cause| cause.downcast_ref::<storage::StorageError>())?
+        else {
+            return None;
+        };
+        let missing = Path::new(path);
+        let input = self.state().segments.values().any(|segment| {
+            Path::new(&segment.path) == missing
+                || segment.coverage_path.as_deref().map(Path::new) == Some(missing)
+                || segment
+                    .deletion_vector
+                    .as_ref()
+                    .is_some_and(|v| Path::new(&v.path) == missing)
+        });
+        if input
+            && let Err(conflict @ CommitError::Conflict { .. }) = self
+                .log
+                .check_writer_snapshot_retained(self.state().version)
+                .await
+        {
+            return Some(conflict);
+        }
+        None
     }
 }
 

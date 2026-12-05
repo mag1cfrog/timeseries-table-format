@@ -28,19 +28,21 @@ pub(super) enum KeepExistingFilter {
 impl KeepExistingFilter {
     pub(super) async fn load(table: &TimeSeriesTable) -> Result<Self, AppendError> {
         if table.index_spec().entity_columns.is_empty() {
-            Ok(Self::Global {
-                stored: table
-                    .load_global_coverage_with_recovery::<AppendError>()
-                    .await?,
-                seen: RoaringTreemap::new(),
-            })
+            table
+                .load_global_coverage_with_recovery::<AppendError>()
+                .await
+                .map(|stored| Self::Global {
+                    stored,
+                    seen: RoaringTreemap::new(),
+                })
         } else {
-            Ok(Self::ByEntity {
-                stored: table
-                    .load_entity_coverage_with_recovery::<AppendError>()
-                    .await?,
-                seen: BTreeMap::new(),
-            })
+            table
+                .load_entity_coverage_with_recovery::<AppendError>()
+                .await
+                .map(|stored| Self::ByEntity {
+                    stored,
+                    seen: BTreeMap::new(),
+                })
         }
     }
 

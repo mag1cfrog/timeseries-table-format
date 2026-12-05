@@ -490,10 +490,7 @@ async fn retry_reclaims_temporary_file_after_process_kill() -> TestResult {
         );
         assert_eq!(fs::read(neighbor)?, b"unrelated");
         let reopened = TimeSeriesTable::open(location).await?;
-        assert_eq!(
-            reopened.state(),
-            &store.replay_full_history(|_, _| {}).await?.0
-        );
+        assert_eq!(reopened.state(), &store.replay_full_history().await?.0);
     }
     Ok(())
 }

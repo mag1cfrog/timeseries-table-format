@@ -31,7 +31,7 @@ impl TimeSeriesTable {
     /// Merge small segments with a 1 GiB target. Tables with entity columns merge per entity.
     ///
     /// All replacements become visible in one commit. An empty plan leaves the
-    /// version unchanged. Earlier snapshots can still read the original files.
+    /// version unchanged. Earlier snapshots can read the original files until [`Self::vacuum`] expires those snapshots.
     ///
     /// # Errors
     /// Returns [`TableError::Compact`] for planning, staging, or commit failures.

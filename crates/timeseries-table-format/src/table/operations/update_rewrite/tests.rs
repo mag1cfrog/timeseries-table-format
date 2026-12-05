@@ -524,7 +524,7 @@ async fn output_verification_rejects_reordered_keys_with_unchanged_coverage() ->
         .segments
         .get("data/source-0.parquet")
         .ok_or("source")?;
-    let builder = reader_builder(
+    let (builder, _) = reader_builder(
         &fixture.location,
         "data/source-1.parquet",
         Arc::new(AtomicU64::new(0)),

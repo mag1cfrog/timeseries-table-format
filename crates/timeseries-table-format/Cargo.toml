@@ -52,7 +52,7 @@ blake3 = "1.8.2"
 bytes = "1.11.0"
 chrono = { workspace = true }
 chrono-tz = { workspace = true, optional = true }
-clap = { version = "4.5.54", features = ["derive"], optional = true }
+clap = { version = "4.5.54", features = ["derive", "string"], optional = true }
 datafusion = { workspace = true, optional = true }
 futures = { workspace = true }
 futures-util = { workspace = true, optional = true }
@@ -88,7 +88,7 @@ arrow-csv = { workspace = true }
 assert_cmd = "2"
 predicates = "3"
 tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "registry"] }
 tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
 ureq = { version = "3.2.0", default-features = false, features = ["rustls", "json"] }

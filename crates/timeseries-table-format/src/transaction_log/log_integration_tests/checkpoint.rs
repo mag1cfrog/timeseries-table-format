@@ -298,7 +298,7 @@ async fn compare_checkpoint_reads() -> TestResult {
             let method = (round + offset) % 3;
             let start = Instant::now();
             let loaded = match method {
-                0 => store.replay_full_history(|_, _| {}).await?.0,
+                0 => store.replay_full_history().await?.0,
                 1 => serde_json::from_slice::<JsonCheckpoint>(&fs::read(&json_path)?)?
                     .into_state()?,
                 _ => store.rebuild_table_state().await?,

@@ -1121,6 +1121,177 @@ fn cli_vacuum_defaults_to_dry_run_and_requires_apply_to_delete()
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_vacuum_preserves_live_coverage_across_a_bind_mount()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    let namespace = ["--user", "--map-root-user", "--mount"];
+    if !Command::new("unshare")
+        .args(namespace)
+        .arg("true")
+        .output()
+        .is_ok_and(|probe| probe.status.success())
+    {
+        eprintln!("skipping bind mount test: private mount namespace unavailable");
+        return Ok(());
+    }
+    let tmp = TempDir::new()?;
+    let root = create_table_with_segment(&tmp, "table")?;
+    let segments = root.join("_coverage/segments");
+    let snapshots = root.join("_coverage/table");
+    for entry in std::fs::read_dir(&snapshots)? {
+        let entry = entry?;
+        std::fs::rename(entry.path(), segments.join(entry.file_name()))?;
+    }
+    let live: Vec<_> = std::fs::read_dir(&segments)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<_>>()?;
+    assert_eq!(live.len(), 2);
+    let output = Command::new("unshare")
+        .args(namespace)
+        .args([
+            "sh",
+            "-ec",
+            r#"mount --bind _coverage/segments _coverage/table
+exec "$1" vacuum --table . --retention-days 0 --apply"#,
+            "sh",
+            cli_bin(),
+        ])
+        .current_dir(&root)
+        .output()?;
+    assert_cli_success(&output);
+    assert!(String::from_utf8(output.stdout)?.contains("deleted_files: 0\n"));
+    assert!(live.iter().all(|file| file.is_file()));
+    Ok(())
+}
+
+#[test]
+fn cli_vacuum_reports_snapshot_expiration_without_deleting_files()
+-> StdResult<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("table");
+    assert_cli_success(&create_command(&root).output()?);
+    let source = tmp.path().join("source.parquet");
+    write_parquet_rows(&source, &[(0, "A", 1.0)])?;
+    let table = root.to_str().unwrap();
+    assert_cli_success(&run_cli(&[
+        "append",
+        "--table",
+        table,
+        "--parquet",
+        source.to_str().unwrap(),
+    ])?);
+    let log = root.join("_timeseries_log");
+    let old = "2000-01-01T00:00:00Z";
+    for version in 1..=2 {
+        let path = log.join(format!("{version:010}.json"));
+        let mut commit: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        commit["timestamp"] = old.into();
+        std::fs::write(path, serde_json::to_vec(&commit)?)?;
+    }
+    std::fs::write(log.join("0000000002.published"), old)?;
+    for mode in ["dry_run", "apply"] {
+        let mut args = vec!["vacuum", "--table", table, "--retention-days", "0"];
+        if mode == "apply" {
+            args.push("--apply");
+        }
+        let result = run_cli(&args)?;
+        assert_cli_success(&result);
+        let output = std::str::from_utf8(&result.stdout)?;
+        assert!(output.contains(&format!("mode: {mode}\n")));
+        assert!(output.contains("oldest_retained_version_before: 1\n"));
+        assert!(output.contains("oldest_retained_version_after: 2\n"));
+        assert!(output.contains("deleted_files: 0\n"));
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_vacuum_accepts_rolling_retention_days() -> StdResult<(), Box<dyn std::error::Error>> {
+    use chrono::{DateTime, TimeDelta, Utc};
+
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("table");
+    create_table_via_cli(&root, "1m", &[])?;
+    let coverage = root.join("_coverage/segments");
+    std::fs::create_dir_all(&coverage)?;
+    let now = Utc::now();
+    for (name, age) in [("old.roar", 8), ("recent.roar", 6)] {
+        let file = std::fs::File::create(coverage.join(name))?;
+        file.set_modified((now - TimeDelta::days(age)).into())?;
+    }
+    let table = root.to_str().unwrap();
+    let preview = run_cli(&["vacuum", "--table", table])?;
+    assert_cli_success(&preview);
+    let stdout = String::from_utf8(preview.stdout)?;
+    let cutoff = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("older_than: "))
+        .unwrap();
+    let cutoff_time = DateTime::parse_from_rfc3339(cutoff)?.with_timezone(&Utc);
+    let week = TimeDelta::days(7);
+    assert!((now - week..=Utc::now() - week).contains(&cutoff_time));
+    assert!(stdout.contains("removable_files: 1\n"));
+    assert!(coverage.join("old.roar").is_file());
+
+    let fixed = run_cli(&["vacuum", "--table", table, "--older-than", cutoff])?;
+    assert_cli_success(&fixed);
+    assert_eq!(fixed.stdout, stdout.as_bytes());
+
+    let longer_window = run_cli(&["vacuum", "--table", table, "--retention-days", "1000000"])?;
+    assert_cli_success(&longer_window);
+    let longer_preview = String::from_utf8(longer_window.stdout)?;
+    assert!(longer_preview.contains("removable_files: 0\n"));
+    let signed_cutoff = longer_preview
+        .lines()
+        .find_map(|line| line.strip_prefix("older_than: "))
+        .unwrap();
+    assert!(signed_cutoff.starts_with('-'));
+    let replay = run_cli(&["vacuum", "--table", table, "--older-than", signed_cutoff])?;
+    assert_cli_success(&replay);
+    assert_eq!(replay.stdout, longer_preview.as_bytes());
+
+    let applied = run_cli(&["vacuum", "--table", table, "--apply"])?;
+    assert_cli_success(&applied);
+    assert!(!coverage.join("old.roar").exists());
+    assert!(coverage.join("recent.roar").is_file());
+    Ok(())
+}
+
+#[test]
+fn cli_vacuum_rejects_conflicting_or_invalid_cutoffs() -> StdResult<(), Box<dyn std::error::Error>>
+{
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("table");
+    create_table_via_cli(&root, "1m", &[])?;
+    for flags in [
+        vec![
+            "--older-than",
+            "2000-01-01T00:00:00Z",
+            "--retention-days",
+            "7",
+        ],
+        vec!["--retention-days=-1"],
+        vec!["--retention-days", "1.5"],
+        vec!["--retention-days", "4294967295"],
+    ] {
+        let mut args = vec!["vacuum", "--table", root.to_str().unwrap(), "--apply"];
+        args.extend(flags);
+        let output = run_cli(&args)?;
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--retention-days"));
+    }
+    let zero = run_cli(&[
+        "vacuum",
+        "--table",
+        root.to_str().unwrap(),
+        "--retention-days",
+        "0",
+    ])?;
+    assert_cli_success(&zero);
+    Ok(())
+}
+
 #[test]
 fn cli_optimize_rejects_tables_without_entities_with_context()
 -> StdResult<(), Box<dyn std::error::Error>> {

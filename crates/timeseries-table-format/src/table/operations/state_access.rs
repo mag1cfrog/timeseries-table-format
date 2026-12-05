@@ -1,10 +1,15 @@
 //! Reading, checkpointing and refreshing a table handle's committed state.
 
+use std::ops::RangeInclusive;
+
+use chrono::{DateTime, Utc};
 use snafu::{ResultExt, Snafu};
 
 use crate::{
     table::{TableError, TimeSeriesTable},
-    transaction_log::{CommitError, CommitHistoryEntry, IndexSpec, TableKind, TableState},
+    transaction_log::{
+        CommitError, CommitHistoryEntry, IndexSpec, SnapshotRetention, TableKind, TableState,
+    },
 };
 
 /// Errors owned by table state reads and refreshes.
@@ -12,6 +17,17 @@ use crate::{
 #[snafu(module, visibility(pub(crate)))]
 #[non_exhaustive]
 pub enum TableStateAccessError {
+    /// Vacuum expired the snapshot held by this handle.
+    #[snafu(display(
+        "Snapshot version {version} has expired. The oldest retained version is {oldest}."
+    ))]
+    SnapshotExpired {
+        /// Version held by this handle.
+        version: u64,
+        /// Earliest retained table version.
+        oldest: u64,
+    },
+
     /// Latest metadata no longer describes a time-series table.
     #[snafu(display("Latest table kind is {kind:?}, expected a time-series table"))]
     NotTimeSeries {
@@ -36,6 +52,63 @@ fn time_series_index_from_state(state: &TableState) -> Result<IndexSpec, TableSt
 }
 
 impl TimeSeriesTable {
+    /// Return the oldest version still retained by applied vacuum, including on a stale handle.
+    /// An existing table with no published retention boundary starts at version 1.
+    pub async fn oldest_retained_version(&self) -> Result<u64, TableError> {
+        self.log
+            .load_oldest_retained_version()
+            .await
+            .map_err(TableStateAccessError::from)
+            .context(crate::table::error::StateAccessSnafu)
+    }
+
+    /// Check this handle's version and return the oldest retained version.
+    pub(super) async fn ensure_snapshot_retained(&self) -> Result<u64, TableError> {
+        let oldest = self.oldest_retained_version().await?;
+        let version = self.state.version;
+        if version < oldest {
+            return Err(TableStateAccessError::SnapshotExpired { version, oldest })
+                .context(crate::table::error::StateAccessSnafu);
+        }
+        Ok(oldest)
+    }
+
+    /// Preview the contiguous range of versions to retain for an inclusive UTC cutoff.
+    ///
+    /// A commit protects its predecessor and all later versions if either its preparation time
+    /// or its observed publication time reaches the cutoff. A missing publication observation
+    /// also protects the predecessor.
+    /// The range ends at this handle's version. An expired handle returns a snapshot-expired error.
+    /// Call [`Self::refresh`] to include newer commits.
+    ///
+    /// The preview respects the persisted retention boundary and does not expire any versions.
+    ///
+    /// # Errors
+    /// Returns [`TableError::StateAccess`] if the handle has expired or a required retention
+    /// boundary, commit, or publication record cannot be read or decoded.
+    pub async fn versions_to_retain_since(
+        &self,
+        cutoff: DateTime<Utc>,
+    ) -> Result<RangeInclusive<u64>, TableError> {
+        let latest = self.state.version;
+        let retained = self.ensure_snapshot_retained().await?;
+        let result: Result<_, CommitError> = async {
+            let mut window = SnapshotRetention::new(cutoff, retained, None);
+            for version in 1..=latest {
+                let commit = self.log.load_commit(version).await?;
+                window.observe(&self.log, &commit).await?;
+                if let Some(first) = window.first_retained {
+                    return Ok(first..=latest);
+                }
+            }
+            Ok(latest..=latest)
+        }
+        .await;
+        result
+            .map_err(TableStateAccessError::from)
+            .context(crate::table::error::StateAccessSnafu)
+    }
+
     /// Return published versions in this handle's snapshot, newest first.
     ///
     /// Read at most `limit` commit files, or all versions when `limit` is `None`.
@@ -176,7 +249,8 @@ mod tests {
             OptimizeError,
             test_util::{
                 TestResult, TraceCapture, assert_capture_excludes, assert_debug_span,
-                assert_no_event, captured_span, make_basic_table_meta, utc_datetime,
+                assert_no_event, captured_span, make_basic_table_meta, set_commit_timestamp,
+                utc_datetime,
             },
         },
         transaction_log::{
@@ -186,6 +260,44 @@ mod tests {
     };
     use futures::StreamExt;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn retention_keeps_a_contiguous_range_when_commit_times_repeat_or_go_backwards()
+    -> TestResult {
+        let dir = TempDir::new()?;
+        let mut table =
+            TimeSeriesTable::create(TableLocation::local(dir.path()), make_basic_table_meta())
+                .await?;
+        let early = utc_datetime(2025, 1, 1, 0, 0, 0);
+        let cutoff = utc_datetime(2025, 2, 1, 0, 0, 0);
+        set_commit_timestamp(dir.path(), 1, early)?;
+        for (base, timestamp) in [(1, early), (2, cutoff), (3, cutoff), (4, early)] {
+            let version = table.log.commit_with_expected_version(base, vec![]).await?;
+            set_commit_timestamp(dir.path(), version, timestamp)?;
+        }
+
+        assert_eq!(table.versions_to_retain_since(cutoff).await?, 1..=1);
+        table.refresh().await?;
+        assert_eq!(table.versions_to_retain_since(early).await?, 1..=5);
+        assert_eq!(table.versions_to_retain_since(cutoff).await?, 2..=5);
+        assert_eq!(
+            table
+                .versions_to_retain_since(cutoff + chrono::Duration::nanoseconds(1))
+                .await?,
+            5..=5
+        );
+
+        std::fs::write(dir.path().join(layout::commit_rel_path(2)), b"{}")?;
+        assert!(matches!(
+            table.versions_to_retain_since(cutoff).await,
+            Err(TableError::StateAccess {
+                source: TableStateAccessError::Commit {
+                    source: CommitError::CommitDeserialization { version: 2, .. }
+                }
+            })
+        ));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn schema_add_columns_is_a_reader_feature_only() -> TestResult {

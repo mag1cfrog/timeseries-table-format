@@ -324,7 +324,7 @@ def test_auto_enable_respects_env_disable(monkeypatch):
     )
 
     ipy = types.ModuleType("IPython")
-    ipy.get_ipython = lambda: shell  # type: ignore[attr-defined]
+    monkeypatch.setattr(ipy, "get_ipython", lambda: shell, raising=False)
     monkeypatch.setitem(__import__("sys").modules, "IPython", ipy)
 
     monkeypatch.setenv("TTF_NOTEBOOK_DISPLAY", "0")
@@ -345,7 +345,7 @@ def test_auto_enable_reads_align_env(monkeypatch):
     )
 
     ipy = types.ModuleType("IPython")
-    ipy.get_ipython = lambda: shell  # type: ignore[attr-defined]
+    monkeypatch.setattr(ipy, "get_ipython", lambda: shell, raising=False)
     monkeypatch.setitem(__import__("sys").modules, "IPython", ipy)
 
     monkeypatch.delenv("TTF_NOTEBOOK_DISPLAY", raising=False)
@@ -369,7 +369,7 @@ def test_auto_enable_loads_config_file_from_env(monkeypatch, tmp_path):
     )
 
     ipy = types.ModuleType("IPython")
-    ipy.get_ipython = lambda: shell  # type: ignore[attr-defined]
+    monkeypatch.setattr(ipy, "get_ipython", lambda: shell, raising=False)
     monkeypatch.setitem(__import__("sys").modules, "IPython", ipy)
 
     cfg = tmp_path / "ttf.toml"

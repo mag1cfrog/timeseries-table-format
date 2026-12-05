@@ -80,6 +80,7 @@ pub use crate::metadata::{
     table::{TableKind, TableMeta, TableMetaDelta},
 };
 pub use actions::{Commit, CommitHistoryEntry, LogAction};
+pub(crate) use log_store::SnapshotRetention;
 pub use log_store::TransactionLogStore;
 pub use segments::{FileFormat, SegmentEntityLayout, SegmentError, SegmentMeta};
 pub use table_state::TableState;
@@ -107,6 +108,24 @@ pub enum CommitError {
         /// Contents of LATEST.
         contents: String,
         /// Selected committed version.
+        current: u64,
+    },
+
+    /// A recorded publication time could not be decoded.
+    #[snafu(display("Invalid publication time for version {version}: {source}"))]
+    InvalidPublicationTime {
+        /// Version named by the publication record.
+        version: u64,
+        /// Timestamp parsing failure.
+        source: chrono::ParseError,
+    },
+
+    /// The persisted retention boundary is outside committed history or malformed.
+    #[snafu(display("Invalid OLDEST_RETAINED {contents:?} for committed version {current}"))]
+    InvalidRetentionPointer {
+        /// Contents of OLDEST_RETAINED.
+        contents: String,
+        /// Latest committed version.
         current: u64,
     },
 
@@ -146,8 +165,8 @@ pub enum CommitError {
         backtrace: Backtrace,
     },
 
-    /// Another local writer owns the commit and recovery critical section.
-    #[snafu(display("Another writer is publishing a commit at {path}"))]
+    /// A writer or vacuum operation holds the table commit lock.
+    #[snafu(display("The table commit lock is busy at {path}"))]
     CommitInProgress {
         /// Table-relative path of the persistent commit lock.
         path: String,

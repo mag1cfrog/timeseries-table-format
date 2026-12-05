@@ -781,6 +781,23 @@ impl IntoRecordBatchReader<Vec<ArrowRecordBatch>> for Vec<ArrowRecordBatch> {
 }
 
 impl TimeSeriesTable {
+    async fn read_append_snapshot<T>(
+        &self,
+        read: impl Future<Output = Result<T, AppendError>>,
+    ) -> Result<T, AppendError> {
+        self.log
+            .check_writer_snapshot_retained(self.state.version)
+            .await?;
+        let result = read.await;
+        if result.is_err() {
+            // Vacuum can expire this snapshot and unlink its files during the read.
+            self.log
+                .check_writer_snapshot_retained(self.state.version)
+                .await?;
+        }
+        result
+    }
+
     async fn rollback_created_artifacts(
         &self,
         created_paths: &[String],
@@ -949,7 +966,7 @@ impl TimeSeriesTable {
         let mut replacements = keep_new::ReplacementPlan::default();
         let (seg_cov_bytes, new_snap_cov_bytes, entity_layout) = if has_entity_columns {
             let table_cov = self
-                .load_entity_coverage_with_recovery::<AppendError>()
+                .read_append_snapshot(self.load_entity_coverage_with_recovery::<AppendError>())
                 .await?;
 
             let segment_cov = match &mut prepared.entity_coverage {
@@ -964,11 +981,11 @@ impl TimeSeriesTable {
 
             if existing_rows == ExistingRowPolicy::KeepNew {
                 replacements = self
-                    .plan_segment_replacements(
+                    .read_append_snapshot(self.plan_segment_replacements(
                         &segment_meta,
                         keep_new::IncomingCoverage::ByEntity(segment_cov),
                         segment_cov.intersection_cardinality(&table_cov),
-                    )
+                    ))
                     .await?;
             } else if let Some((identity, index_interval_id)) =
                 segment_cov.first_overlapping_identity_and_interval_id(&table_cov)
@@ -994,7 +1011,7 @@ impl TimeSeriesTable {
             (seg_bytes, snapshot_bytes, entity_layout)
         } else {
             let table_cov = self
-                .load_global_coverage_with_recovery::<AppendError>()
+                .read_append_snapshot(self.load_global_coverage_with_recovery::<AppendError>())
                 .await?;
 
             let segment_cov = match &mut prepared.global_coverage {
@@ -1008,11 +1025,11 @@ impl TimeSeriesTable {
 
             if existing_rows == ExistingRowPolicy::KeepNew {
                 replacements = self
-                    .plan_segment_replacements(
+                    .read_append_snapshot(self.plan_segment_replacements(
                         &segment_meta,
                         keep_new::IncomingCoverage::Global(segment_cov),
                         u128::from(segment_cov.intersection_cardinality(&table_cov)),
-                    )
+                    ))
                     .await?;
             } else {
                 let overlap = segment_cov.intersect(&table_cov);

@@ -49,6 +49,19 @@ pub fn current_rel_path() -> PathBuf {
     log_rel_dir().join(CURRENT_FILE_NAME)
 }
 
+/// UTC observation recorded after CURRENT publishes this version.
+pub(crate) fn publication_time_rel_path(version: u64) -> PathBuf {
+    log_rel_dir().join(format!(
+        "{version:0width$}.published",
+        width = COMMIT_FILENAME_DIGITS
+    ))
+}
+
+/// Earliest snapshot still retained after vacuum.
+pub(crate) fn oldest_retained_rel_path() -> PathBuf {
+    log_rel_dir().join("OLDEST_RETAINED")
+}
+
 /// Persistent lock inode shared by local commit and recovery operations.
 pub(crate) fn commit_lock_rel_path() -> PathBuf {
     log_rel_dir().join("WRITE_LOCK")

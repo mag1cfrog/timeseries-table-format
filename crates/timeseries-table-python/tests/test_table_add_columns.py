@@ -57,7 +57,10 @@ def test_add_columns_query_append_optimize_and_reopen(tmp_path):
     before = _files(root)
     assert table.add_columns(ADDITIONS) == table.version() == 3
     after = _files(root)
-    assert len(after) == len(before) + 1
+    assert after.keys() - before.keys() == {
+        "_timeseries_log/0000000003.json",
+        "_timeseries_log/0000000003.published",
+    }
     for path, contents in before.items():
         if path != "_timeseries_log/CURRENT":
             assert after[path] == contents

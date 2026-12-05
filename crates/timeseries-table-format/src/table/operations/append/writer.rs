@@ -135,7 +135,11 @@ impl<'a> AppendWriter<'a> {
         }
         let input_rows = batch.num_rows();
         if self.policy == ExistingRowPolicy::KeepExisting && self.keep_existing_filter.is_none() {
-            self.keep_existing_filter = Some(KeepExistingFilter::load(self.table).await?);
+            self.keep_existing_filter = Some(
+                self.table
+                    .read_append_snapshot(KeepExistingFilter::load(self.table))
+                    .await?,
+            );
         }
         let batch = match &mut self.keep_existing_filter {
             Some(filter) => filter.retain_uncovered(batch, self.table.index_spec())?,

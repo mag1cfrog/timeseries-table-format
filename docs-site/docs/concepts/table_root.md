@@ -33,11 +33,31 @@ my_table/
       ...
 ```
 
-!!! note
-    `data/_managed/append/` and `data/_staged/entity-rewrite/` are reserved for table output.
-    Vacuum does not remove Parquet files elsewhere under `data/`. Exact filenames under
-    `_coverage/` are implementation details and may change. Table metadata records paths relative
-    to the table root, and the local filesystem resolves those paths, including symlinks.
+Table metadata records paths relative to the table root. The local filesystem resolves those
+paths, including symlinks.
+
+## Files vacuum can remove
+
+Vacuum starts its scans at `data/` and `_coverage/`, following either path if it is a symlink.
+During each scan it skips symlink entries. For example, if `data/_managed/append` links to
+a directory outside the table, vacuum leaves the old Parquet files there after compaction
+and omits them from its report.
+
+A regular file found by either scan is eligible for removal when its path matches one of the
+following patterns, its modification time is before the cutoff, and no retained snapshot uses it.
+
+| Table-relative path | Contents |
+| --- | --- |
+| `data/_managed/append/<uuid>.parquet` | Appended segment |
+| `data/_staged/entity-rewrite/<uuid>/<ordinal>.parquet` | Segment written by an entity rewrite or compaction |
+| `data/_staged/update-rewrite/<uuid>/<ordinal>.parquet` | Replacement segment written by a row update |
+| `data/_staged/update-prepare/<uuid>/<ordinal>.run` | Temporary file used to prepare a row update |
+| Files ending in `.roar` under `_coverage/segments/` or `_coverage/table/` | Segment or table coverage |
+| Files ending in `.roar` under `_coverage/deletions/` | Deletion vectors for partially replaced segments |
+
+UUIDs use the lowercase, hyphenated form. An ordinal is an unsigned decimal integer formatted with
+leading zeros to a minimum width of 10 digits for Parquet files and 20 digits for `.run`
+files. Keep user-owned append sources outside these reserved paths.
 
 ## Checkpoint files
 
@@ -50,6 +70,30 @@ transaction log together when copying a table root.
 The commit writer and checkpoint writer each reserve a file named `WRITE_LOCK.pending.tmp`
 beside their respective `WRITE_LOCK`. If a writer stops before renaming its temporary file,
 the next writer to acquire that lock removes the leftover file.
+
+## Snapshot retention
+
+When an applied vacuum expires snapshots, it writes the oldest retained version to
+`_timeseries_log/OLDEST_RETAINED` before deleting any files. For example, a value of
+`6` means versions 1 through 5 have expired. Their commits still appear in history.
+Tables start at version 1 and need no retention file until the boundary advances.
+
+When `CURRENT` advances, readers see the new snapshot and all its file replacements together.
+For versions after the first, the writer then records the observed UTC time in a file such as
+`0000000002.published`. A slow commit therefore gives the files it replaces their full
+retention window. Vacuum compares the cutoff with the later of the commit's preparation
+time and its observed publication time. If the writer's UTC clock moves backwards before
+publication, the later preparation time keeps the preceding snapshot available for longer.
+
+If a writer stops after publishing version 4 but before recording its time, vacuum keeps
+version 3 and its files. The next writer records its observation of version 4 before
+publishing version 5. On tables with gaps left by older writers, an applied vacuum records
+the missing observations that still protect snapshots. Vacuum uses the recovered observation as the
+publication time, so the predecessor stays available for at least a full window after recovery. If recording an observation fails, apply stops before advancing the boundary
+or deleting files. A retry keeps the observations already recorded.
+
+A dry-run leaves the boundary in place. Once vacuum advances it, a longer retention
+window cannot restore the expired versions.
 
 ## Protect the table root
 

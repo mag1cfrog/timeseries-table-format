@@ -17,7 +17,7 @@ mod _native {
     use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
     use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 
-    use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
+    use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, SubsecRound, TimeDelta, Utc};
     use datafusion::arrow::datatypes::DataType;
     use datafusion::arrow::datatypes::SchemaRef;
     use datafusion::arrow::error::ArrowError;
@@ -49,9 +49,10 @@ mod _native {
         ParquetCompression,
         datafusion::{TsTableProvider, default_session_config},
         table::{
-            OptimizeReport as CoreOptimizeReport, VacuumArtifact as CoreVacuumArtifact,
-            VacuumArtifactReason as CoreVacuumArtifactReason, VacuumError as CoreVacuumError,
-            VacuumMode as CoreVacuumMode, VacuumReport as CoreVacuumReport,
+            OptimizeReport as CoreOptimizeReport, TimeSeriesTable as CoreTable,
+            VacuumArtifact as CoreVacuumArtifact, VacuumArtifactReason as CoreVacuumArtifactReason,
+            VacuumError as CoreVacuumError, VacuumMode as CoreVacuumMode,
+            VacuumReport as CoreVacuumReport,
         },
         transaction_log::log_store::validate_commit_metadata_size,
     };
@@ -1747,7 +1748,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         disposition: String,
         /// Stable snake-case classification reason.
         reason: String,
-        /// Earliest retained commit referencing the path, when applicable.
+        /// First retained snapshot with a matching reference. If vacuum cannot distinguish
+        /// hard links to the same file, the snapshot may use a different link.
         referenced_by_commit_version: Option<u64>,
     }
 
@@ -1774,6 +1776,12 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         #[pyo3(get)]
         /// Latest transaction-log version used for deletion safety.
         table_version: u64,
+        #[pyo3(get)]
+        /// Oldest retained snapshot before the proposed or applied changes.
+        oldest_retained_version_before: u64,
+        #[pyo3(get)]
+        /// Oldest snapshot that dry-run would retain or that apply actually retained.
+        oldest_retained_version_after: u64,
         #[pyo3(get)]
         /// Exclusive retention cutoff.
         older_than: DateTime<Utc>,
@@ -1830,6 +1838,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         fn from(report: CoreVacuumReport) -> Self {
             Self {
                 table_version: report.table_version,
+                oldest_retained_version_before: report.oldest_retained_version_before,
+                oldest_retained_version_after: report.oldest_retained_version_after,
                 older_than: report.older_than,
                 mode: report.mode.as_str().to_string(),
                 artifacts: report.artifacts.into_iter().map(Into::into).collect(),
@@ -1918,6 +1928,11 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         }
         let utc = Utc.into_pyobject(value.py())?;
         value.call_method1("astimezone", (utc,))?.extract()
+    }
+
+    fn default_vacuum_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
+        // Python callers can replay the report's cutoff only with microsecond precision.
+        now.trunc_subsecs(6) - TimeDelta::days(i64::from(CoreTable::DEFAULT_VACUUM_RETENTION_DAYS))
     }
 
     /// Local filesystem time-series table rooted at `table_root`.
@@ -2382,8 +2397,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         ///
         /// Consumes the source once with the GIL released. Empty valid input is a
         /// version-checked no-op; nonempty equal-value input still commits. Affected
-        /// immutable files are replaced atomically and retained history protects the
-        /// originals. Newly planned SQL queries see updated values without re-registration.
+        /// immutable files are replaced atomically. Vacuum keeps the originals while
+        /// their snapshot is retained. Newly planned SQL queries see updated values without re-registration.
         ///
         /// Errors raised inside the operation include table_root. Invalid schemas
         /// use SchemaMismatchError. Key violations use TimeseriesTableError with
@@ -2612,18 +2627,23 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
         /// Inspect or delete expired files unreachable from retained table history.
         ///
-        /// `older_than` must be timezone-aware and must not be in the future. Files modified at
-        /// or after it are retained. Choose a cutoff older than the longest expected writer
-        /// duration. Apply rechecks each candidate's size and modification time immediately
-        /// before deletion, but that check and deletion are not atomic. This operation does not
-        /// expire snapshots, rewrite history, or delete transaction-log files.
+        /// Vacuum protects the latest snapshot and any snapshot whose successor was prepared
+        /// or published at or after the cutoff.
+        /// Apply can remove older files still needed by a stale handle or scan.
+        ///
+        /// An explicit cutoff must be timezone-aware and must not be in the future. Files modified at
+        /// or after it are retained. Choose a window long enough for active readers and writers.
+        /// Apply rechecks file size and modification time before deletion. It preserves
+        /// transaction-log files and commit history.
         ///
         /// Parameters
         /// ----------
         /// older_than:
-        ///     Exclusive retention cutoff as a timezone-aware `datetime.datetime`.
+        ///     Exclusive cutoff as a timezone-aware `datetime.datetime`. Omit it or pass None
+        ///     to retain the last seven days.
         /// apply:
-        ///     Delete candidates when true. The default is a non-mutating dry-run.
+        ///     If true, permanently expire old snapshots and delete eligible files. Snapshots can
+        ///     expire even when zero files are deleted. The default is a read-only preview.
         ///
         /// Returns
         /// -------
@@ -2637,17 +2657,20 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         ///     a `table_root` attribute. A deletion failure raises `VacuumApplyError`, whose
         ///     `partial_report` records deletions completed before the failure.
         /// TypeError
-        ///     If `older_than` is not a timezone-aware `datetime.datetime`.
+        ///     If an explicit cutoff is not a timezone-aware `datetime.datetime`.
         /// ValueError
         ///     If `older_than` is in the future.
-        #[pyo3(signature = (older_than, *, apply=false))]
+        #[pyo3(signature = (older_than=None, *, apply=false))]
         fn vacuum(
             &self,
             py: Python<'_>,
-            older_than: &Bound<'_, PyAny>,
+            older_than: Option<&Bound<'_, PyAny>>,
             apply: bool,
         ) -> PyResult<VacuumReport> {
-            let older_than = datetime_to_utc(older_than, "older_than")?;
+            let older_than = older_than
+                .map(|value| datetime_to_utc(value, "older_than"))
+                .transpose()?
+                .unwrap_or_else(|| default_vacuum_cutoff(Utc::now()));
             let rt = tokio_runner::global_runtime()?;
             let table_root_for_err = self.table_root.clone();
             let entity_columns_for_err = self.inner.index_spec().entity_columns.clone();
@@ -3425,6 +3448,15 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         fn init_python() {
             static ONCE: Once = Once::new();
             ONCE.call_once(Python::initialize);
+        }
+
+        #[test]
+        fn default_vacuum_cutoff_matches_the_reported_python_datetime() {
+            let now = "2026-05-28T20:26:40.123456789Z".parse().unwrap();
+            let expected = "2026-05-21T20:26:40.123456Z"
+                .parse::<super::DateTime<super::Utc>>()
+                .unwrap();
+            assert_eq!(super::default_vacuum_cutoff(now), expected);
         }
 
         fn env_lock() -> &'static Mutex<()> {

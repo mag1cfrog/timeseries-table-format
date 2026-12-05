@@ -82,8 +82,8 @@ Mixed-entity segments are valid and queryable. Rust `TimeSeriesTable::optimize`,
 `table.optimize()`, and CLI `tstable optimize --table <path>` split mixed files by complete entity identity,
 then compact single-entity files with a 1 GiB target. Both steps share one commit and preserve
 rows, schema, and coverage. An entity with several small files can benefit from optimization
-even when the table already contains only single-entity files. Older snapshots retain access
-to their source files.
+even when the table already contains only single-entity files. Older snapshots can read
+their source files until [vacuum expires those snapshots](table_root.md#snapshot-retention).
 After partial replacements, optimize also rewrites masked files with only their visible rows.
 
 ## Current limitations

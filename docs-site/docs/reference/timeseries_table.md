@@ -261,24 +261,32 @@ Optimization splits mixed files by entity, then compacts single-entity files wit
 target. Both steps publish their final files in one commit. `candidate_source_segments` counts
 mixed or masked files. `source_segments_replaced` includes existing single-entity files used by compaction.
 File and row counts exclude intermediate split outputs. Optimization preserves logical rows,
-schema, and per-entity coverage. Masked files are rewritten with only their visible rows. Physical row order
-may change. Earlier snapshots can still read their original files.
+schema, and per-entity coverage. Masked files are rewritten with only their visible rows.
+Physical row order may change. Earlier snapshots can read their
+original files until [vacuum expires those snapshots](#vacuum-files-outside-the-retention-window).
 
 ::: timeseries_table_format.OptimizeReport
     options:
       members: true
       show_source: false
 
-## Vacuum expired orphan files
+## Vacuum files outside the retention window
 
-An interrupted append can leave an incomplete Parquet file under `data/_managed/append/` without
-adding it to the transaction log. An interrupted entity rewrite can leave files under
-`data/_staged/entity-rewrite/`. `TimeSeriesTable.vacuum(older_than, *, apply=False)` finds expired
-files in these reserved directories that no valid retained commit references. The default dry-run
-does not modify the table.
+`TimeSeriesTable.vacuum(older_than=None, *, apply=False)` previews snapshot expiration and
+cleanup of old segments, coverage files, and temporary row-update files. This includes
+segments replaced by compaction or row updates and files left by interrupted writes.
+Vacuum always keeps the latest snapshot. For a commit
+prepared or published at or after the cutoff, it also keeps the preceding snapshot and all later snapshots.
+A replaced Parquet file or coverage sidecar can appear as `removable` once its last snapshot
+falls outside this range.
 
-Choose a timezone-aware cutoff older than the longest writer operation you expect, then inspect
-the plan:
+If a publication timestamp is missing, a preview keeps the preceding snapshot, even when
+later commits exist. `table.vacuum(apply=True)` records any missing observations that still
+protect snapshots. The later of the preparation time and the recorded observation starts the predecessor's retention window.
+See [Snapshot retention](../concepts/table_root.md#snapshot-retention).
+
+Call `table.vacuum()` to preview candidates using the default seven-day retention window.
+To choose an explicit cutoff, pass a timezone-aware timestamp:
 
 ```python
 from datetime import datetime, timedelta, timezone
@@ -291,7 +299,7 @@ for artifact in plan.artifacts:
         print(artifact.path, artifact.size_bytes, artifact.reason)
 ```
 
-Apply the same retention policy after reviewing the plan:
+Use `apply=True` to delete eligible files, including compaction inputs outside the window.
 
 ```python
 report = table.vacuum(cutoff, apply=True)
@@ -299,28 +307,67 @@ print(report.deleted_files, report.deleted_bytes)
 ```
 
 The cutoff is exclusive. Files modified at or after it are retained, and a future cutoff raises
-`ValueError`. Vacuum also retains files referenced anywhere in valid retained history and
-unrecognized files. Apply rechecks each candidate's size and modification time before deletion and
-retains it if either value differs from planning. This check is best effort, not atomic with
-deletion, so leave enough retention time for active writers to finish.
+`ValueError`. Both modes retain unrecognized files. Apply holds the table commit lock while checking
+for newly published references and deleting candidates. It keeps files whose size or modification
+time changed during planning. Choose a window long enough for active readers and writers to finish.
+A handle or scan that still uses an older snapshot can lose access to its files after vacuum.
 
-Parquet files elsewhere under `data/` are not vacuum candidates. This includes append source files
-inside the table root.
+The table layout lists the [reserved paths](../concepts/table_root.md#files-vacuum-can-remove)
+eligible for cleanup. Keep your own append sources outside those paths.
 
-`VacuumReport.artifacts` contains every regular file considered under `data/` and `_coverage/`.
+The report's `oldest_retained_version_before` and `oldest_retained_version_after` give the
+earliest retained snapshot before and after vacuum. Dry-run previews the change. Apply
+reports the actual boundary, including in a partial report if a later file deletion fails.
+A change from 5 to 8 expires versions 5 through 7, even when vacuum deletes zero files.
+
+`VacuumReport.artifacts` lists regular files under `data/` and `_coverage/`. If both scans reach
+the same directory entry, vacuum counts it once and reports its table-managed path when available.
+Separate hard links count as separate entries.
 Each artifact has a disposition (`retained`, `removable`, `deleted`, or `already_absent`) and a
 reason. `already_absent` means vacuum found a candidate missing before deletion; its last observed
 size is counted in `already_absent_bytes`, not `deleted_bytes`. The report also provides matching
 file and byte totals.
+
+For `reason == "referenced_by_commit"`, `referenced_by_commit_version` is the first retained
+snapshot with a matching file reference. For example, if version 2 added the file and version 3
+still uses it, the field reports 3 once version 3 is the oldest retained snapshot.
+If vacuum cannot tell which hard link a snapshot uses, it keeps each possible match.
+The reported version may use a different name for the same file.
 
 Apply mode can remove some files before a later deletion fails. In that case,
 `VacuumApplyError.partial_report` records the completed deletions and the remaining candidates;
 `VacuumApplyError.path` identifies the file that failed. The exception is also a `StorageError`,
 so existing storage-error handlers continue to catch it.
 
-Vacuum is orphan-file cleanup. It does not expire snapshots, choose a transaction-log retention
-boundary, rewrite history, or delete transaction-log files. It scans `data/` and `_coverage/`, but
-only reserved Parquet paths and recognized coverage paths can be removed.
+**Recovering from a directory sync failure on Unix.** If apply publishes `OLDEST_RETAINED`
+and then fails to sync the log directory, Python raises
+a `StorageError` without a partial report. Earlier snapshots may already be unavailable even
+though this attempt has not deleted any files.
+
+Use the cutoff from the failed call. If you started with a default preview, save
+`cutoff = plan.older_than` before the first apply and pass it to both attempts.
+Run a dry-run to read the oldest snapshot version currently visible.
+
+```python
+preview = table.vacuum(cutoff, apply=False)
+print(preview.oldest_retained_version_before)
+```
+
+The `before` field shows the boundary the dry-run observed. The `after` field shows what
+apply would retain. Once storage is healthy, retry with the same cutoff. On Unix, apply
+syncs the log directory before deleting eligible files. On non-Unix systems, including
+Windows, apply skips directory sync, so a successful retry cannot confirm that the
+boundary will survive a power loss.
+
+```python
+report = table.vacuum(cutoff, apply=True)
+```
+
+If you called `table.vacuum(apply=True)` directly with the default window, the exception
+does not contain the original cutoff. Start a new preview with `plan = table.vacuum()`.
+Read `plan.oldest_retained_version_before` to check the visible boundary. The new cutoff
+may expire additional snapshots, so check `plan.oldest_retained_version_after` and the
+removable files before applying that plan with `table.vacuum(plan.older_than, apply=True)`.
 
 ::: timeseries_table_format.VacuumArtifact
     options:

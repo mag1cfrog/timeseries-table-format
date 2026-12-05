@@ -218,56 +218,73 @@ exit nonzero with table and operation context.
 
 The candidate count covers mixed or masked files. The replaced and written counts cover the live files
 removed and the final files added. Optimization preserves logical rows, schema, and per-entity
-coverage. Physical row order may change. Earlier snapshots can still read their original files.
+coverage. Physical row order may change. Earlier snapshots can read their original files until
+`tstable vacuum --apply` expires those snapshots.
 Use `tstable compact` to choose a different compaction target.
 
 ---
 
 ### `vacuum` - Remove expired unreferenced files
 
-An interrupted append can leave an incomplete Parquet file under `data/_managed/append/` without
-committing it to the transaction log. An interrupted entity rewrite can do the same under
-`data/_staged/entity-rewrite/`. Vacuum finds expired files in these reserved directories, along
-with unreferenced coverage artifacts. It is a dry-run unless you pass `--apply`.
+Vacuum previews snapshot expiration and cleanup of old segments, coverage files, and temporary
+row-update files. This includes segments replaced by compaction or row updates and files left
+by interrupted writes. Use `--apply` to expire snapshots and delete eligible files.
 
-Start by choosing a cutoff older than the longest writer operation you expect:
+Vacuum defaults to seven days on both new and existing tables. To use a longer rolling
+window for a recurring maintenance job, specify the number of days:
 
 ```bash
 tstable vacuum \
   --table ./data/my_table \
-  --older-than 2026-08-01T00:00:00Z
+  --retention-days 30 | tee vacuum-preview.txt
 ```
 
-Review the removable files, then run the same command with `--apply`:
+Each invocation measures the window from its UTC start time. After reviewing the saved
+preview, use its `older_than` timestamp to apply the same cutoff.
 
 ```bash
+cutoff=$(sed -n 's/^older_than: //p' vacuum-preview.txt)
 tstable vacuum \
   --table ./data/my_table \
-  --older-than 2026-08-01T00:00:00Z \
+  --older-than "$cutoff" \
   --apply
 ```
 
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--table` | Yes | Path to an existing table |
-| `--older-than` | Yes | Exclusive RFC3339 cutoff; must not be in the future |
-| `--apply` | | Delete removable files; omit for a dry-run |
+| `--older-than` | | Exclusive cutoff at or before the current time. Use an RFC3339 timestamp or copy the `older_than` value from a preview. |
+| `--retention-days` | | Number of 24-hour periods to retain (default 7). Zero uses the current time. Choose this or `--older-than`. |
+| `--apply` | | Permanently expire old snapshots and delete eligible files. Snapshots can expire even when zero files are deleted. Omit for a dry-run. |
 
-Files modified at or after the cutoff are retained. Vacuum also retains files referenced by any
-valid retained commit and files whose names are not recognized as table-managed artifacts. Apply
-rechecks each candidate's size and modification time before deletion and retains it if either value
-differs from planning. This check is best effort, not atomic with deletion, so leave enough
-retention time for the longest expected write to finish.
+Vacuum always keeps the latest snapshot. For a commit prepared or published at or after the cutoff, it
+also keeps the preceding snapshot and all later snapshots. A replaced file can appear as
+`removable` once all snapshots that use it fall outside this range.
 
-Parquet files elsewhere under `data/` are not vacuum candidates. This includes source files passed
-to `append`, even when the source is inside the table root.
+If a publication timestamp is missing, dry-run keeps the preceding snapshot, even when
+later commits exist. `--apply` records any missing observations that still protect snapshots.
+The later of the preparation time and the recorded observation starts the predecessor's retention window. See [Snapshot retention](https://mag1cfrog.github.io/timeseries-table-format/concepts/table_root/#snapshot-retention).
+
+Both modes keep files modified at or after the cutoff and files outside the reserved path shapes.
+Apply takes the commit lock and rechecks retained references if the table advanced during planning.
+It checks each candidate's size and modification time before deleting it. Choose a window
+long enough for active readers and writers to finish. Once vacuum removes a file, a scan
+using an older snapshot can fail even though the commit is still listed in history.
+
+Vacuum scans regular files under `data/` and `_coverage/`. See the
+[reserved paths](https://mag1cfrog.github.io/timeseries-table-format/concepts/table_root/#files-vacuum-can-remove)
+to check which filenames are eligible or where to keep your own append sources.
+
+Compare `oldest_retained_version_before` and `oldest_retained_version_after` to see which
+snapshots expire. For example, a change from 5 to 8 expires versions 5, 6, and 7.
+Dry-run shows the proposed change. A successful apply reports the actual change, even when it deletes zero files.
 
 The report includes file counts, byte counts, and one line per file. Artifact paths are quoted and
 escaped. The reason values are:
 
 | Reason | Meaning |
 |--------|---------|
-| `referenced_by_commit` | A retained commit references the file |
+| `referenced_by_commit` | `referenced_by_commit_version` is the first retained snapshot with a matching file reference. If vacuum cannot distinguish hard links, the snapshot may use a different name for the same file. |
 | `within_retention` | The file is not older than the cutoff |
 | `changed_since_planning` | The file's size or modification time differed from planning |
 | `unrecognized_artifact` | The file is inside a scanned directory but its path is not reserved |
@@ -279,10 +296,21 @@ Files marked `deleted` were completed before the failure. Files still marked `re
 deleted and can be retried. `already_absent` means vacuum found a candidate missing before
 deletion; its last observed size is counted in `already_absent_bytes`, not `deleted_bytes`.
 
-Vacuum is orphan-file cleanup. It does not expire snapshots, choose a transaction-log retention
-boundary, rewrite table history, or delete transaction-log files. It scans regular files under
-`data/` and `_coverage/`, but only the reserved Parquet paths above and recognized coverage paths
-can be removed.
+If apply publishes `OLDEST_RETAINED` and then fails to sync the log directory, the CLI exits
+before printing a report or deleting files. Earlier snapshots may already be unavailable.
+Run a dry-run with the original cutoff and read `oldest_retained_version_before` to see the
+current boundary. Once storage is healthy, retry apply with the same cutoff.
+
+```bash
+cutoff=$(sed -n 's/^older_than: //p' vacuum-preview.txt)
+tstable vacuum --table ./data/my_table --older-than "$cutoff"
+tstable vacuum --table ./data/my_table --older-than "$cutoff" --apply
+```
+
+If the failed apply used a rolling window and you did not save its exact cutoff, run a fresh
+dry-run with the same window. Its later cutoff may expire more snapshots. Check
+`oldest_retained_version_after` and the removable files, then use that preview's `older_than`
+value for the retry.
 
 ---
 

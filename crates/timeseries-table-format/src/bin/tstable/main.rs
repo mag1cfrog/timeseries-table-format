@@ -18,7 +18,7 @@ use arrow::{
     error::ArrowError,
     record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader},
 };
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use parquet::{arrow::arrow_reader::ParquetRecordBatchReaderBuilder, errors::ParquetError};
 use snafu::ResultExt;
@@ -206,16 +206,30 @@ enum Command {
         table: PathBuf,
     },
 
-    /// Inspect or remove expired unreferenced table-managed files
+    /// Preview or apply snapshot expiration and file cleanup
     Vacuum {
         #[arg(long)]
         table: PathBuf,
 
-        /// Exclusive retention cutoff in RFC3339 format; must not be in the future
-        #[arg(long, value_name = "RFC3339")]
-        older_than: DateTime<FixedOffset>,
+        /// Exclusive retention cutoff at or before now. Use RFC3339 or the older_than value from a preview.
+        #[arg(
+            long,
+            value_name = "TIMESTAMP",
+            allow_hyphen_values = true,
+            conflicts_with = "rolling_cutoff"
+        )]
+        older_than: Option<DateTime<Utc>>,
 
-        /// Delete candidates; omit for a dry-run
+        /// Keep the last N whole 24-hour periods, measured from invocation time
+        #[arg(
+            long = "retention-days",
+            value_name = "DAYS",
+            default_value = TimeSeriesTable::DEFAULT_VACUUM_RETENTION_DAYS.to_string(),
+            value_parser = parse_retention_days
+        )]
+        rolling_cutoff: DateTime<Utc>,
+
+        /// Permanently expire old snapshots and delete eligible files. Snapshots can expire even when zero files are deleted. Omit for a dry-run.
         #[arg(long, default_value_t = false)]
         apply: bool,
     },
@@ -609,6 +623,14 @@ fn print_vacuum_report(report: &VacuumReport) {
     println!("table_version: {}", report.table_version);
     println!("older_than: {}", report.older_than.to_rfc3339());
     println!("mode: {}", report.mode.as_str());
+    println!(
+        "oldest_retained_version_before: {}",
+        report.oldest_retained_version_before
+    );
+    println!(
+        "oldest_retained_version_after: {}",
+        report.oldest_retained_version_after
+    );
     println!("considered_files: {}", report.considered_files);
     println!("retained_files: {}", report.retained_files);
     println!("removable_files: {}", report.removable_files);
@@ -636,7 +658,16 @@ fn print_vacuum_report(report: &VacuumReport) {
     }
 }
 
-async fn cmd_vacuum(table: &Path, older_than: DateTime<FixedOffset>, apply: bool) -> CliResult<()> {
+fn parse_retention_days(input: &str) -> Result<DateTime<Utc>, String> {
+    let days = input
+        .parse::<u32>()
+        .map_err(|_| "expected a nonnegative whole number of days")?;
+    Utc::now()
+        .checked_sub_signed(TimeDelta::days(i64::from(days)))
+        .ok_or_else(|| "retention window exceeds the supported date range".into())
+}
+
+async fn cmd_vacuum(table: &Path, older_than: DateTime<Utc>, apply: bool) -> CliResult<()> {
     let location = parse_table_root(table)?;
     let table_handle = open_table(location, table).await?;
     let mode = if apply {
@@ -644,10 +675,7 @@ async fn cmd_vacuum(table: &Path, older_than: DateTime<FixedOffset>, apply: bool
     } else {
         VacuumMode::DryRun
     };
-    let report = match table_handle
-        .vacuum(older_than.with_timezone(&Utc), mode)
-        .await
-    {
+    let report = match table_handle.vacuum(older_than, mode).await {
         Ok(report) => report,
         Err(source) => {
             if let timeseries_table_format::table::TableError::Vacuum {
@@ -737,8 +765,9 @@ async fn run() -> CliResult<()> {
         Command::Vacuum {
             table,
             older_than,
+            rolling_cutoff,
             apply,
-        } => cmd_vacuum(&table, older_than, apply).await,
+        } => cmd_vacuum(&table, older_than.unwrap_or(rolling_cutoff), apply).await,
 
         Command::Query {
             table,
@@ -778,5 +807,25 @@ async fn main() {
     if let Err(e) = run().await {
         eprintln!("{e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vacuum_resolves_both_seven_day_cutoffs_before_opening_the_table() {
+        let week = TimeDelta::days(7);
+        for flags in [&[][..], &["--retention-days", "7"][..]] {
+            let before = Utc::now() - week;
+            let args = ["tstable", "vacuum", "--table", "unused"]
+                .into_iter()
+                .chain(flags.iter().copied());
+            let Command::Vacuum { rolling_cutoff, .. } = Cli::parse_from(args).cmd else {
+                panic!("expected vacuum");
+            };
+            assert!((before..=Utc::now() - week).contains(&rolling_cutoff));
+        }
     }
 }

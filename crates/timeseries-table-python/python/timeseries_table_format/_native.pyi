@@ -28,7 +28,10 @@ class TimeseriesTableError(Exception):
     ...
 
 class StorageError(TimeseriesTableError): ...
-class ConflictError(TimeseriesTableError): ...
+
+class ConflictError(TimeseriesTableError):
+    expected: int
+    found: int
 
 class IndexIntervalOverlapError(TimeseriesTableError):
     segment_path: str
@@ -261,6 +264,10 @@ class VacuumReport:
 
     @property
     def table_version(self) -> int: ...
+    @property
+    def oldest_retained_version_before(self) -> int: ...
+    @property
+    def oldest_retained_version_after(self) -> int: ...
     @property
     def older_than(self) -> datetime: ...
     @property
@@ -583,7 +590,7 @@ class TimeSeriesTable:
         Empty valid input is a version-checked no-op. Nonempty equal-value assignments
         still commit. Errors leave this handle unchanged. Reopen and reconcile ambiguous
         outcomes before retrying; they do not guarantee rollback. Newly planned SQL queries
-        see updated values without re-registration. Retained history protects original files.
+        see updated values without re-registration. Vacuum keeps the original files while their snapshot is retained.
         """
         ...
 
@@ -644,12 +651,20 @@ class TimeSeriesTable:
         """
         ...
 
-    def vacuum(self, older_than: datetime, *, apply: bool = False) -> VacuumReport:
+    def vacuum(
+        self, older_than: datetime | None = None, *, apply: bool = False
+    ) -> VacuumReport:
         """Inspect or delete expired files unreachable from retained table history.
 
-        `older_than` must be timezone-aware, must not be in the future, and should be older
-        than the longest expected writer duration. The default is a non-mutating dry-run.
-        Vacuum does not expire snapshots, rewrite history, or delete transaction-log files.
+        Vacuum protects the latest snapshot and any snapshot whose successor was prepared
+        or published at or after the cutoff.
+        With `apply=True`, old snapshots can expire permanently even when zero files are
+        deleted. Apply can remove older files still needed by a stale handle or scan.
+
+        Omit `older_than` or pass None to use the default seven-day retention window.
+        An explicit cutoff must be timezone-aware, must not be in the future, and should be older
+        than the longest expected reader or writer duration. The default is a non-mutating dry-run.
+        Vacuum preserves transaction-log files and commit history.
 
         A deletion failure raises `VacuumApplyError`; its `partial_report` records deletions
         completed before the failure.

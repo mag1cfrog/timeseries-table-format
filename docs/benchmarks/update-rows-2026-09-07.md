@@ -63,8 +63,10 @@ identical source/replacement size totals and affected-file counts.
 Scratch capacity and file rewriting remain the main costs of this delivery.
 Plan disk space for preparation scratch and new replacements while old source
 files remain retained. Individual maxima are not a measurement of simultaneous
-total disk use. Successful updates retain source files and sidecars for old
-snapshots; vacuum does not expire referenced history.
+total disk use. In the version benchmarked here, vacuum kept source files and
+sidecars for all historical snapshots. With the current [snapshot retention
+policy](../../docs-site/docs/concepts/table_root.md#snapshot-retention), vacuum
+can reclaim those files once the last snapshot that references them expires.
 
 ## Method and limits
 

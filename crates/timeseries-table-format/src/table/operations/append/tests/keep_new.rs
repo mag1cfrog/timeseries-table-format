@@ -134,25 +134,53 @@ async fn partial_replacements_accumulate_physical_positions_and_preserve_snapsho
         .read(&location, 2)
         .await?;
     assert_eq!(deleted.present().iter().collect::<Vec<_>>(), vec![1, 2]);
-    let vacuum = reopened
-        .vacuum(chrono::Utc::now(), crate::VacuumMode::Apply)
-        .await?;
-    for snapshot in [&first_replace, &reopened] {
-        let vector = snapshot.state().segments[&old.segment_path]
-            .deletion_vector
-            .as_ref()
-            .unwrap();
-        assert!(
-            vacuum
-                .artifacts
-                .iter()
-                .any(|artifact| artifact.path == vector.path
-                    && matches!(
-                        artifact.reason,
-                        crate::VacuumArtifactReason::ReferencedByCommit { .. }
-                    ))
-        );
+    let replacement_time = chrono::Utc::now() - chrono::Duration::days(1);
+    for version in 1..=reopened.state().version {
+        crate::table::test_util::set_commit_timestamp(
+            temp.path(),
+            version,
+            replacement_time
+                - chrono::Duration::seconds((reopened.state().version - version) as i64),
+        )?;
     }
+    let historical_vector = first_replace.state().segments[&old.segment_path]
+        .deletion_vector
+        .as_ref()
+        .unwrap();
+    let current_vector = masked.deletion_vector.as_ref().unwrap();
+    for vector in [historical_vector, current_vector] {
+        std::fs::File::options()
+            .write(true)
+            .open(temp.path().join(&vector.path))?
+            .set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))?;
+    }
+    let vacuum = reopened
+        .vacuum(replacement_time, crate::VacuumMode::Apply)
+        .await?;
+    assert_eq!(
+        vacuum.oldest_retained_version_after,
+        first_replace.state().version
+    );
+    for (vector, version) in [
+        (historical_vector, first_replace.state().version),
+        (current_vector, reopened.state().version),
+    ] {
+        assert!(vacuum.artifacts.iter().any(|file| file.path == vector.path
+            && file.reason == crate::VacuumArtifactReason::ReferencedByCommit { version }));
+    }
+
+    let expired = reopened
+        .vacuum(
+            replacement_time + chrono::Duration::nanoseconds(1),
+            crate::VacuumMode::Apply,
+        )
+        .await?;
+    assert_eq!(
+        expired.oldest_retained_version_after,
+        reopened.state().version
+    );
+    assert!(!temp.path().join(&historical_vector.path).exists());
+    current_vector.read(&location, masked.row_count).await?;
     let legacy_open = crate::metadata::protocol::TEST_READER_FEATURES
         .scope(&[], TimeSeriesTable::open(location))
         .await;
