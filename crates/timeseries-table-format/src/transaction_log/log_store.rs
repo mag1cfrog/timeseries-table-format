@@ -260,21 +260,24 @@ impl TransactionLogStore {
         .await
     }
 
+    pub(crate) async fn is_publication_time_missing(
+        &self,
+        version: u64,
+    ) -> Result<bool, CommitError> {
+        Ok(version > 1 && self.publication_time(version).await?.is_none())
+    }
+
     /// An interrupted or older writer may have published CURRENT without recording the time.
     /// Observing it now starts a conservative window, even if the table stays idle.
     pub(crate) async fn record_missing_publication_time(
         &self,
         version: u64,
+        lock: &storage::PublicationLock,
     ) -> Result<(), CommitError> {
-        if version > 1 && self.publication_time(version).await?.is_none() {
-            let lock = self.acquire_commit_lock().await?;
-            if self.load_current_version().await? == version
-                && self.publication_time(version).await?.is_none()
-            {
-                self.record_publication_time(version, &lock)
-                    .await
-                    .map_err(|source| CommitError::Storage { source })?;
-            }
+        if self.is_publication_time_missing(version).await? {
+            self.record_publication_time(version, lock)
+                .await
+                .map_err(|source| CommitError::Storage { source })?;
         }
         Ok(())
     }

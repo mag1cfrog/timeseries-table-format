@@ -579,6 +579,10 @@ async fn apply_vacuum_candidates(
         planned_versions
     };
     let table_version = *versions.end();
+    table
+        .log
+        .record_missing_publication_time(table_version, &lock)
+        .await?;
     let oldest = retained.max(*versions.start());
     let path = storage::layout::oldest_retained_rel_path();
     if oldest > retained {
@@ -683,11 +687,6 @@ impl TimeSeriesTable {
             }
             let oldest = self.log.load_oldest_retained_version().await?;
             let (versions, retained) = retained_paths(self, older_than, oldest).await?;
-            if mode == VacuumMode::Apply {
-                self.log
-                    .record_missing_publication_time(*versions.end())
-                    .await?;
-            }
             let mut files =
                 storage::list_files(self.location().as_ref(), Path::new("data")).await?;
             files.extend(
@@ -706,7 +705,11 @@ impl TimeSeriesTable {
                         .iter()
                         .any(|file| file.disposition == VacuumArtifactDisposition::Removable)
                     || self.log.load_oldest_retained_version().await? != oldest
-                    || self.log.load_current_version().await? != *versions.end())
+                    || self.log.load_current_version().await? != *versions.end()
+                    || self
+                        .log
+                        .is_publication_time_missing(*versions.end())
+                        .await?)
             {
                 return apply_vacuum_candidates(self, older_than, versions, artifacts).await;
             }
@@ -1334,6 +1337,41 @@ mod tests {
                 .await?
                 .oldest_retained_version_after,
             2
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apply_records_publication_time_for_the_version_seen_during_recheck() -> TestResult {
+        let dir = TempDir::new()?;
+        let location = TableLocation::local(dir.path());
+        let table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
+        let cutoff = Utc::now();
+        let plan = table.vacuum(cutoff, VacuumMode::DryRun).await?;
+
+        // An older writer publishes v2 between the file scan and the locked recheck.
+        let path = dir.path().join(layout::publication_time_rel_path(2));
+        storage::inject_atomic_write_failure(path.clone());
+        table.log.commit_with_expected_version(1, vec![]).await?;
+        assert!(!path.exists());
+        let applied = apply_vacuum_candidates(
+            &table,
+            cutoff,
+            plan.oldest_retained_version_after..=plan.table_version,
+            plan.artifacts,
+        )
+        .await?;
+        assert_eq!(applied.table_version, 2);
+        assert_eq!(applied.oldest_retained_version_after, 1);
+        let observed: DateTime<Utc> = fs::read_to_string(&path)?.parse()?;
+        assert!(observed >= cutoff);
+        let latest = TimeSeriesTable::open(location).await?;
+        assert_eq!(latest.versions_to_retain_since(observed).await?, 1..=2);
+        assert_eq!(
+            latest
+                .versions_to_retain_since(observed + Duration::nanoseconds(1))
+                .await?,
+            2..=2
         );
         Ok(())
     }
