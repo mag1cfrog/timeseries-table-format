@@ -15,13 +15,14 @@ use crate::{
     transaction_log::{Commit, CommitError, LogAction, SegmentMeta, TableKind},
 };
 
-/// Whether vacuum reports candidates or removes them.
+/// Whether vacuum previews or applies snapshot expiration and file deletion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VacuumMode {
-    /// Inspect the table without deleting files.
+    /// Preview which snapshots would expire and which files would be deleted.
     DryRun,
-    /// Delete expired, unreferenced table-managed files.
+    /// Permanently expire old snapshots and delete eligible table-managed files.
+    /// Snapshots can expire even when no files are deleted.
     Apply,
 }
 
