@@ -5,7 +5,8 @@ use crate::{
     metadata::segments::{DeletionVector, SegmentMeta},
     storage::{TableLocation, read_all_bytes},
 };
-use parquet::arrow::arrow_reader::RowSelection;
+use arrow::array::BooleanBufferBuilder;
+use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use std::path::Path;
 
 pub(crate) const DIRECTORY: &str = "_coverage/deletions";
@@ -53,12 +54,80 @@ impl SegmentMeta {
                 reason: "physical row count exceeds platform capacity",
             }
         })?;
-        let visible = deleted.missing_runs(&(0..=vector.physical_row_count - 1), None);
-        Ok(Some(RowSelection::from_consecutive_ranges(
-            visible
-                .into_iter()
-                .map(|r| *r.start() as usize..*r.end() as usize + 1),
-            total,
-        )))
+        Ok(Some(select_visible_rows(&deleted, total)))
+    }
+}
+
+fn select_visible_rows(deleted: &Coverage, physical_rows: usize) -> RowSelection {
+    let bitmap_bytes = physical_rows.div_ceil(8);
+    let max_selectors = bitmap_bytes / size_of::<RowSelector>();
+    let mut selectors: Vec<RowSelector> = Vec::new();
+    let mut deleted_rows = deleted.present().iter().map(|row| row as usize).peekable();
+    let mut row = 0;
+    while row < physical_rows {
+        // One more run would cost more than a bit per physical row.
+        if selectors.len() == max_selectors {
+            let mut visible = BooleanBufferBuilder::new(physical_rows);
+            for selector in selectors {
+                visible.append_n(selector.row_count, !selector.skip);
+            }
+            visible.append_n(physical_rows - row, true);
+            for deleted_row in deleted_rows {
+                visible.set_bit(deleted_row, false);
+            }
+            return RowSelection::from_boolean_buffer(visible.finish());
+        }
+
+        let next_deleted = deleted_rows.peek().copied().unwrap_or(physical_rows);
+        if row < next_deleted {
+            selectors.push(RowSelector::select(next_deleted - row));
+            row = next_deleted;
+        } else {
+            let start = row;
+            while deleted_rows.next_if_eq(&row).is_some() {
+                row += 1;
+            }
+            selectors.push(RowSelector::skip(row - start));
+        }
+    }
+    selectors.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_rows_switch_to_a_bitmap_when_runs_cost_more() {
+        // Three selectors fit exactly in the rounded-up bitmap size.
+        let physical_rows = 3 * size_of::<RowSelector>() * 8 - 1;
+        let deleted = (5..20).collect();
+        let selection = select_visible_rows(&deleted, physical_rows);
+        assert!(selection.as_mask().is_none());
+        assert_eq!(
+            selection.iter().copied().collect::<Vec<_>>(),
+            [
+                RowSelector::select(5),
+                RowSelector::skip(15),
+                RowSelector::select(physical_rows - 20)
+            ]
+        );
+
+        // A deleted final row adds a fourth run.
+        let deleted = (5..20).chain([physical_rows as u64 - 1]).collect();
+        assert!(
+            select_visible_rows(&deleted, physical_rows)
+                .as_mask()
+                .is_some()
+        );
+
+        let deleted = (5..20)
+            .chain((25..physical_rows as u64).step_by(2))
+            .collect();
+        let selection = select_visible_rows(&deleted, physical_rows);
+        let mask = selection.as_mask().expect("fragmented rows use a bitmap");
+        let expected =
+            (0..physical_rows).map(|row| !(5..20).contains(&row) && (row < 25 || row % 2 == 0));
+        assert!(mask.iter().eq(expected));
     }
 }
