@@ -511,6 +511,74 @@ async fn stale_maintenance_handles_fail_before_creating_rewrites() -> TestResult
 }
 
 #[tokio::test]
+async fn expired_compaction_and_optimization_report_the_winning_version() -> TestResult {
+    use crate::table::{OptimizeError, VacuumMode};
+    for (optimize, reclaim_dir) in [
+        (false, "data"),
+        (true, "data"),
+        (false, SEGMENT_COVERAGE_DIR),
+        (true, SEGMENT_COVERAGE_DIR),
+    ] {
+        let (dir, mut stale) = populated().await?;
+        let mut winner = stale.clone();
+        let base = stale.state().version;
+        let (reclaim, mut expected_files): (Vec<_>, Vec<_>) = artifacts(&stale)
+            .await?
+            .into_iter()
+            .partition(|path| Path::new(path).starts_with(reclaim_dir));
+        for path in &reclaim {
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(path))?
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        }
+        let mut pause =
+            storage::pause_write_new_after_create(dir.path().join(SEGMENT_COVERAGE_DIR));
+        let mut staging = Box::pin(async {
+            if optimize {
+                stale.optimize().await.map(|_| ())
+            } else {
+                stale.compact().await.map(|_| ())
+            }
+        });
+        tokio::select! {
+            () = pause.wait_until_paused() => {},
+            result = &mut staging => panic!("finished before staging pause: {result:?}"),
+        }
+        winner.compact().await?;
+        for version in 1..=winner.state().version {
+            set_commit_timestamp(dir.path(), version, chrono::DateTime::UNIX_EPOCH)?;
+        }
+        let cutoff = utc_datetime(2001, 1, 1, 0, 0, 0);
+        let report = winner.vacuum(cutoff, VacuumMode::Apply).await?;
+        assert_eq!(report.oldest_retained_version_after, base + 1);
+        assert_eq!(report.deleted_files, reclaim.len());
+        pause.release();
+        let error = staging.await.unwrap_err();
+        let conflict = match error {
+            TableError::Optimize {
+                source: OptimizeError::Commit { source },
+            } if optimize => source,
+            TableError::Compact {
+                source: CompactError::Commit { source },
+            } if !optimize => source,
+            other => panic!("expected version conflict: {other}"),
+        };
+        assert!(
+            matches!(conflict, CommitError::Conflict { expected, found, .. } if expected == base && found == base + 1)
+        );
+        assert_eq!(stale.state().version, base);
+        for segment in winner.state().segments.values() {
+            expected_files.push(segment.path.clone());
+            expected_files.push(segment.coverage_path.clone().unwrap());
+        }
+        expected_files.sort();
+        assert_eq!(artifacts(&winner).await?, expected_files);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_writer_cleans_its_own_files_and_keeps_winners_readable() -> TestResult {
     let (dir, mut stale) = populated().await?;
     let previous = stale.state().clone();

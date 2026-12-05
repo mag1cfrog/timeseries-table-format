@@ -423,7 +423,12 @@ impl TimeSeriesTable {
             .collect();
         let plan =
             plan_compaction_with_split_outputs(&self.state, split_by_path.values().copied(), None)?;
-        let staged = stage_plan_with_split_outputs(self, &plan, &split_by_path).await?;
+        let staged = stage_plan_with_split_outputs(self, &plan, &split_by_path)
+            .await
+            .map_err(|error| match error {
+                CompactError::Commit { source } => OptimizeError::from(source),
+                other => OptimizeError::from(other),
+            })?;
         *compaction_files = staged.files;
         let mut compacted = Vec::new();
         for group in staged.groups {
@@ -648,11 +653,25 @@ impl TimeSeriesTable {
             Err(OptimizeError::Commit { source }) if source.may_have_committed() => {
                 Err(OptimizeError::Commit { source })
             }
-            Err(error) => Err(rollback_optimization(
-                &mut split_files,
-                &mut compaction_files,
-                error,
-            )),
+            Err(error) => {
+                let conflict = match &error {
+                    OptimizeError::MixedSegmentRewrite { source }
+                    | OptimizeError::MaskedSegmentRewrite { source }
+                        if !matches!(source.as_ref(), EntityRewriteError::Cleanup { .. }) =>
+                    {
+                        self.expired_rewrite_conflict(source.as_ref()).await
+                    }
+                    OptimizeError::CoverageSidecar { source } => {
+                        self.expired_rewrite_conflict(source.as_ref()).await
+                    }
+                    _ => None,
+                };
+                Err(rollback_optimization(
+                    &mut split_files,
+                    &mut compaction_files,
+                    conflict.map(OptimizeError::from).unwrap_or(error),
+                ))
+            }
             ok => ok,
         };
 
