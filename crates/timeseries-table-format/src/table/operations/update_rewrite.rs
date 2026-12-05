@@ -45,7 +45,7 @@ use crate::{
         serde::{coverage_to_bytes, entity_coverage_to_bytes},
     },
     formats::parquet::{
-        coverage::compute_coverage_bitmap_from_stream,
+        coverage::compute_coverage_bitmap_from_stream, deletion_vector::with_visible_rows,
         entity_coverage::compute_entity_coverage_from_stream, measured_file::MeasuredParquetFile,
         segment_meta::segment_meta_from_parquet,
     },
@@ -484,10 +484,8 @@ async fn rewrite_segment(
         .ok_or_else(|| invalid("missing canonical schema"))?;
     crate::metadata::schema_compat::validate_file_metadata(schema, builder.schema())
         .map_err(Box::new)?;
-    let builder = match source.visible_row_selection(&staged.location).await? {
-        Some(selection) => builder.with_row_selection(selection),
-        None => builder,
-    };
+    let selection = source.visible_row_selection(&staged.location).await?;
+    let builder = with_visible_rows(builder, selection)?;
     let mut reader = builder.with_batch_size(READ_ROWS).build()?;
     // Parquet omits schema metadata from decoded batches; the built reader agrees.
     let alignment = BatchSchemaAlignment::for_historical_segment(

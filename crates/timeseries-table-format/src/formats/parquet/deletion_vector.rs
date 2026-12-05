@@ -6,7 +6,8 @@ use crate::{
     storage::{TableLocation, read_all_bytes},
 };
 use arrow::array::BooleanBufferBuilder;
-use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+use parquet::arrow::arrow_reader::{ArrowReaderBuilder, RowSelection, RowSelector};
+use parquet::errors::{ParquetError, Result as ParquetResult};
 use std::path::Path;
 
 pub(crate) const DIRECTORY: &str = "_coverage/deletions";
@@ -56,6 +57,31 @@ impl SegmentMeta {
         })?;
         Ok(Some(select_visible_rows(&deleted, total)))
     }
+}
+
+pub(crate) fn validate_physical_row_count(expected: usize, file_rows: i64) -> ParquetResult<()> {
+    if usize::try_from(file_rows).ok() != Some(expected) {
+        return Err(ParquetError::General(format!(
+            "deletion vector specifies {expected} rows, Parquet file has {file_rows}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn with_visible_rows<T>(
+    builder: ArrowReaderBuilder<T>,
+    selection: Option<RowSelection>,
+) -> ParquetResult<ArrowReaderBuilder<T>> {
+    let Some(selection) = selection else {
+        return Ok(builder);
+    };
+    // Iterating a packed selection would materialize all of its runs.
+    let expected = match selection.as_mask() {
+        Some(mask) => mask.len(),
+        None => selection.iter().map(|run| run.row_count).sum(),
+    };
+    validate_physical_row_count(expected, builder.metadata().file_metadata().num_rows())?;
+    Ok(builder.with_row_selection(selection))
 }
 
 fn select_visible_rows(deleted: &Coverage, physical_rows: usize) -> RowSelection {

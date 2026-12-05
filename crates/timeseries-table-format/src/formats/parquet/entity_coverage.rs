@@ -26,7 +26,7 @@ use crate::{
     storage::{TableLocation, open_parquet_reader},
 };
 
-use super::{INSPECTION_BATCH_SIZE, resolve_rg_settings};
+use super::{INSPECTION_BATCH_SIZE, deletion_vector::with_visible_rows, resolve_rg_settings};
 use super::{
     coverage::{
         SegmentCoverageError, arrow_index_error, duplicate_index_interval_error,
@@ -354,11 +354,11 @@ pub(crate) async fn compute_selected_entity_coverage(
     projected_roots.push(parquet_schema.get_column_root_idx(validated_index.leaf_index));
     let mask = ProjectionMask::roots(parquet_schema, projected_roots);
     if let Some(selection) = selection {
-        let stream = ParquetRecordBatchStreamBuilder::new_with_metadata(file, metadata)
+        let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(file, metadata)
             .with_projection(mask)
-            .with_row_selection(selection)
-            .with_batch_size(INSPECTION_BATCH_SIZE)
-            .build()
+            .with_batch_size(INSPECTION_BATCH_SIZE);
+        let stream = with_visible_rows(builder, Some(selection))
+            .and_then(|builder| builder.build())
             .map_err(|source| SegmentCoverageError::ParquetRead {
                 path: path.clone(),
                 source,

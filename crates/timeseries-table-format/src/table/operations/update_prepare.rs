@@ -56,7 +56,7 @@ use snafu::Snafu;
 
 use crate::{
     batch_schema::{BatchSchemaAlignment, MissingColumnPolicy},
-    formats::parquet::measured_file::MeasuredParquetFile,
+    formats::parquet::{deletion_vector::with_visible_rows, measured_file::MeasuredParquetFile},
     metadata::{
         index::IndexSpec,
         logical_schema::{LogicalSchema, LogicalTimestampUnit},
@@ -821,13 +821,10 @@ async fn stage(
                 MAX_PROJECTED_ROW_GROUP_BYTES,
             )?;
         }
-        let builder = match segment
+        let selection = segment
             .visible_row_selection(&TableLocation::local(root))
-            .await?
-        {
-            Some(selection) => builder.with_row_selection(selection),
-            None => builder,
-        };
+            .await?;
+        let builder = with_visible_rows(builder, selection).map_err(parquet_error)?;
         let reader = builder
             .with_projection(mask)
             .with_batch_size(1)

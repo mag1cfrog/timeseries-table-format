@@ -130,14 +130,12 @@ impl AsyncFileReader for TableReader {
         async move {
             let metadata = self.inner.get_metadata(options).await?;
             let footer = metadata.file_metadata();
-            if let Some(rows) = self.expected_rows
-                && usize::try_from(footer.num_rows()).ok() != Some(rows)
-            {
-                return Err(ParquetError::General(format!(
-                    "{}: deletion vector specifies {rows} rows, Parquet file has {}",
-                    self.path,
-                    footer.num_rows()
-                )));
+            if let Some(rows) = self.expected_rows {
+                crate::formats::parquet::deletion_vector::validate_physical_row_count(
+                    rows,
+                    footer.num_rows(),
+                )
+                .map_err(|error| ParquetError::General(format!("{}: {error}", self.path)))?;
             }
             let file_schema =
                 parquet_to_arrow_schema(footer.schema_descr(), footer.key_value_metadata())?;

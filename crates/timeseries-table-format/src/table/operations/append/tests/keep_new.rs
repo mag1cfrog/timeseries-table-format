@@ -166,6 +166,60 @@ async fn partial_replacements_accumulate_physical_positions_and_preserve_snapsho
 }
 
 #[tokio::test]
+async fn short_deletion_vectors_fail_native_scans_and_legacy_coverage_recovery() -> TestResult {
+    for by_entity in [false, true] {
+        let temp = TempDir::new()?;
+        let mut index = timestamp_only_index();
+        if by_entity {
+            index.entity_columns = vec!["symbol".into()];
+        }
+        let mut table = TimeSeriesTable::create(
+            TableLocation::local(temp.path()),
+            TableMeta::new_time_series(index),
+        )
+        .await?;
+        let batch = time_series_batch(vec![0, 60_000, 120_000], vec!["A"; 3], vec![1.0, 2.0, 3.0])?;
+        let old = table.append(batch.clone()).await?;
+        table.append_keep_new(batch.slice(0, 1)).await?;
+
+        // Both log counts agree with the deletion bitmap, but omit the final physical row.
+        let segment = table
+            .state_mut()
+            .segments
+            .get_mut(&old.segment_path)
+            .unwrap();
+        segment.row_count = 1;
+        segment.deletion_vector.as_mut().unwrap().physical_row_count = 2;
+        segment.coverage_path = Some("_coverage/legacy.roar".into());
+        let rows = table
+            .scan_range(
+                chrono::DateTime::from_timestamp_millis(0).unwrap(),
+                chrono::DateTime::from_timestamp_millis(180_000).unwrap(),
+            )
+            .await?
+            .try_collect::<Vec<_>>()
+            .await;
+        let mismatch = "deletion vector specifies 2 rows, Parquet file has 3";
+        assert!(rows.unwrap_err().to_string().contains(mismatch));
+
+        table.state_mut().table_coverage = None;
+        let err = if by_entity {
+            table
+                .load_entity_coverage_with_recovery::<AppendError>()
+                .await
+                .unwrap_err()
+        } else {
+            table
+                .load_global_coverage_with_recovery::<AppendError>()
+                .await
+                .unwrap_err()
+        };
+        assert!(err.to_string().contains(mismatch), "{err}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn keep_new_recomputes_replacements_after_a_concurrent_append() -> TestResult {
     let temp = TempDir::new()?;
     let location = TableLocation::local(temp.path());

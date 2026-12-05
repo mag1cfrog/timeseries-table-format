@@ -35,6 +35,7 @@ use parquet::{
 use snafu::{Backtrace, IntoError, prelude::*};
 
 use crate::batch_schema::{BatchSchemaAlignment, MissingColumnPolicy};
+use crate::formats::parquet::deletion_vector::with_visible_rows;
 use crate::metadata::{
     index::{IndexSpec, IndexValue, IndexValueError, validate_index_range},
     logical_schema::LogicalSchema,
@@ -315,10 +316,10 @@ where
             path: &path,
             operation: "reading metadata",
         })?;
-    let builder = match selection {
-        Some(selection) => builder.with_row_selection(selection),
-        None => builder,
-    };
+    let builder = with_visible_rows(builder, selection).context(ParquetSnafu {
+        path: &path,
+        operation: "validating deletion vector row count",
+    })?;
     let file_schema = Arc::clone(builder.schema());
     let reader = builder
         .with_batch_size(SCAN_BATCH_SIZE)

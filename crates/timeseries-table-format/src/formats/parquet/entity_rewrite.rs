@@ -32,6 +32,7 @@ use crate::{
     formats::parquet::{
         INSPECTION_BATCH_SIZE, SegmentCoverageError, compute_segment_coverage,
         compute_segment_entity_coverage,
+        deletion_vector::with_visible_rows,
         entity_coverage::{entity_arrays, entity_identity_at},
         logical_schema_from_parquet,
         segment_meta::{inspect_segment, segment_meta_from_parquet},
@@ -317,17 +318,12 @@ async fn write_visible_rows(
         .await
         .map_err(|source| EntityRewriteError::Storage { source })?;
     let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(source_file, metadata);
-    let builder = match source
+    let selection = source
         .visible_row_selection(location)
         .await
-        .map_err(|source| EntityRewriteError::CoverageSidecar { source })?
-    {
-        Some(selection) => builder.with_row_selection(selection),
-        None => builder,
-    };
-    let mut reader = builder
-        .with_batch_size(INSPECTION_BATCH_SIZE)
-        .build()
+        .map_err(|source| EntityRewriteError::CoverageSidecar { source })?;
+    let mut reader = with_visible_rows(builder.with_batch_size(INSPECTION_BATCH_SIZE), selection)
+        .and_then(|builder| builder.build())
         .map_err(|source| EntityRewriteError::Parquet {
             path: source_path.to_string(),
             source,

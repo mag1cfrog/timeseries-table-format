@@ -45,7 +45,7 @@ use crate::{
 };
 
 use super::schema::validate_parquet_index;
-use super::{INSPECTION_BATCH_SIZE, resolve_rg_settings};
+use super::{INSPECTION_BATCH_SIZE, deletion_vector::with_visible_rows, resolve_rg_settings};
 
 /// Errors that can occur when reading or computing segment coverage.
 ///
@@ -443,10 +443,10 @@ pub(crate) async fn compute_selected_global_coverage(
         .map_err(|source| SegmentCoverageError::OrderedIndexColumn { source })?;
     let mask = ProjectionMask::columns(metadata.parquet_schema(), [index.column.as_str()]);
     if let Some(selection) = selection {
-        let reader = ParquetRecordBatchStreamBuilder::new_with_metadata(file, metadata)
-            .with_projection(mask)
-            .with_row_selection(selection)
-            .build()
+        let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(file, metadata)
+            .with_projection(mask);
+        let reader = with_visible_rows(builder, Some(selection))
+            .and_then(|builder| builder.build())
             .map_err(|source| SegmentCoverageError::ParquetRead {
                 path: path.clone(),
                 source,
