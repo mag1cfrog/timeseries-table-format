@@ -733,14 +733,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_snapshot_requires_recovery_before_file_io() -> TestResult {
+        let (_tmp, table) = make_table().await?;
+        let path = Path::new("_coverage/table/legacy.roar");
+        // The file does not exist. Any attempt to open it would yield a storage error.
+        for error in [
+            table
+                .read_global_coverage(path, CoverageSource::Snapshot)
+                .await
+                .unwrap_err(),
+            table
+                .read_entity_coverage(path, CoverageSource::Snapshot)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, CoverageSidecarError::UnverifiedSnapshot { .. }),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn strict_snapshot_missing_preserves_storage_source_and_backtrace() -> TestResult {
-        let (_tmp, mut table) = make_table().await?;
-        let coverage_path = "_coverage/table/missing.roar";
-        table.state_mut().table_coverage = Some(TableCoveragePointer {
-            index_kind: table.index_spec().kind.clone(),
-            coverage_path: coverage_path.to_string(),
-            version: table.state().version,
-        });
+        let (tmp, table) = table_with_sparse_coverage().await?;
+        let coverage_path = &table.state().table_coverage.as_ref().unwrap().coverage_path;
+        std::fs::remove_file(tmp.path().join(coverage_path))?;
 
         let error = table
             .load_table_coverage_snapshot_only()
@@ -770,24 +789,11 @@ mod tests {
     #[tokio::test]
     async fn strict_snapshot_corruption_and_truncation_preserve_codec_source_and_backtrace()
     -> TestResult {
-        let (tmp, mut table) = make_table().await?;
+        let (tmp, table) = table_with_sparse_coverage().await?;
+        let coverage_path = &table.state().table_coverage.as_ref().unwrap().coverage_path;
         let valid = coverage_to_bytes(&Coverage::from_iter([1u64]))?;
-        let cases = [
-            ("corrupt", b"not a bitmap".to_vec()),
-            ("truncated", valid[..valid.len() - 1].to_vec()),
-        ];
-
-        for (name, bytes) in cases {
-            let coverage_path = format!("_coverage/table/{name}.roar");
-            let absolute = tmp.path().join(&coverage_path);
-            std::fs::create_dir_all(absolute.parent().expect("coverage parent"))?;
-            std::fs::write(&absolute, bytes)?;
-            table.state_mut().table_coverage = Some(TableCoveragePointer {
-                index_kind: table.index_spec().kind.clone(),
-                coverage_path,
-                version: table.state().version,
-            });
-
+        for bytes in [b"not a bitmap".as_slice(), &valid[..valid.len() - 1]] {
+            std::fs::write(tmp.path().join(coverage_path), bytes)?;
             let error = table
                 .load_table_coverage_snapshot_only()
                 .await
@@ -829,20 +835,9 @@ mod tests {
     async fn strict_snapshot_permission_denied_preserves_storage_source() -> TestResult {
         use std::os::unix::fs::PermissionsExt;
 
-        let (tmp, mut table) = make_table().await?;
-        let coverage_path = "_coverage/table/denied.roar";
+        let (tmp, table) = table_with_sparse_coverage().await?;
+        let coverage_path = &table.state().table_coverage.as_ref().unwrap().coverage_path;
         let absolute = tmp.path().join(coverage_path);
-        write_coverage_sidecar_atomic(
-            table.location(),
-            Path::new(coverage_path),
-            &Coverage::empty(),
-        )
-        .await?;
-        table.state_mut().table_coverage = Some(TableCoveragePointer {
-            index_kind: table.index_spec().kind.clone(),
-            coverage_path: coverage_path.to_string(),
-            version: table.state().version,
-        });
         let original_permissions = std::fs::metadata(&absolute)?.permissions();
         let mut denied_permissions = original_permissions.clone();
         denied_permissions.set_mode(0o0);
@@ -936,8 +931,13 @@ mod tests {
             Coverage::from_iter([0]),
         );
         let wrong_arity_bytes = entity_coverage_to_bytes(&wrong_arity)?;
-        let snapshot_path = "_coverage/table/wrong-arity.roar";
-        write_coverage_sidecar_new_bytes(&location, Path::new(snapshot_path), &wrong_arity_bytes)
+        let snapshot_id = crate::coverage::layout::table_entity_coverage_id_v1(
+            table.index_spec(),
+            &wrong_arity_bytes,
+        );
+        let snapshot_path =
+            crate::coverage::layout::table_snapshot_key(table.state().version, &snapshot_id)?;
+        write_coverage_sidecar_new_bytes(&location, Path::new(&snapshot_path), &wrong_arity_bytes)
             .await?;
         let version = table.state().version;
         let index_kind = table.index_spec().kind.clone();
@@ -948,7 +948,7 @@ mod tests {
         });
 
         let snapshot_error = table
-            .read_entity_coverage(Path::new(snapshot_path), CoverageSource::Snapshot)
+            .read_entity_coverage(Path::new(&snapshot_path), CoverageSource::Snapshot)
             .await
             .expect_err("snapshot identity arity must match the table");
         assert!(matches!(

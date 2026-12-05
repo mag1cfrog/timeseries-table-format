@@ -25,7 +25,7 @@ pub(in crate::table::operations) enum CoverageSource<'a> {
     Snapshot,
 }
 
-impl CoverageSource<'_> {
+impl<'a> CoverageSource<'a> {
     // Current paths contain a content ID and may end in a per-attempt UUID.
     // Older paths without an ID need independent coverage from the data files.
     fn content_digest(self, path: &Path) -> Option<&str> {
@@ -43,16 +43,25 @@ impl CoverageSource<'_> {
             .filter(|digest| digest.len() == 32 && digest.bytes().all(|c| c.is_ascii_hexdigit()))
     }
 
+    fn segment_for_legacy_recovery(
+        self,
+        path: &Path,
+    ) -> Result<&'a SegmentMeta, CoverageSidecarError> {
+        match self {
+            Self::Segment(segment) => Ok(segment),
+            Self::Snapshot => Err(CoverageSidecarError::UnverifiedSnapshot {
+                path: path.display().to_string(),
+            }),
+        }
+    }
+
     fn verify_digest(
         self,
         path: &Path,
-        digest: Option<&str>,
+        digest: &str,
         index: &IndexSpec,
         bytes: &[u8],
     ) -> Result<(), CoverageSidecarError> {
-        let digest = digest.ok_or_else(|| CoverageSidecarError::UnverifiedSnapshot {
-            path: path.display().to_string(),
-        })?;
         let computed_id = match (self, index.entity_columns.is_empty()) {
             (Self::Segment(_), true) => segment_coverage_id_v2(index, bytes),
             (Self::Segment(_), false) => segment_entity_coverage_id_v1(index, bytes),
@@ -74,8 +83,8 @@ impl TimeSeriesTable {
         path: &Path,
         source: CoverageSource<'_>,
     ) -> Result<Coverage, CoverageSidecarError> {
-        let digest = source.content_digest(path);
-        if let (CoverageSource::Segment(segment), None) = (source, digest) {
+        let Some(digest) = source.content_digest(path) else {
+            let segment = source.segment_for_legacy_recovery(path)?;
             let selection = segment.visible_row_selection(self.location()).await?;
             return Ok(compute_selected_global_coverage(
                 self.location(),
@@ -84,7 +93,7 @@ impl TimeSeriesTable {
                 selection,
             )
             .await?);
-        }
+        };
         let bytes = read_all_bytes(self.location().as_ref(), path).await?;
         let coverage = coverage_from_bytes(&bytes)?;
         source.verify_digest(path, digest, self.index_spec(), &bytes)?;
@@ -96,8 +105,8 @@ impl TimeSeriesTable {
         path: &Path,
         source: CoverageSource<'_>,
     ) -> Result<EntityCoverage, CoverageSidecarError> {
-        let digest = source.content_digest(path);
-        if let (CoverageSource::Segment(segment), None) = (source, digest) {
+        let Some(digest) = source.content_digest(path) else {
+            let segment = source.segment_for_legacy_recovery(path)?;
             let selection = segment.visible_row_selection(self.location()).await?;
             let coverage = compute_selected_entity_coverage(
                 self.location(),
@@ -108,7 +117,7 @@ impl TimeSeriesTable {
             .await?;
             ensure_entity_coverage_identity_schema(&coverage, self)?;
             return Ok(coverage);
-        }
+        };
         let bytes = read_all_bytes(self.location().as_ref(), path).await?;
         let coverage = entity_coverage_from_bytes(&bytes)?;
         ensure_entity_coverage_identity_schema(&coverage, self)?;
