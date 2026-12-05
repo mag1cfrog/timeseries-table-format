@@ -1,8 +1,10 @@
 # DataFusion integration
 
 Rust `TimeSeriesTable::update_rows` keeps the schema unchanged. Queries planned after a
-successful update refresh the registered provider's snapshot and see replacement values;
-re-registration is unnecessary. Already planned physical scans retain their original files.
+successful update refresh the registered provider's snapshot and see replacement values
+without re-registration. A physical scan planned before the update still reads the original
+files. If [vacuum](CLI.md) expires that snapshot and removes a file before the scan reads
+it, the scan can fail.
 Adding columns changes the schema and still requires re-registration before querying it.
 
 The optional `datafusion` feature lets you query a `timeseries-table-format` table using DataFusion SQL.
