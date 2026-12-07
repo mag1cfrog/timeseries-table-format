@@ -7,7 +7,7 @@ use std::{collections::HashMap, io::Write, path::Path};
 
 use arrow::{
     array::UInt32Array,
-    compute::{SortOptions, interleave_record_batch, sort_to_indices, take_record_batch},
+    compute::{SortOptions, sort_to_indices, take_record_batch},
     datatypes::SchemaRef,
     error::ArrowError,
     record_batch::RecordBatch,
@@ -468,7 +468,7 @@ async fn validate_source_file(
     source: &SegmentMeta,
     policy: MissingColumnPolicy,
     canonical_order: bool,
-) -> Result<Option<BatchSchemaAlignment>, EntityRewriteError> {
+) -> Result<(Option<BatchSchemaAlignment>, u64), EntityRewriteError> {
     index
         .validate()
         .map_err(|source| EntityRewriteError::IndexSpecValidation {
@@ -550,7 +550,7 @@ async fn validate_source_file(
 
     let null_index_bounds =
         matches!(source.entity_layout, SegmentEntityLayout::Single(_)).then_some(source);
-    let (actual_meta, _) =
+    let (actual_meta, report) =
         inspect_segment(location, Path::new(&source.path), index, null_index_bounds)
             .await
             .map_err(|source| EntityRewriteError::SegmentInspection { source })?;
@@ -572,7 +572,7 @@ async fn validate_source_file(
         )));
     }
 
-    Ok(alignment)
+    Ok((alignment, report.file_size_bytes))
 }
 
 async fn read_committed_entity_coverage(
@@ -618,6 +618,7 @@ async fn read_committed_entity_coverage(
 pub(crate) struct PreparedEntitySource<'a> {
     pub(crate) source: &'a SegmentMeta,
     pub(crate) coverage: EntityCoverage,
+    pub(crate) file_size: u64,
     alignment: Option<BatchSchemaAlignment>,
 }
 
@@ -629,7 +630,7 @@ pub(crate) async fn prepare_entity_source<'a>(
     policy: MissingColumnPolicy,
     canonical_order: bool,
 ) -> Result<PreparedEntitySource<'a>, EntityRewriteError> {
-    let alignment = validate_source_file(
+    let (alignment, file_size) = validate_source_file(
         location,
         table_schema,
         index,
@@ -642,6 +643,7 @@ pub(crate) async fn prepare_entity_source<'a>(
     Ok(PreparedEntitySource {
         source,
         coverage,
+        file_size,
         alignment,
     })
 }
@@ -689,12 +691,7 @@ impl<'a> BufferedMixedRows<'a> {
             return Ok(stream::empty().boxed());
         }
         let batches: Vec<_> = self.batches.iter().collect();
-        let error = |source| EntityRewriteError::Arrow {
-            path: path.to_owned(),
-            source,
-            backtrace: Backtrace::capture(),
-        };
-        let batch = interleave_record_batch(&batches, positions).map_err(error)?;
+        let batch = sort::gather_rows(&batches, positions, path)?;
         Ok(sort::sliced_batches(sort::sort_batch(
             &batch,
             index_column,
@@ -1129,7 +1126,7 @@ pub(crate) async fn rewrite_masked_segment(
     policy: MissingColumnPolicy,
     created_paths: &mut RewriteFileGuards,
 ) -> Result<SegmentMeta, EntityRewriteError> {
-    let alignment =
+    let (alignment, _) =
         validate_source_file(location, table_schema, index, source, policy, false).await?;
     let path = format!(
         "{ENTITY_REWRITE_DATA_DIR}/{}/0000000000.parquet",
@@ -1664,9 +1661,16 @@ mod tests {
                 symbols.push("A");
                 prices.push(42.0);
             }
+            if source == 4 {
+                for symbol in ["C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M"] {
+                    times.push(Some(early));
+                    symbols.push(symbol);
+                    prices.push(50.0);
+                }
+            }
             for ((time, symbol), price) in times.iter().zip(&symbols).zip(&prices) {
                 expected
-                    .entry(*symbol)
+                    .entry((*symbol).to_owned())
                     .or_insert_with(Vec::new)
                     .push((*time, *price));
             }
@@ -1732,8 +1736,8 @@ mod tests {
             )
             .await?;
             let outputs = rewrite.replacements.len();
-            assert_eq!((rewrite.rows_read, rewrite.rows_written), (16, 16));
-            assert_eq!(outputs > 2, target == 1);
+            assert_eq!((rewrite.rows_read, rewrite.rows_written), (27, 27));
+            assert_eq!(outputs > expected.len(), target == 1);
             assert_eq!(guards.len(), 2 * outputs);
             let attempt = fixture
                 .temp
@@ -1761,14 +1765,8 @@ mod tests {
                     .unwrap();
                 let symbol = symbols.value(0);
                 assert!(symbols.iter().all(|value| value == Some(symbol)));
-                let key = if symbol == "A" {
-                    "A"
-                } else {
-                    assert_eq!(symbol, "B");
-                    "B"
-                };
                 actual
-                    .entry(key)
+                    .entry(symbol.to_owned())
                     .or_insert_with(Vec::new)
                     .extend(times.iter().zip(prices.values().iter().copied()));
             }

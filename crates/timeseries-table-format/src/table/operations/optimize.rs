@@ -235,20 +235,17 @@ fn add(field: &'static str, total: &mut u64, value: u64) -> Result<(), OptimizeE
 
 fn select_single_companions<'a, 'b>(
     segments: impl IntoIterator<Item = &'a SegmentMeta>,
-    mixed_sources: impl IntoIterator<Item = (&'b SegmentMeta, &'b EntityCoverage)>,
+    mixed_sources: impl IntoIterator<Item = (u64, u64, &'b EntityCoverage)>,
     target_bytes: u64,
 ) -> Vec<&'a SegmentMeta> {
     let mut remaining = HashMap::new();
-    for (source, coverage) in mixed_sources {
-        let rows = u128::from(source.row_count);
+    for (rows, bytes, coverage) in mixed_sources {
+        let rows = u128::from(rows);
         // The coverage counts indexed rows. Any unindexed rows may belong to this identity.
         let null_rows = rows.saturating_sub(coverage.cardinality());
         for (identity, intervals) in coverage.iter() {
             let entity_rows = (u128::from(intervals.cardinality()) + null_rows).min(rows);
-            let bytes = match source.file_size {
-                Some(bytes) if rows > 0 => (u128::from(bytes) * entity_rows).div_ceil(rows) as u64,
-                _ => target_bytes,
-            };
+            let bytes = (u128::from(bytes) * entity_rows).div_ceil(rows.max(1)) as u64;
             let budget = remaining.entry(identity).or_insert(target_bytes);
             *budget = budget.saturating_sub(bytes);
         }
@@ -353,7 +350,7 @@ impl TimeSeriesTable {
             self.state.segments_sorted_by_index()?,
             prepared
                 .iter()
-                .map(|source| (source.source, &source.coverage)),
+                .map(|source| (source.source.row_count, source.file_size, &source.coverage)),
             ENTITY_REWRITE_TARGET_BYTES as u64,
         );
         for source in &singles {
@@ -694,8 +691,6 @@ mod tests {
         };
         let mut coverage = EntityCoverage::empty();
         coverage.union_coverage(identity, crate::coverage::Coverage::empty());
-        let mut mixed = segment("mixed", SegmentEntityLayout::Mixed, 20);
-        mixed.file_size = Some(10);
         let singles: Vec<_> = (1..=10)
             .map(|minute| {
                 let mut source = segment(&format!("history-{minute}"), single_identity(), minute);
@@ -705,11 +700,9 @@ mod tests {
             .collect();
 
         assert_eq!(
-            select_single_companions(&singles, [(&mixed, &coverage)], 100),
+            select_single_companions(&singles, [(1, 10, &coverage)], 100),
             [&singles[0]]
         );
-        mixed.file_size = None;
-        assert!(select_single_companions(&singles, [(&mixed, &coverage)], 100).is_empty());
     }
 
     #[test]
@@ -721,9 +714,6 @@ mod tests {
         let mut coverage = EntityCoverage::empty();
         coverage.union_coverage(a, [0].into_iter().collect());
         coverage.union_coverage(b.clone(), (0..3_999).collect());
-        let mut mixed = segment("mixed", SegmentEntityLayout::Mixed, 20);
-        mixed.file_size = Some(43_077);
-        mixed.row_count = 4_000;
         let mut a_history = segment("a-history", single_identity(), 1);
         a_history.file_size = Some(1_079);
         let mut b_history = segment("b-history", SegmentEntityLayout::Single(b), 2);
@@ -731,11 +721,10 @@ mod tests {
         let singles = [a_history, b_history];
 
         assert_eq!(
-            select_single_companions(&singles, [(&mixed, &coverage)], 4_000),
+            select_single_companions(&singles, [(4_000, 43_077, &coverage)], 4_000),
             [&singles[0]]
         );
-        mixed.row_count = 5_000;
-        assert!(select_single_companions(&singles, [(&mixed, &coverage)], 4_000).is_empty());
+        assert!(select_single_companions(&singles, [(5_000, 43_077, &coverage)], 4_000).is_empty());
     }
 
     fn files_below(root: &Path) -> std::io::Result<BTreeSet<PathBuf>> {
@@ -1634,6 +1623,11 @@ mod tests {
             append_parquet_fixture(&mut table, name).await?;
         }
         append_single_a(&mut table, root).await?;
+        for source in table.state.segments.values_mut() {
+            if source.entity_layout == SegmentEntityLayout::Mixed {
+                source.file_size = None;
+            }
+        }
 
         let mut pause =
             crate::storage::pause_write_new_after_create(root.join(SEGMENT_COVERAGE_DIR));

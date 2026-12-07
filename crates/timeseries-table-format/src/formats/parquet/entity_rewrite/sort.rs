@@ -1,12 +1,14 @@
 //! Sort and merge Arrow batches using the table's ordered index.
 
-use arrow::array::make_comparator;
+use arrow::{
+    array::{MutableArrayData, make_array, make_comparator},
+    compute::interleave,
+};
 use futures::{TryStreamExt, stream::Fuse};
 
 use super::{
     ArrowError, Backtrace, EntityRewriteError, INSPECTION_BATCH_SIZE, RecordBatch, RewriteBatches,
-    SortOptions, StreamExt, interleave_record_batch, invalid_input, sort_to_indices, stream,
-    take_record_batch,
+    SortOptions, StreamExt, invalid_input, sort_to_indices, stream, take_record_batch,
 };
 
 pub(super) fn sort_batch(
@@ -30,6 +32,34 @@ pub(super) fn sliced_batches(batch: RecordBatch) -> RewriteBatches<'static> {
             .map(move |offset| Ok(batch.slice(offset, INSPECTION_BATCH_SIZE.min(rows - offset)))),
     )
     .boxed()
+}
+
+pub(super) fn gather_rows(
+    batches: &[&RecordBatch],
+    rows: &[(usize, usize)],
+    path: &str,
+) -> Result<RecordBatch, EntityRewriteError> {
+    let schema = batches[0].schema();
+    let columns = (0..schema.fields().len())
+        .map(|column| {
+            let arrays: Vec<_> = batches
+                .iter()
+                .map(|batch| batch.column(column).as_ref())
+                .collect();
+            if !schema.field(column).data_type().is_nested() {
+                return interleave(&arrays, rows);
+            }
+            // Copy ranges so bit-packed lists never allocate an index per child element.
+            let data: Vec<_> = arrays.iter().map(|array| array.to_data()).collect();
+            let mut selected = MutableArrayData::new(data.iter().collect(), false, rows.len());
+            for &(batch, row) in rows {
+                selected.try_extend(batch, row, row + 1)?;
+            }
+            Ok(make_array(selected.freeze()))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| arrow_error(path, source))?;
+    RecordBatch::try_new(schema, columns).map_err(|source| arrow_error(path, source))
 }
 
 struct RunCursor {
@@ -108,10 +138,7 @@ pub(super) fn merge_runs(
                             right.row += 1;
                         }
                     }
-                    Some(
-                        interleave_record_batch(&[a, b], &indices)
-                            .map_err(|source| arrow_error(&path, source))?,
-                    )
+                    Some(gather_rows(&[a, b], &indices, &path)?)
                 }
                 (Some(_), None) => left.take_remaining_batch(),
                 (None, Some(_)) => right.take_remaining_batch(),
@@ -128,5 +155,63 @@ fn arrow_error(path: &str, source: ArrowError) -> EntityRewriteError {
         path: path.to_owned(),
         source,
         backtrace: Backtrace::capture(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{BooleanBuilder, Int64Array, ListBuilder};
+
+    use super::*;
+
+    fn batch(
+        index: Vec<i64>,
+        flags: &[Option<&[Option<bool>]>],
+    ) -> Result<RecordBatch, ArrowError> {
+        let mut builder = ListBuilder::new(BooleanBuilder::new());
+        for list in flags {
+            if let Some(values) = list {
+                for &value in *values {
+                    builder.values().append_option(value);
+                }
+            }
+            builder.append(list.is_some());
+        }
+        RecordBatch::try_from_iter([
+            ("index", Arc::new(Int64Array::from(index)) as _),
+            ("flags", Arc::new(builder.finish()) as _),
+        ])
+    }
+
+    #[tokio::test]
+    async fn gather_and_merge_preserve_nullable_boolean_lists()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let left = batch(vec![0, 1, 3], &[None, Some(&[Some(false), None]), None])?.slice(1, 2);
+        let right = batch(vec![2, 4], &[Some(&[]), Some(&[Some(true)])])?;
+        let expected = batch(
+            vec![1, 2, 3, 4],
+            &[
+                Some(&[Some(false), None]),
+                Some(&[]),
+                None,
+                Some(&[Some(true)]),
+            ],
+        )?;
+        let gathered = gather_rows(&[&left, &right], &[(0, 0), (1, 0), (0, 1), (1, 1)], "test")?;
+        assert_eq!(gathered, expected);
+
+        let schema = left.schema();
+        let merged: Vec<_> = merge_runs(
+            stream::iter([Ok(left)]).boxed(),
+            stream::iter([Ok(right)]).boxed(),
+            0,
+            "test".into(),
+        )
+        .try_collect()
+        .await?;
+        assert_eq!(arrow::compute::concat_batches(&schema, &merged)?, expected);
+        Ok(())
     }
 }

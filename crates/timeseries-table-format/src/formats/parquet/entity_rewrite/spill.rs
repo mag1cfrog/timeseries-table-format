@@ -19,6 +19,8 @@ use super::{
 };
 use crate::storage::open_regular_file;
 
+const MAX_PARTITION_WRITERS: usize = 8;
+
 pub(super) struct EntityOutputs<'a> {
     pub(super) location: &'a TableLocation,
     pub(super) source_path: &'a str,
@@ -215,13 +217,14 @@ impl EntityOutputs<'_> {
         range: Range<usize>,
         pending: &mut Vec<Bucket>,
     ) -> Result<(), EntityRewriteError> {
-        let middle = range.start + range.len() / 2;
-        let mut writers = [None, None];
+        let bucket_width = range.len().div_ceil(MAX_PARTITION_WRITERS);
+        let bucket_count = range.len().div_ceil(bucket_width);
+        let mut writers: Vec<_> = (0..bucket_count).map(|_| None).collect();
         while let Some(batch) = input.next().await {
             let batch = batch?;
             let entities = entity_arrays(&batch, self.source_path, &self.index.entity_columns)
                 .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
-            let mut selected = [Vec::new(), Vec::new()];
+            let mut selected = vec![Vec::new(); bucket_count];
             for row in 0..batch.num_rows() {
                 let key = entity_identity_at(&entities, row, self.source_path)
                     .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
@@ -231,7 +234,7 @@ impl EntityOutputs<'_> {
                     .ok_or_else(|| {
                         invalid_input("source row has no committed entity in this partition")
                     })?;
-                selected[usize::from(*rank >= middle)].push(row as u32);
+                selected[(*rank - range.start) / bucket_width].push(row as u32);
             }
             for (slot, rows) in writers.iter_mut().zip(selected) {
                 if rows.is_empty() {
@@ -248,14 +251,16 @@ impl EntityOutputs<'_> {
             }
         }
 
-        for (ranks, writer) in [range.start..middle, middle..range.end]
-            .into_iter()
-            .zip(writers)
-        {
+        for (bucket, writer) in writers.into_iter().enumerate() {
+            let start = range.start + bucket * bucket_width;
+            let end = start + bucket_width.min(range.end - start);
             let (guard, writer) = writer
                 .ok_or_else(|| invalid_input("partition is missing committed entity rows"))?;
             self.finish_ipc(guard, writer).await?;
-            pending.push(Bucket { ranks, guard });
+            pending.push(Bucket {
+                ranks: start..end,
+                guard,
+            });
         }
         Ok(())
     }
