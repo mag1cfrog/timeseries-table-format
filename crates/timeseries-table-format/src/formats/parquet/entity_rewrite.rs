@@ -1,5 +1,6 @@
 //! Staging mixed-entity Parquet segments as single-entity replacements.
 
+mod sort;
 mod spill;
 
 use std::{collections::HashMap, io::Write, path::Path};
@@ -718,19 +719,11 @@ impl<'a> BufferedMixedRows<'a> {
             backtrace: Backtrace::capture(),
         };
         let batch = interleave_record_batch(&batches, positions).map_err(error)?;
-        let column = batch
-            .column_by_name(index_column)
-            .ok_or_else(|| invalid_input("missing ordered index column"))?;
-        let sorted =
-            sort_to_indices(column.as_ref(), Some(SortOptions::default()), None).map_err(error)?;
-        let batch = take_record_batch(&batch, &sorted).map_err(error)?;
-        let rows = batch.num_rows();
-        Ok(stream::iter(
-            (0..rows).step_by(INSPECTION_BATCH_SIZE).map(move |offset| {
-                Ok(batch.slice(offset, INSPECTION_BATCH_SIZE.min(rows - offset)))
-            }),
-        )
-        .boxed())
+        Ok(sort::sliced_batches(sort::sort_batch(
+            &batch,
+            index_column,
+            path,
+        )?))
     }
 }
 
@@ -1616,34 +1609,161 @@ mod tests {
     #[tokio::test]
     async fn failed_spill_finish_cleans_only_attempt_owned_files() -> TestResult {
         let fixture = rewrite_fixture().await?;
+        // The second hash bucket and the first sorted run both use the attempt's guards.
+        for output in ["0000000001.ipc", "0000000002.ipc"] {
+            let attempt_id = Uuid::new_v4();
+            let attempt_dir = fixture
+                .temp
+                .path()
+                .join(ENTITY_REWRITE_DATA_DIR)
+                .join(attempt_id.to_string());
+            crate::storage::inject_output_finish_failure(attempt_dir.join(output));
+            let mut guards = Vec::new();
+            let error = rewrite_inner::<0>(
+                &fixture.location,
+                &fixture.table_schema,
+                &fixture.index,
+                &fixture.source,
+                attempt_id,
+                &mut guards,
+                MissingColumnPolicy::Reject,
+            )
+            .await
+            .expect_err("spill finish must fail");
+            assert!(matches!(
+                error,
+                EntityRewriteError::Storage {
+                    source: StorageError::OtherIo { .. }
+                }
+            ));
+            assert!(cleanup_rewrite_files(&mut guards).is_empty());
+            assert!(!attempt_dir.exists());
+        }
+        assert!(fixture.temp.path().join(&fixture.source.path).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_entities_sort_across_interleaved_sources() -> TestResult {
+        let fixture = rewrite_fixture().await?;
+        let mut sources = Vec::new();
+        let mut expected = BTreeMap::new();
+        for source in 0..5 {
+            let early = source * 60_000 + 1_000;
+            let late = early + 300_000;
+            let mut times = vec![Some(late), Some(early), Some(early + 1_000)];
+            let mut symbols = vec!["A", "A", "B"];
+            let mut prices = vec![
+                (10 + source) as f64,
+                (20 + source) as f64,
+                (30 + source) as f64,
+            ];
+            if source == 2 {
+                times.push(None);
+                symbols.push("A");
+                prices.push(42.0);
+            }
+            for ((time, symbol), price) in times.iter().zip(&symbols).zip(&prices) {
+                expected
+                    .entry(*symbol)
+                    .or_insert_with(Vec::new)
+                    .push((*time, *price));
+            }
+
+            let path = format!("data/interleaved-{source}.parquet");
+            write_arrow_parquet_with_unit(
+                &fixture.temp.path().join(&path),
+                TimeUnit::Millisecond,
+                &times,
+                &symbols,
+                &prices,
+            )?;
+            let coverage = compute_segment_entity_coverage(
+                &fixture.location,
+                Path::new(&path),
+                &fixture.index,
+            )
+            .await?;
+            let sidecar = format!("_coverage/segments/interleaved-{source}.roar");
+            write_coverage_sidecar_new_bytes(
+                &fixture.location,
+                Path::new(&sidecar),
+                &entity_coverage_to_bytes(&coverage)?,
+            )
+            .await?;
+            let (mut meta, _) =
+                segment_meta_from_parquet(&fixture.location, Path::new(&path), &fixture.index)
+                    .await?;
+            meta.entity_layout = SegmentEntityLayout::Mixed;
+            meta.coverage_path = Some(sidecar);
+            sources.push(meta);
+        }
+
+        let mut prepared = Vec::new();
+        for source in &sources {
+            prepared.push(
+                prepare_entity_source(
+                    &fixture.location,
+                    &fixture.table_schema,
+                    &fixture.index,
+                    source,
+                    MissingColumnPolicy::Reject,
+                    true,
+                )
+                .await?,
+            );
+        }
+        let mut guards = Vec::new();
         let attempt_id = Uuid::new_v4();
-        let attempt_dir = fixture
+        // Each source batch becomes its own sorted run with this budget.
+        let rewrite = rewrite_sources::<0>(
+            &fixture.location,
+            &fixture.table_schema,
+            &fixture.index,
+            &prepared,
+            attempt_id,
+            &mut guards,
+        )
+        .await?;
+        assert_eq!((rewrite.rows_read, rewrite.rows_written), (16, 16));
+        assert_eq!(rewrite.replacements.len(), 2);
+        assert_eq!(guards.len(), 4);
+        let attempt = fixture
             .temp
             .path()
             .join(ENTITY_REWRITE_DATA_DIR)
             .join(attempt_id.to_string());
-        crate::storage::inject_output_finish_failure(attempt_dir.join("0000000001.ipc"));
-        let mut guards = Vec::new();
-        let error = rewrite_inner::<0>(
-            &fixture.location,
-            &fixture.table_schema,
-            &fixture.index,
-            &fixture.source,
-            attempt_id,
-            &mut guards,
-            MissingColumnPolicy::Reject,
-        )
-        .await
-        .expect_err("second spill finish must fail");
-        assert!(matches!(
-            error,
-            EntityRewriteError::Storage {
-                source: StorageError::OtherIo { .. }
-            }
-        ));
-        assert!(cleanup_rewrite_files(&mut guards).is_empty());
-        assert!(!attempt_dir.exists());
-        assert!(fixture.temp.path().join(&fixture.source.path).exists());
+        assert_eq!(std::fs::read_dir(attempt)?.count(), 2);
+        for replacement in rewrite.replacements {
+            let batch = read_batch(&fixture.temp.path().join(&replacement.meta.path))?;
+            let times = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .unwrap();
+            let symbols = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let prices = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            let symbol = symbols.value(0);
+            assert!(symbols.iter().all(|value| value == Some(symbol)));
+            let mut rows = expected.remove(symbol).unwrap();
+            rows.sort_by_key(|&(time, _)| time);
+            assert_eq!(
+                times
+                    .iter()
+                    .zip(prices.values().iter().copied())
+                    .collect::<Vec<_>>(),
+                rows
+            );
+        }
+        assert!(expected.is_empty());
         Ok(())
     }
 
