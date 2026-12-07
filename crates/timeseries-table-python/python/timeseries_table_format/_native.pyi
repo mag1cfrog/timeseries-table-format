@@ -635,7 +635,7 @@ class TimeSeriesTable:
         ...
 
     def optimize(self) -> OptimizeReport:
-        """Remove masked rows, split mixed segments and compact files per entity in one commit (1 GiB target).
+        """Remove masked rows and rewrite or merge files by entity in one commit (1 GiB target).
 
         Returns
         -------

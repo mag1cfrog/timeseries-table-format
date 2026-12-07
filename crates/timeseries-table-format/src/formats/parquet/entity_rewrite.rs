@@ -28,7 +28,7 @@ use uuid::Uuid;
 use crate::{
     batch_schema::{BatchSchemaAlignment, MissingColumnPolicy},
     coverage::{
-        EntityCoverage, EntityIdentity,
+        Coverage, EntityCoverage, EntityIdentity,
         io::{
             CoverageSidecarError, read_coverage_sidecar, read_entity_coverage_sidecar,
             write_coverage_sidecar_new_bytes,
@@ -690,8 +690,14 @@ impl<'a> BufferedMixedRows<'a> {
         if positions.is_empty() {
             return Ok(stream::empty().boxed());
         }
-        let batches: Vec<_> = self.batches.iter().collect();
-        let batch = sort::gather_rows(&batches, positions, path)?;
+        let mut batches = Vec::new();
+        let mut local_positions = Vec::with_capacity(positions.len());
+        for rows in positions.chunk_by(|left, right| left.0 == right.0) {
+            let local_batch = batches.len();
+            batches.push(&self.batches[rows[0].0]);
+            local_positions.extend(rows.iter().map(|&(_, row)| (local_batch, row)));
+        }
+        let batch = sort::gather_rows(&batches, &local_positions, path)?;
         Ok(sort::sliced_batches(sort::sort_batch(
             &batch,
             index_column,
@@ -832,6 +838,24 @@ pub(crate) async fn stage_entity_rewrite(
     .await
 }
 
+fn source_coverage_overlaps(accumulated: &EntityCoverage, source: &EntityCoverage) -> bool {
+    source.iter().any(|(identity, coverage)| {
+        let Some(previous) = accumulated.get(identity) else {
+            return false;
+        };
+        let source = coverage.present();
+        let Some((first, last)) = source.min().zip(source.max()) else {
+            return false;
+        };
+        let previous = previous.present();
+        // Seek into the accumulated keys so small sources need not scan the history.
+        let mut candidates = previous.iter();
+        candidates.advance_to(first);
+        candidates.next().is_some_and(|key| key <= last)
+            && source.iter().any(|key| previous.contains(key))
+    })
+}
+
 async fn rewrite_sources<const CACHE_BYTES: usize>(
     location: &TableLocation,
     table_schema: &LogicalSchema,
@@ -848,7 +872,7 @@ async fn rewrite_sources<const CACHE_BYTES: usize>(
     let mut source_coverage = EntityCoverage::empty();
     let mut rows_read = 0u64;
     for prepared in sources {
-        if source_coverage.intersection_cardinality(&prepared.coverage) != 0 {
+        if source_coverage_overlaps(&source_coverage, &prepared.coverage) {
             return Err(invalid_input("overlapping source coverage"));
         }
         source_coverage.union_inplace(&prepared.coverage);
@@ -908,12 +932,12 @@ async fn rewrite_sources<const CACHE_BYTES: usize>(
     let mut replacements = Vec::with_capacity(source_coverage.identity_count());
     #[cfg(test)]
     let mut materialized_identities = Vec::with_capacity(source_coverage.identity_count());
-    let mut output_coverage = EntityCoverage::empty();
     let mut rows_written = 0u64;
-    for ((identity, _), files) in source_coverage.iter().zip(files) {
+    for ((identity, expected), files) in source_coverage.iter().zip(files) {
         if files.is_empty() {
             return Err(invalid_output(format!("no replacement for {identity:?}")));
         }
+        let mut output_coverage = Coverage::empty();
         for (shard, (data_path, written)) in files.into_iter().enumerate() {
             rows_written = rows_written
                 .checked_add(written)
@@ -930,11 +954,15 @@ async fn rewrite_sources<const CACHE_BYTES: usize>(
             let coverage = compute_segment_entity_coverage(location, Path::new(&data_path), index)
                 .await
                 .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
-            if coverage.identity_count() != 1 || coverage.get(identity).is_none() {
+            let Some(intervals) = coverage
+                .get(identity)
+                .filter(|_| coverage.identity_count() == 1)
+            else {
                 return Err(invalid_output(format!(
                     "replacement {data_path} contains an unexpected entity"
                 )));
-            }
+            };
+            output_coverage.union_inplace(intervals);
             let coverage_attempt = if shard == 0 {
                 attempt_id
             } else {
@@ -984,7 +1012,6 @@ async fn rewrite_sources<const CACHE_BYTES: usize>(
 
             meta.entity_layout = SegmentEntityLayout::Single(identity.clone());
             meta.coverage_path = Some(coverage_path);
-            output_coverage.union_inplace(&coverage);
             replacements.push(StagedEntityReplacement {
                 #[cfg(test)]
                 identity: identity.clone(),
@@ -992,6 +1019,11 @@ async fn rewrite_sources<const CACHE_BYTES: usize>(
                 #[cfg(test)]
                 coverage,
             });
+        }
+        if &output_coverage != expected {
+            return Err(invalid_output(
+                "replacement coverage union does not equal committed source coverage",
+            ));
         }
         #[cfg(test)]
         materialized_identities.push(identity.clone());
@@ -1002,12 +1034,6 @@ async fn rewrite_sources<const CACHE_BYTES: usize>(
             "wrote {rows_written} rows from {rows_read} source rows"
         )));
     }
-    if output_coverage != source_coverage {
-        return Err(invalid_output(
-            "replacement coverage union does not equal committed source coverage",
-        ));
-    }
-
     Ok(StagedEntityRewrite {
         #[cfg(test)]
         source_path: first_source.path.clone(),
@@ -1332,6 +1358,51 @@ mod tests {
             source,
             source_coverage,
         })
+    }
+
+    #[tokio::test]
+    async fn buffered_sort_remaps_nonconsecutive_source_batches() -> TestResult {
+        let fixture = rewrite_fixture().await?;
+        let batch = read_batch(&fixture.temp.path().join(&fixture.source.path))?;
+        let buffered = BufferedMixedRows::new(
+            vec![batch.slice(2, 1), batch.slice(1, 1), batch.slice(0, 1)],
+            fixture.source_coverage.iter().map(|(identity, _)| identity),
+            &fixture.source.path,
+            &fixture.index,
+        )?;
+        let a = EntityIdentity::try_new(vec![EntityValue::from("A")])?;
+        let sorted: Vec<_> = buffered
+            .sorted_entity_batches(&a, &fixture.index.column, &fixture.source.path)?
+            .try_collect()
+            .await?;
+        let expected = arrow::compute::concat_batches(
+            &batch.schema(),
+            [&batch.slice(0, 1), &batch.slice(2, 1)],
+        )?;
+        assert_eq!(sorted, [expected]);
+        Ok(())
+    }
+
+    #[test]
+    fn overlap_checks_exact_keys_in_sparse_source_ranges() -> TestResult {
+        let identity = EntityIdentity::try_new(vec![EntityValue::from("A")])?;
+        let with_keys = |keys: &[u64]| {
+            let mut coverage = EntityCoverage::empty();
+            coverage.union_coverage(identity.clone(), keys.iter().copied().collect());
+            coverage
+        };
+        let far = 1_u64 << 50;
+        let accumulated = with_keys(&[0, far + 1, u64::MAX]);
+        assert!(!source_coverage_overlaps(&accumulated, &with_keys(&[])));
+        assert!(!source_coverage_overlaps(
+            &accumulated,
+            &with_keys(&[far, far + 2])
+        ));
+        assert!(source_coverage_overlaps(
+            &accumulated,
+            &with_keys(&[far, far + 1, u64::MAX])
+        ));
+        Ok(())
     }
 
     fn staged_data_path(attempt_id: Uuid, ordinal: usize) -> String {

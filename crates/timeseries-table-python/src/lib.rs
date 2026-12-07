@@ -2587,7 +2587,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             Ok(report.into())
         }
 
-        /// Remove masked rows, split mixed segments and compact files per entity in one commit (1 GiB target).
+        /// Remove masked rows and rewrite or merge files by entity in one commit (1 GiB target).
         ///
         /// Preserves logical rows, schema, and per-entity coverage, but may change physical row
         /// order. Query results are unordered unless the SQL query uses ORDER BY.
