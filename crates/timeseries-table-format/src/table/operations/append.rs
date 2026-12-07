@@ -1063,6 +1063,7 @@ impl TimeSeriesTable {
             SegmentEntityLayout::NotApplicable => "not_applicable",
             SegmentEntityLayout::Single(_) => "single",
             SegmentEntityLayout::Mixed => "mixed",
+            SegmentEntityLayout::Sorted { .. } => "sorted",
         };
         span.record("entity_layout", entity_layout_name);
         span.record("row_group_count", meta_report.row_group_count);

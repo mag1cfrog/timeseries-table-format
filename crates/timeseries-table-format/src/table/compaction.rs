@@ -54,7 +54,7 @@ pub(crate) fn plan_compaction_for_segments<'a>(
         let identity = match &segment.entity_layout {
             SegmentEntityLayout::Single(identity) => Some(identity),
             SegmentEntityLayout::NotApplicable => None,
-            SegmentEntityLayout::Mixed => continue,
+            SegmentEntityLayout::Mixed | SegmentEntityLayout::Sorted { .. } => continue,
         };
         if let Some(size) = segment.file_size
             && size < target

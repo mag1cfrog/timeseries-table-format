@@ -44,6 +44,13 @@ pub enum SegmentEntityLayout {
     Single(EntityIdentity),
     /// Rows belong to more than one complete entity identity.
     Mixed,
+    /// Rows from multiple entities sorted by complete identity and then by ordered index.
+    Sorted {
+        /// Inclusive lower bound in the configured entity-column order.
+        entity_min: EntityIdentity,
+        /// Inclusive upper bound in the configured entity-column order.
+        entity_max: EntityIdentity,
+    },
 }
 
 /// Metadata about a single physical segment.
@@ -357,6 +364,13 @@ mod tests {
                 r#"{"Single":[{"type":"utf8","value":"us"},{"type":"utf8","value":"device-1"}]}"#,
             ),
             (SegmentEntityLayout::Mixed, "\"Mixed\""),
+            (
+                SegmentEntityLayout::Sorted {
+                    entity_min: EntityIdentity::try_new(vec!["us".into(), 1i32.into()]).unwrap(),
+                    entity_max: EntityIdentity::try_new(vec!["us".into(), 2i32.into()]).unwrap(),
+                },
+                r#"{"Sorted":{"entity_min":[{"type":"utf8","value":"us"},{"type":"int32","value":1}],"entity_max":[{"type":"utf8","value":"us"},{"type":"int32","value":2}]}}"#,
+            ),
         ];
 
         for (layout, expected_json) in cases {

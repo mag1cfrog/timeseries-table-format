@@ -45,6 +45,7 @@ use crate::{
 // Limit Parquet buffering across Arrow batches, as in the update rewrite writer.
 const CHECKPOINT_ROW_GROUP_BYTES: usize = 8 * 1024 * 1024;
 const HEADER_KEY: &str = "tsf.checkpoint.v1";
+const SORTED_LAYOUT_PREFIX: [u8; 4] = 0u32.to_be_bytes();
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -146,8 +147,7 @@ fn decode_bound(array: &StructArray, row: usize) -> Result<IndexValue> {
     }
 }
 
-// Null denotes a table without entity columns, empty denotes Mixed. A Single identity
-// always starts with a nonzero component count in the shared coverage encoding.
+// A zero component count distinguishes Sorted from the encoding of a Single identity.
 fn decode_layout(layouts: &LargeBinaryArray, row: usize) -> Result<SegmentEntityLayout> {
     if layouts.is_null(row) {
         return Ok(SegmentEntityLayout::NotApplicable);
@@ -156,13 +156,21 @@ fn decode_layout(layouts: &LargeBinaryArray, row: usize) -> Result<SegmentEntity
     if bytes.is_empty() {
         return Ok(SegmentEntityLayout::Mixed);
     }
-    let identity = read_entity_identity(&mut bytes).map_err(external)?;
+    let layout = if let Some(bounds) = bytes.strip_prefix(&SORTED_LAYOUT_PREFIX) {
+        bytes = bounds;
+        SegmentEntityLayout::Sorted {
+            entity_min: read_entity_identity(&mut bytes).map_err(external)?,
+            entity_max: read_entity_identity(&mut bytes).map_err(external)?,
+        }
+    } else {
+        SegmentEntityLayout::Single(read_entity_identity(&mut bytes).map_err(external)?)
+    };
     if !bytes.is_empty() {
         return Err(ParquetError::General(
-            "trailing bytes in checkpoint entity identity".into(),
+            "trailing bytes in checkpoint entity layout".into(),
         ));
     }
-    Ok(SegmentEntityLayout::Single(identity))
+    Ok(layout)
 }
 
 // A Parquet BYTE_ARRAY has a signed 32-bit length, even with wide Arrow offsets.
@@ -179,14 +187,25 @@ fn encode_segment_batch(schema: Arc<Schema>, segments: &[&SegmentMeta]) -> Resul
     let mut layouts = LargeBinaryBuilder::new();
     let with_vectors = schema.column_with_name("deletion_vector").is_some();
     let mut vectors = arrow::array::LargeStringBuilder::new();
-    let mut identity = Vec::new();
+    let mut layout_bytes = Vec::new();
     let mut variable_bytes = 0u64;
     for segment in segments.iter().take(4096) {
         // Checkpoint v1 only represents Parquet segments.
         let FileFormat::Parquet = segment.format;
-        identity.clear();
-        if let SegmentEntityLayout::Single(value) = &segment.entity_layout {
-            write_entity_identity(&mut identity, value).map_err(external)?;
+        layout_bytes.clear();
+        match &segment.entity_layout {
+            SegmentEntityLayout::NotApplicable | SegmentEntityLayout::Mixed => {}
+            SegmentEntityLayout::Single(value) => {
+                write_entity_identity(&mut layout_bytes, value).map_err(external)?;
+            }
+            SegmentEntityLayout::Sorted {
+                entity_min,
+                entity_max,
+            } => {
+                layout_bytes.extend_from_slice(&SORTED_LAYOUT_PREFIX);
+                write_entity_identity(&mut layout_bytes, entity_min).map_err(external)?;
+                write_entity_identity(&mut layout_bytes, entity_max).map_err(external)?;
+            }
         }
         if with_vectors {
             let vector = segment
@@ -203,7 +222,7 @@ fn encode_segment_batch(schema: Arc<Schema>, segments: &[&SegmentMeta]) -> Resul
         }
         let lengths = [
             segment.path.len(),
-            identity.len(),
+            layout_bytes.len(),
             segment.coverage_path.as_ref().map_or(0, String::len),
         ];
         for bytes in lengths {
@@ -212,9 +231,9 @@ fn encode_segment_batch(schema: Arc<Schema>, segments: &[&SegmentMeta]) -> Resul
         }
         match &segment.entity_layout {
             SegmentEntityLayout::NotApplicable => layouts.append_null(),
-            SegmentEntityLayout::Mixed | SegmentEntityLayout::Single(_) => {
-                layouts.append_value(&identity)
-            }
+            SegmentEntityLayout::Mixed
+            | SegmentEntityLayout::Single(_)
+            | SegmentEntityLayout::Sorted { .. } => layouts.append_value(&layout_bytes),
         }
         // Finish the current row, then hand the batch to Parquet at about one page of payload.
         if variable_bytes >= DEFAULT_PAGE_SIZE as u64 {
@@ -288,6 +307,13 @@ pub(super) fn validate_checkpoint_state(state: &TableState) -> Result<()> {
             )));
         }
         validate_persisted_storage_path(path, "segment path").map_err(external)?;
+        if matches!(segment.entity_layout, SegmentEntityLayout::Sorted { .. })
+            && !state.table_meta.declares_sorted_entity_segments()
+        {
+            return Err(external(
+                super::TableProtocolError::MissingSortedEntitySegmentFeatures,
+            ));
+        }
         if let Some(vector) = &segment.deletion_vector {
             if !state
                 .table_meta

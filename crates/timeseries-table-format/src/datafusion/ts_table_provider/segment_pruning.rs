@@ -78,7 +78,10 @@ pub(super) fn segment_pruning_statistics(
                         .with_min_value(Precision::Exact(value.clone()))
                         .with_max_value(Precision::Exact(value));
                 }
-            } else if matches!(segment.entity_layout, SegmentEntityLayout::Mixed) {
+            } else if matches!(
+                segment.entity_layout,
+                SegmentEntityLayout::Mixed | SegmentEntityLayout::Sorted { .. }
+            ) {
                 for position in &entity_positions {
                     // PrunableStatistics needs a typed null to combine unknown and exact
                     // per-segment values in one Arrow array.
@@ -487,7 +490,18 @@ mod tests {
         );
         let mut mixed = segment("mixed.parquet", IndexValue::Int64(2), IndexValue::Int64(2));
         mixed.entity_layout = SegmentEntityLayout::Mixed;
-        let segments = vec![&matching, &conflicting, &mixed];
+        let SegmentEntityLayout::Single(entity_min) = &matching.entity_layout else {
+            unreachable!();
+        };
+        let SegmentEntityLayout::Single(entity_max) = &conflicting.entity_layout else {
+            unreachable!();
+        };
+        let mut sorted = segment("sorted.parquet", IndexValue::Int64(3), IndexValue::Int64(3));
+        sorted.entity_layout = SegmentEntityLayout::Sorted {
+            entity_min: entity_min.clone(),
+            entity_max: entity_max.clone(),
+        };
+        let segments = vec![&matching, &conflicting, &mixed, &sorted];
         let cases = [
             ("text", 1, ScalarValue::Utf8(Some("device".to_string()))),
             (
@@ -510,7 +524,7 @@ mod tests {
                         .into_iter()
                         .map(|segment| segment.path.as_str())
                         .collect::<Vec<_>>(),
-                    ["matching.parquet", "mixed.parquet"]
+                    ["matching.parquet", "mixed.parquet", "sorted.parquet"]
                 );
             }
         }

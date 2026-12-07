@@ -267,8 +267,8 @@ pub enum CommitError {
         source: Box<SchemaCompatibilityError>,
     },
 
-    /// A persisted single-entity segment identity is incompatible with the table schema.
-    #[snafu(display("Invalid single-entity identity in segment at {path}: {source}"))]
+    /// A persisted segment identity or entity bound is incompatible with the table schema.
+    #[snafu(display("Invalid entity identity in segment at {path}: {source}"))]
     SegmentEntityIdentitySchema {
         /// Persisted segment path.
         path: String,
