@@ -50,13 +50,15 @@ following patterns, its modification time is before the cutoff, and no retained 
 | --- | --- |
 | `data/_managed/append/<uuid>.parquet` | Appended segment |
 | `data/_staged/entity-rewrite/<uuid>/<ordinal>.parquet` | Segment written by an entity rewrite or compaction |
+| `data/_staged/sorted-entity-rewrite/<uuid>/<ordinal>.parquet` | Segment written by a sorted entity rewrite |
+| `data/_staged/entity-rewrite/<uuid>/<ordinal>.ipc` or `data/_staged/sorted-entity-rewrite/<uuid>/<ordinal>.ipc` | Temporary file used to sort an entity rewrite |
 | `data/_staged/update-rewrite/<uuid>/<ordinal>.parquet` | Replacement segment written by a row update |
 | `data/_staged/update-prepare/<uuid>/<ordinal>.run` | Temporary file used to prepare a row update |
 | Files ending in `.roar` under `_coverage/segments/` or `_coverage/table/` | Segment or table coverage |
 | Files ending in `.roar` under `_coverage/deletions/` | Deletion vectors for partially replaced segments |
 
-UUIDs use the lowercase, hyphenated form. An ordinal is an unsigned decimal integer formatted with
-leading zeros to a minimum width of 10 digits for Parquet files and 20 digits for `.run`
+UUIDs use the lowercase, hyphenated form. Ordinals are unsigned decimal integers padded with
+leading zeros to at least 10 digits for `.parquet` and `.ipc` files and 20 digits for `.run`
 files. Keep user-owned append sources outside these reserved paths.
 
 ## Checkpoint files

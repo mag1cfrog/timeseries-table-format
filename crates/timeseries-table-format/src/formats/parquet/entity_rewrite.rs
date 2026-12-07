@@ -798,10 +798,6 @@ async fn inspect_replacement(
     Ok(meta)
 }
 
-fn entity_data_path(attempt_id: Uuid, ordinal: usize) -> String {
-    format!("{ENTITY_REWRITE_DATA_DIR}/{attempt_id}/{ordinal:010}.parquet")
-}
-
 fn checked_source_batches<'a>(
     batches: impl Stream<Item = Result<RecordBatch, EntityRewriteError>> + Send + 'a,
     prepared: &'a PreparedEntitySource<'_>,
@@ -849,9 +845,12 @@ fn checked_source_batches<'a>(
     .boxed()
 }
 
-enum RewriteTarget {
+pub(crate) enum RewriteTarget<'a> {
     Single(usize),
-    Sorted(usize),
+    Sorted {
+        target_bytes: usize,
+        dedicated_entities: HashSet<&'a EntityIdentity>,
+    },
 }
 
 pub(crate) async fn stage_entity_rewrite(
@@ -860,7 +859,7 @@ pub(crate) async fn stage_entity_rewrite(
     index: &IndexSpec,
     sources: &[PreparedEntitySource<'_>],
     created_paths: &mut RewriteFileGuards,
-    pack_entities: bool,
+    target: RewriteTarget<'_>,
 ) -> Result<StagedEntityRewrite, EntityRewriteError> {
     rewrite_sources::<MIXED_BATCH_CACHE_BYTES>(
         location,
@@ -869,11 +868,7 @@ pub(crate) async fn stage_entity_rewrite(
         sources,
         Uuid::new_v4(),
         created_paths,
-        if pack_entities {
-            RewriteTarget::Sorted(ENTITY_REWRITE_TARGET_BYTES)
-        } else {
-            RewriteTarget::Single(ENTITY_REWRITE_TARGET_BYTES)
-        },
+        target,
     )
     .await
 }
@@ -903,11 +898,14 @@ async fn rewrite_sources<const CACHE_BYTES: usize>(
     sources: &[PreparedEntitySource<'_>],
     attempt_id: Uuid,
     created_paths: &mut RewriteFileGuards,
-    target: RewriteTarget,
+    target: RewriteTarget<'_>,
 ) -> Result<StagedEntityRewrite, EntityRewriteError> {
-    let (target_bytes, pack_entities) = match target {
-        RewriteTarget::Single(bytes) => (bytes, false),
-        RewriteTarget::Sorted(bytes) => (bytes, true),
+    let (target_bytes, pack_entities, dedicated_entities) = match target {
+        RewriteTarget::Single(bytes) => (bytes, false, HashSet::new()),
+        RewriteTarget::Sorted {
+            target_bytes,
+            dedicated_entities,
+        } => (target_bytes, true, dedicated_entities),
     };
     let (first, rest) = sources
         .split_first()
@@ -954,6 +952,7 @@ async fn rewrite_sources<const CACHE_BYTES: usize>(
         identities: source_coverage.identity_count(),
         target_bytes,
         pack_entities,
+        dedicated_entities,
         open_pack: None,
     };
     let mut files = if fits {
@@ -1842,10 +1841,22 @@ mod tests {
         let mut expected = read_rows(&fixture.temp.path().join(path))?;
         expected.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
         let large = EntityIdentity::try_new(vec!["B".into()])?;
-        for spill in [false, true] {
+        for (spill, has_full_history) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let mut guards = Vec::new();
             let attempt = Uuid::new_v4();
-            let target = RewriteTarget::Sorted(16 * 1024);
+            let target = if has_full_history {
+                RewriteTarget::Sorted {
+                    target_bytes: ENTITY_REWRITE_TARGET_BYTES,
+                    dedicated_entities: HashSet::from([&large]),
+                }
+            } else {
+                RewriteTarget::Sorted {
+                    target_bytes: 16 * 1024,
+                    dedicated_entities: HashSet::new(),
+                }
+            };
             let rewrite = if spill {
                 rewrite_sources::<{ 32 * 1024 }>(
                     &fixture.location,
@@ -1890,7 +1901,11 @@ mod tests {
                 }
                 actual.extend(rows);
             }
-            assert!(large_files > 1);
+            if has_full_history {
+                assert_eq!(large_files, 1);
+            } else {
+                assert!(large_files > 1);
+            }
             assert_eq!(shared_files, 2);
             assert_eq!(actual, expected);
             assert_eq!(guards.len(), 2 * rewrite.replacements.len());
@@ -1988,7 +2003,10 @@ mod tests {
             let mut guards = Vec::new();
             let attempt_id = Uuid::new_v4();
             let options = if packed {
-                RewriteTarget::Sorted(target)
+                RewriteTarget::Sorted {
+                    target_bytes: target,
+                    dedicated_entities: HashSet::new(),
+                }
             } else {
                 RewriteTarget::Single(target)
             };
@@ -2030,7 +2048,11 @@ mod tests {
             let attempt = fixture
                 .temp
                 .path()
-                .join(ENTITY_REWRITE_DATA_DIR)
+                .join(if packed {
+                    crate::storage::layout::SORTED_ENTITY_REWRITE_DATA_DIR
+                } else {
+                    ENTITY_REWRITE_DATA_DIR
+                })
                 .join(attempt_id.to_string());
             assert_eq!(std::fs::read_dir(attempt)?.count(), outputs);
             let mut actual = BTreeMap::new();
@@ -2118,6 +2140,7 @@ mod tests {
             identities: fixture.source_coverage.identity_count(),
             target_bytes: 1,
             pack_entities: false,
+            dedicated_entities: HashSet::new(),
             open_pack: None,
         }
         .write_entity(0, batches)

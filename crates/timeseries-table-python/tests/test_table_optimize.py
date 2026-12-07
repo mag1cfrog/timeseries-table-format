@@ -130,7 +130,7 @@ def test_optimize_sorted_writes_shared_files_and_reopens(tmp_path):
     assert report.replacement_segments_written == 1
     assert report.distinct_identities_materialized == 2
     assert report.rows_read == report.rows_written == 4
-    [output] = (root / "data" / "_staged" / "entity-rewrite").glob("*/*.parquet")
+    [output] = (root / "data" / "_staged" / "sorted-entity-rewrite").glob("*/*.parquet")
     expected = {
         "tick": [0, 10, 0, 10],
         "device_id": ["A", "A", "B", "B"],
@@ -157,6 +157,45 @@ def test_optimize_sorted_writes_shared_files_and_reopens(tmp_path):
     assert follow_up.replacement_segments_written == 1
     assert follow_up.distinct_identities_materialized == 2
     assert reopened.optimize().no_op
+
+
+def test_optimize_repacks_the_last_entity_in_a_masked_shared_file(tmp_path):
+    root = tmp_path / "table"
+    table = _create_entity_table(root)
+    table.append(
+        pa.table(
+            {
+                "tick": pa.array([0, 10], type=pa.uint64()),
+                "device_id": ["A", "B"],
+                "reading": [1, 2],
+            }
+        )
+    )
+    assert table.optimize_sorted().replacement_segments_written == 1
+    table.append(
+        pa.table(
+            {
+                "tick": pa.array([10], type=pa.uint64()),
+                "device_id": ["B"],
+                "reading": [22],
+            }
+        ),
+        on_existing="keep_new",
+    )
+
+    report = table.optimize()
+
+    assert report.source_segments_replaced == 2
+    assert report.replacement_segments_written == 1
+    assert report.rows_written == 2
+    assert table.optimize().no_op
+    session = ttf.Session()
+    session.register_tstable("series", str(root))
+    assert session.sql("SELECT * FROM series ORDER BY device_id").to_pydict() == {
+        "tick": [0, 10],
+        "device_id": ["A", "B"],
+        "reading": [1, 22],
+    }
 
 
 @pytest.mark.parametrize("method", ["optimize", "optimize_sorted"])

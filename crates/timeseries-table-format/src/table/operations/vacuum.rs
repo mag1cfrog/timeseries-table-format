@@ -318,6 +318,7 @@ fn is_managed_parquet_path(path: &str) -> bool {
 
     [
         storage::layout::ENTITY_REWRITE_DATA_DIR,
+        storage::layout::SORTED_ENTITY_REWRITE_DATA_DIR,
         storage::layout::UPDATE_REWRITE_DATA_DIR,
     ]
     .into_iter()
@@ -325,10 +326,14 @@ fn is_managed_parquet_path(path: &str) -> bool {
 }
 
 fn artifact_kind(path: &str) -> ArtifactKind {
-    if path
-        .strip_suffix(".ipc")
-        .is_some_and(|path| is_rewrite_attempt_file(path, storage::layout::ENTITY_REWRITE_DATA_DIR))
-    {
+    if path.strip_suffix(".ipc").is_some_and(|path| {
+        [
+            storage::layout::ENTITY_REWRITE_DATA_DIR,
+            storage::layout::SORTED_ENTITY_REWRITE_DATA_DIR,
+        ]
+        .into_iter()
+        .any(|directory| is_rewrite_attempt_file(path, directory))
+    }) {
         return ArtifactKind::Scratch;
     }
     if let Some((attempt, file)) = path
@@ -973,15 +978,24 @@ mod tests {
 
     #[test]
     fn only_reserved_spill_names_are_managed() {
-        let prefix = "data/_staged/entity-rewrite/00000000-0000-0000-0000-000000000001";
-        assert_eq!(
-            artifact_kind(&format!("{prefix}/0000000000.ipc")),
-            ArtifactKind::Scratch
-        );
-        assert_eq!(
-            artifact_kind(&format!("{prefix}/1.ipc")),
-            ArtifactKind::Unrecognized
-        );
+        for directory in [
+            storage::layout::ENTITY_REWRITE_DATA_DIR,
+            storage::layout::SORTED_ENTITY_REWRITE_DATA_DIR,
+        ] {
+            let prefix = format!("{directory}/00000000-0000-0000-0000-000000000001");
+            assert_eq!(
+                artifact_kind(&format!("{prefix}/0000000000.ipc")),
+                ArtifactKind::Scratch
+            );
+            assert_eq!(
+                artifact_kind(&format!("{prefix}/0000000000.parquet")),
+                ArtifactKind::Parquet
+            );
+            assert_eq!(
+                artifact_kind(&format!("{prefix}/1.ipc")),
+                ArtifactKind::Unrecognized
+            );
+        }
         assert_eq!(
             artifact_kind("data/0000000000.ipc"),
             ArtifactKind::Unrecognized
