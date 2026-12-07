@@ -27,7 +27,6 @@ pub(super) struct EntityOutputs<'a> {
     pub(super) attempt_id: Uuid,
     pub(super) created_paths: &'a mut RewriteFileGuards,
     pub(super) identities: usize,
-    pub(super) sort_index: bool,
     pub(super) target_bytes: usize,
 }
 
@@ -303,10 +302,15 @@ impl EntityOutputs<'_> {
             .map_err(|source| EntityRewriteError::Storage { source })?;
         let reader = StreamReader::try_new_buffered(file, None)
             .map_err(|source| ipc_error(&path, source))?;
-        Ok(
-            stream::iter(reader.map(move |batch| batch.map_err(|source| ipc_error(&path, source))))
-                .boxed(),
-        )
+        Ok(stream::iter(reader)
+            .then(move |batch| {
+                let batch = batch.map_err(|source| ipc_error(&path, source));
+                async {
+                    tokio::task::yield_now().await;
+                    batch
+                }
+            })
+            .boxed())
     }
 
     pub(super) async fn write_buffered(
@@ -315,16 +319,12 @@ impl EntityOutputs<'_> {
         identity: &EntityIdentity,
         buffered: &BufferedMixedRows<'_>,
     ) -> Result<Vec<(String, u64)>, EntityRewriteError> {
-        let path = self.source_path;
-        let input = if self.sort_index {
-            buffered.sorted_entity_batches(identity, &self.index.column, path)?
-        } else {
-            buffered.entity_batches(identity, path)
-        };
+        let input =
+            buffered.sorted_entity_batches(identity, &self.index.column, self.source_path)?;
         self.write_entity(ordinal, input).await
     }
 
-    async fn write_entity(
+    pub(super) async fn write_entity(
         &mut self,
         mut ordinal: usize,
         mut input: RewriteBatches<'_>,
