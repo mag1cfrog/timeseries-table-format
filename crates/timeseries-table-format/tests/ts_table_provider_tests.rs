@@ -2273,6 +2273,61 @@ async fn entity_equality_prunes_conflicting_single_entity_segments() -> TestResu
 }
 
 #[tokio::test]
+async fn sorted_segment_pruning_uses_the_leading_entity_key_and_keeps_suffix_matches() -> TestResult
+{
+    let tmp = TempDir::new()?;
+    let location = TableLocation::local(tmp.path());
+    let mut table = TimeSeriesTable::create(location.clone(), make_composite_table_meta()).await?;
+    table
+        .append(make_composite_batch(&[
+            (0, "D", "A", 1.0),
+            (120_000, "C", "Z", 2.0),
+            (60_000, "C", "M", 3.0),
+        ])?)
+        .await?;
+    assert_eq!(
+        table.optimize_sorted().await?.replacement_segments_written,
+        1
+    );
+    let first = table.state().segments.values().next().unwrap().path.clone();
+    table
+        .append(make_composite_batch(&[
+            (180_000, "X", "Z", 4.0),
+            (240_000, "Y", "A", 5.0),
+        ])?)
+        .await?;
+    assert_eq!(table.optimize().await?.replacement_segments_written, 1);
+    let reopened = Arc::new(TimeSeriesTable::open(location).await?);
+    assert_eq!(reopened.state().segments.len(), 2);
+    let unrelated = reopened
+        .state()
+        .segments
+        .values()
+        .find(|segment| segment.path != first)
+        .unwrap();
+    assert!(matches!(
+        unrelated.entity_layout,
+        SegmentEntityLayout::Sorted { .. }
+    ));
+
+    let missing = tmp.path().join(&unrelated.path);
+    let parked = missing.with_extension("parked");
+    std::fs::rename(&missing, &parked)?;
+    let ctx = SessionContext::new_with_config(default_session_config());
+    let _provider = register_provider(&ctx, reopened)?;
+    let result = run_timestamp_query(&ctx, "symbol = 'C' AND venue = 'Z'").await;
+    std::fs::rename(&parked, &missing)?;
+    let (files, batches) = result?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(collect_i64_values(&batches)?, [120_000]);
+
+    let (files, batches) = run_timestamp_query(&ctx, "venue = 'Z'").await?;
+    assert_eq!(files.len(), 2);
+    assert_eq!(collect_i64_values(&batches)?, [120_000, 180_000]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn numeric_entity_equality_prunes_conflicting_single_entity_segments() -> TestResult {
     let tmp = TempDir::new()?;
     let table = Arc::new(create_int32_entity_pruning_table(&tmp).await?);

@@ -93,6 +93,10 @@ or use `tstable optimize --table <path> --sorted-entities`. Later optimizations 
 table use the same layout. See [sorted entity segments](table_protocol.md#sorted-entity-segments)
 for client compatibility.
 
+DataFusion can skip sorted files using the entity bounds in the log. With a composite
+key, the bounds apply to the shared prefix and the first component where the endpoints
+differ. Predicates on later components may still benefit from Parquet statistics.
+
 ## Current limitations
 
 Indexes cannot currently use floats, decimals, strings, multiple columns, descending order, or

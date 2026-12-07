@@ -57,39 +57,51 @@ pub(super) fn segment_pruning_statistics(
             statistics.column_statistics[index_position] = ColumnStatistics::new_unknown()
                 .with_min_value(Precision::Exact(min))
                 .with_max_value(Precision::Exact(max));
-            if let SegmentEntityLayout::Single(identity) = &segment.entity_layout {
-                if identity.components().len() != entity_positions.len() {
+            let bounds = match &segment.entity_layout {
+                SegmentEntityLayout::NotApplicable => return Ok(Arc::new(statistics)),
+                SegmentEntityLayout::Mixed => None,
+                SegmentEntityLayout::Single(identity) => {
+                    Some([identity.components(), identity.components()])
+                }
+                SegmentEntityLayout::Sorted { entity_min, entity_max } => {
+                    Some([entity_min.components(), entity_max.components()])
+                }
+            };
+            for endpoint in bounds.into_iter().flatten() {
+                if endpoint.len() != entity_positions.len() {
                     return Err(DataFusionError::Execution(format!(
                         "cannot build entity pruning statistics for segment {}: expected {} identity components, found {}",
                         segment.path,
                         entity_positions.len(),
-                        identity.components().len()
+                        endpoint.len()
                     )));
                 }
-                for (position, component) in entity_positions.iter().zip(identity.components()) {
-                    let value = entity_scalar(
-                        component,
-                        schema.field(*position).data_type(),
-                        segment,
-                        schema.field(*position).name(),
-                    )?;
-                    statistics.column_statistics[*position] = ColumnStatistics::new_unknown()
-                        .with_null_count(Precision::Exact(0))
-                        .with_min_value(Precision::Exact(value.clone()))
-                        .with_max_value(Precision::Exact(value));
+            }
+            let mut common_prefix = true;
+            for (component, &position) in entity_positions.iter().enumerate() {
+                let field = schema.field(position);
+                let (min, max) = if let Some([lower, upper]) = bounds
+                    && common_prefix
+                {
+                    // A lexicographic range bounds the common prefix and the first differing component.
+                    let (lower, upper) = (&lower[component], &upper[component]);
+                    common_prefix = lower == upper;
+                    (
+                        entity_scalar(lower, field.data_type(), segment, field.name())?,
+                        entity_scalar(upper, field.data_type(), segment, field.name())?,
+                    )
+                } else {
+                    // PrunableStatistics combines unknown and known values in a typed Arrow array.
+                    let unknown = ScalarValue::try_from(field.data_type())?;
+                    (unknown.clone(), unknown)
+                };
+                let mut column = ColumnStatistics::new_unknown()
+                    .with_min_value(Precision::Exact(min))
+                    .with_max_value(Precision::Exact(max));
+                if bounds.is_some() {
+                    column = column.with_null_count(Precision::Exact(0));
                 }
-            } else if matches!(
-                segment.entity_layout,
-                SegmentEntityLayout::Mixed | SegmentEntityLayout::Sorted { .. }
-            ) {
-                for position in &entity_positions {
-                    // PrunableStatistics needs a typed null to combine unknown and exact
-                    // per-segment values in one Arrow array.
-                    let value = ScalarValue::try_from(schema.field(*position).data_type())?;
-                    statistics.column_statistics[*position] = ColumnStatistics::new_unknown()
-                        .with_min_value(Precision::Exact(value.clone()))
-                        .with_max_value(Precision::Exact(value));
-                }
+                statistics.column_statistics[position] = column;
             }
             Ok(Arc::new(statistics))
         })
@@ -337,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn exposes_exact_entity_statistics_only_for_single_entity_segments() {
+    fn entity_statistics_cover_single_keys_and_sorted_prefix_ranges() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("idx", DataType::Int64, false),
             Field::new("device", DataType::Utf8, false),
@@ -364,8 +376,22 @@ mod tests {
             IndexValue::Int64(3),
         );
         mixed.entity_layout = SegmentEntityLayout::Mixed;
+        let mut sorted = segment(
+            "data/sorted.parquet",
+            IndexValue::Int64(4),
+            IndexValue::Int64(5),
+        );
+        sorted.entity_layout = SegmentEntityLayout::Sorted {
+            entity_min: Box::new(
+                EntityIdentity::try_new(vec!["west".into(), "sensor-a".into()]).unwrap(),
+            ),
+            entity_max: Box::new(
+                EntityIdentity::try_new(vec!["west".into(), "sensor-c".into()]).unwrap(),
+            ),
+        };
 
-        let statistics = segment_pruning_statistics(&schema, &index, &[&single, &mixed]).unwrap();
+        let statistics =
+            segment_pruning_statistics(&schema, &index, &[&single, &mixed, &sorted]).unwrap();
 
         assert_eq!(
             scalar_at(&statistics, "device", 0, true),
@@ -402,6 +428,26 @@ mod tests {
         assert_eq!(
             scalar_at(&statistics, "region", 1, true),
             ScalarValue::LargeUtf8(None)
+        );
+        assert_eq!(
+            scalar_at(&statistics, "region", 2, true),
+            ScalarValue::LargeUtf8(Some("west".into()))
+        );
+        assert_eq!(
+            scalar_at(&statistics, "region", 2, false),
+            ScalarValue::LargeUtf8(Some("west".into()))
+        );
+        assert_eq!(
+            scalar_at(&statistics, "device", 2, true),
+            ScalarValue::Utf8(Some("sensor-a".into()))
+        );
+        assert_eq!(
+            scalar_at(&statistics, "device", 2, false),
+            ScalarValue::Utf8(Some("sensor-c".into()))
+        );
+        assert_eq!(
+            null_count_at(&statistics, "device", 2),
+            ScalarValue::UInt64(Some(0))
         );
     }
 
