@@ -1,0 +1,228 @@
+use std::{
+    collections::HashMap,
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
+    ops::Range,
+    path::Path,
+};
+
+use arrow::ipc::{reader::StreamReader, writer::StreamWriter};
+
+use super::{
+    ArrowError, Backtrace, BatchSchemaAlignment, BufferedMixedRows, ENTITY_REWRITE_DATA_DIR,
+    EntityCoverage, EntityIdentity, EntityRewriteError, IndexSpec, OutputSink, RecordBatch,
+    RewriteBatches, SchemaRef, SplitFileGuards, StreamExt, TableLocation, Uuid,
+    buffer_rewrite_batches, entity_arrays, entity_identity_at, invalid_input,
+    open_new_rewrite_output, split_data_path, stream, take_rewrite_rows, write_rewrite_batches,
+};
+use crate::storage::open_regular_file;
+
+pub(super) struct Spill<'a> {
+    pub(super) location: &'a TableLocation,
+    pub(super) source_path: &'a str,
+    pub(super) index: &'a IndexSpec,
+    pub(super) schema: &'a SchemaRef,
+    pub(super) alignment: Option<&'a BatchSchemaAlignment>,
+    pub(super) attempt_id: Uuid,
+    pub(super) created_paths: &'a mut SplitFileGuards,
+}
+
+struct Bucket {
+    ranks: Range<usize>,
+    guard: usize,
+}
+
+impl Spill<'_> {
+    pub(super) async fn stage(
+        mut self,
+        prefix: Vec<RecordBatch>,
+        input: RewriteBatches<'_>,
+        coverage: &EntityCoverage,
+        cache_bytes: usize,
+    ) -> Result<Vec<u64>, EntityRewriteError> {
+        let hasher = BuildHasherDefault::<DefaultHasher>::default();
+        let mut identities: Vec<_> = coverage
+            .iter()
+            .map(|(identity, _)| identity)
+            .enumerate()
+            .collect();
+        // Split hash-ordered identities by rank. Even equal hashes cannot prevent progress.
+        identities.sort_by_cached_key(|&(ordinal, identity)| (hasher.hash_one(identity), ordinal));
+        let ranks = identities
+            .iter()
+            .enumerate()
+            .map(|(rank, &(_, key))| (key, rank))
+            .collect();
+        let mut written = vec![0; identities.len()];
+        let mut pending = Vec::new();
+        self.partition(
+            with_prefix(prefix, input),
+            &ranks,
+            0..identities.len(),
+            &mut pending,
+        )
+        .await?;
+
+        while let Some(Bucket {
+            ranks: range,
+            guard,
+        }) = pending.pop()
+        {
+            let mut input = self.open_bucket(guard).await?;
+            if range.len() == 1 {
+                let ordinal = identities[range.start].0;
+                written[ordinal] = self.write_single(ordinal, input).await?;
+            } else {
+                let (prefix, fits) = buffer_rewrite_batches(&mut input, cache_bytes).await?;
+                if fits {
+                    let keys = &identities[range];
+                    let buffered = BufferedMixedRows::new(
+                        prefix,
+                        keys.iter().map(|&(_, key)| key),
+                        self.source_path,
+                        self.index,
+                    )?;
+                    for &(ordinal, key) in keys {
+                        written[ordinal] = self
+                            .write_single(ordinal, buffered.entity_batches(key, self.source_path))
+                            .await?;
+                    }
+                    drop(input);
+                } else {
+                    self.partition(with_prefix(prefix, input), &ranks, range, &mut pending)
+                        .await?;
+                }
+            }
+            self.created_paths[guard]
+                .1
+                .remove_staged_file()
+                .map_err(|source| EntityRewriteError::Storage { source })?;
+        }
+
+        self.created_paths
+            .retain(|(path, _)| !path.ends_with(".ipc"));
+        Ok(written)
+    }
+
+    async fn partition(
+        &mut self,
+        mut input: RewriteBatches<'_>,
+        ranks: &HashMap<&EntityIdentity, usize>,
+        range: Range<usize>,
+        pending: &mut Vec<Bucket>,
+    ) -> Result<(), EntityRewriteError> {
+        let middle = range.start + range.len() / 2;
+        let mut writers = [None, None];
+        while let Some(batch) = input.next().await {
+            let batch = batch?;
+            let entities = entity_arrays(&batch, self.source_path, &self.index.entity_columns)
+                .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
+            let mut selected = [Vec::new(), Vec::new()];
+            for row in 0..batch.num_rows() {
+                let key = entity_identity_at(&entities, row, self.source_path)
+                    .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
+                let rank = ranks
+                    .get(&key)
+                    .filter(|rank| range.contains(rank))
+                    .ok_or_else(|| {
+                        invalid_input("source row has no committed entity in this partition")
+                    })?;
+                selected[usize::from(*rank >= middle)].push(row as u32);
+            }
+            for (slot, rows) in writers.iter_mut().zip(selected) {
+                if rows.is_empty() {
+                    continue;
+                }
+                let batch = take_rewrite_rows(&batch, rows.into_iter(), self.source_path)?;
+                let (guard, writer) = match slot {
+                    Some(writer) => writer,
+                    None => slot.insert(self.open_writer(&batch).await?),
+                };
+                writer
+                    .write(&batch)
+                    .map_err(|source| ipc_error(&self.created_paths[*guard].0, source))?;
+            }
+        }
+
+        for (ranks, writer) in [range.start..middle, middle..range.end]
+            .into_iter()
+            .zip(writers)
+        {
+            let (guard, writer) = writer
+                .ok_or_else(|| invalid_input("partition is missing committed entity rows"))?;
+            writer
+                .into_inner()
+                .map_err(|source| ipc_error(&self.created_paths[guard].0, source))?
+                .finish()
+                .await
+                .map_err(|source| EntityRewriteError::Storage { source })?;
+            pending.push(Bucket { ranks, guard });
+        }
+        Ok(())
+    }
+
+    async fn open_writer(
+        &mut self,
+        batch: &RecordBatch,
+    ) -> Result<(usize, StreamWriter<OutputSink>), EntityRewriteError> {
+        let guard = self.created_paths.len();
+        let path = format!(
+            "{ENTITY_REWRITE_DATA_DIR}/{}/{guard:010}.ipc",
+            self.attempt_id
+        );
+        let (sink, file_guard) =
+            open_new_rewrite_output(self.location.as_ref(), Path::new(&path), guard == 0)
+                .await
+                .map_err(|source| EntityRewriteError::Storage { source })?;
+        self.created_paths.push((path, file_guard));
+        let writer = StreamWriter::try_new(sink, &batch.schema())
+            .map_err(|source| ipc_error(&self.created_paths[guard].0, source))?;
+        Ok((guard, writer))
+    }
+
+    async fn open_bucket(
+        &self,
+        guard: usize,
+    ) -> Result<RewriteBatches<'static>, EntityRewriteError> {
+        let path = self.created_paths[guard].0.clone();
+        let file = open_regular_file(self.location.as_ref(), Path::new(&path))
+            .await
+            .map_err(|source| EntityRewriteError::Storage { source })?;
+        let reader = StreamReader::try_new_buffered(file, None)
+            .map_err(|source| ipc_error(&path, source))?;
+        Ok(
+            stream::iter(reader.map(move |batch| batch.map_err(|source| ipc_error(&path, source))))
+                .boxed(),
+        )
+    }
+
+    async fn write_single(
+        &mut self,
+        ordinal: usize,
+        input: RewriteBatches<'_>,
+    ) -> Result<u64, EntityRewriteError> {
+        write_rewrite_batches(
+            self.location,
+            self.source_path,
+            &split_data_path(self.attempt_id, ordinal),
+            self.created_paths,
+            self.alignment,
+            self.schema.clone(),
+            input,
+        )
+        .await
+    }
+}
+
+fn with_prefix(prefix: Vec<RecordBatch>, input: RewriteBatches<'_>) -> RewriteBatches<'_> {
+    stream::iter(prefix.into_iter().map(Ok))
+        .chain(input)
+        .boxed()
+}
+
+fn ipc_error(path: &str, source: ArrowError) -> EntityRewriteError {
+    EntityRewriteError::Arrow {
+        path: path.to_owned(),
+        source,
+        backtrace: Backtrace::capture(),
+    }
+}
