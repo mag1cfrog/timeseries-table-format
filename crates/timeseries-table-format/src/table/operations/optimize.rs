@@ -1,6 +1,6 @@
 //! Entity-layout optimization for time-series tables.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use snafu::{Backtrace, ResultExt, Snafu};
 
@@ -15,7 +15,7 @@ use crate::{
         index::IndexValueError, protocol::TableProtocolError,
         schema_compat::SchemaCompatibilityError, segments::SegmentEntityLayout,
     },
-    storage::StorageError,
+    storage::{StorageError, layout::ENTITY_REWRITE_DATA_DIR},
     table::{
         TableError, TimeSeriesTable,
         compaction::{
@@ -339,31 +339,29 @@ impl TimeSeriesTable {
             return Ok(Vec::new());
         }
         let segments = self.state.segments_sorted_by_index()?;
+        let already_packed = self.state.table_meta.declares_sorted_entity_segments();
         let small_singles: Vec<_> = if pack_entities {
             segments
                 .iter()
                 .copied()
                 .filter(|source| {
+                    // A previous optimize can leave a small Single tail of a large entity.
                     matches!(source.entity_layout, SegmentEntityLayout::Single(_))
                         && source
                             .file_size
                             .is_some_and(|size| size < ENTITY_REWRITE_TARGET_BYTES as u64)
+                        && !(already_packed
+                            && source
+                                .path
+                                .strip_prefix(ENTITY_REWRITE_DATA_DIR)
+                                .is_some_and(|suffix| suffix.starts_with('/')))
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        if removed.is_empty() {
-            let distinct = small_singles
-                .iter()
-                .filter_map(|source| match &source.entity_layout {
-                    SegmentEntityLayout::Single(identity) => Some(identity),
-                    _ => None,
-                })
-                .collect::<HashSet<_>>();
-            if distinct.len() < 2 {
-                return Ok(Vec::new());
-            }
+        if removed.is_empty() && small_singles.is_empty() {
+            return Ok(Vec::new());
         }
         let schema = crate::metadata::schema_compat::require_table_schema(&self.state.table_meta)?;
         let policy = MissingColumnPolicy::from_table_requirements(&self.state.table_meta);
@@ -375,6 +373,43 @@ impl TimeSeriesTable {
             );
         }
 
+        let overlapping_sorted = if pack_entities {
+            let incoming: BTreeSet<_> = prepared
+                .iter()
+                .flat_map(|source| source.coverage.iter().map(|(identity, _)| identity))
+                .chain(
+                    small_singles
+                        .iter()
+                        .filter_map(|source| match &source.entity_layout {
+                            SegmentEntityLayout::Single(identity) => Some(identity),
+                            _ => None,
+                        }),
+                )
+                .collect();
+            let overlapping: Vec<_> = segments
+                .iter()
+                .copied()
+                .filter(|source| {
+                    let SegmentEntityLayout::Sorted {
+                        entity_min,
+                        entity_max,
+                    } = &source.entity_layout
+                    else {
+                        return false;
+                    };
+                    incoming
+                        .range::<EntityIdentity, _>(entity_min.as_ref()..=entity_max.as_ref())
+                        .next()
+                        .is_some()
+                })
+                .collect();
+            if removed.is_empty() && overlapping.is_empty() && incoming.len() < 2 {
+                return Ok(Vec::new());
+            }
+            overlapping
+        } else {
+            Vec::new()
+        };
         let singles = if pack_entities {
             small_singles
         } else {
@@ -386,6 +421,12 @@ impl TimeSeriesTable {
                 ENTITY_REWRITE_TARGET_BYTES as u64,
             )
         };
+        for source in &overlapping_sorted {
+            prepared.push(
+                prepare_entity_source(self.location(), schema, &self.index, source, policy, true)
+                    .await?,
+            );
+        }
         for source in &singles {
             prepared.push(
                 prepare_entity_source(self.location(), schema, &self.index, source, policy, true)
@@ -405,6 +446,7 @@ impl TimeSeriesTable {
         .await?;
         drop(prepared);
         materialized.extend(staged.materialized_identities);
+        removed.extend(overlapping_sorted.into_iter().cloned());
         removed.extend(singles.into_iter().cloned());
         Ok(staged
             .replacements
@@ -1668,6 +1710,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn optimize_sorted_rewrites_only_the_range_overlapping_new_entities() -> TestResult {
+        use arrow::array::{StringArray, TimestampMillisecondArray};
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let temp = TempDir::new()?;
+        let root = temp.path();
+        let location = TableLocation::local(root);
+        let mut table = TimeSeriesTable::create(
+            location.clone(),
+            make_table_meta_with_unit(LogicalTimestampUnit::Millis),
+        )
+        .await?;
+        let early = "data/early.parquet";
+        write_arrow_parquet_with_unit(
+            &root.join(early),
+            TimeUnit::Millisecond,
+            &[Some(60_000), Some(0)],
+            &["C", "A"],
+            &[3.0, 1.0],
+        )?;
+        append_parquet_fixture(&mut table, early).await?;
+        table.optimize_sorted().await?;
+        let early = table.state.segments.values().next().unwrap().clone();
+
+        let distant = "data/distant.parquet";
+        write_arrow_parquet_with_unit(
+            &root.join(distant),
+            TimeUnit::Millisecond,
+            &[Some(60_000), Some(0)],
+            &["Z", "X"],
+            &[6.0, 4.0],
+        )?;
+        append_parquet_fixture(&mut table, distant).await?;
+        assert_eq!(table.optimize().await?.source_segments_replaced, 1);
+        assert_eq!(table.state.segments.get(&early.path), Some(&early));
+        let distant = table
+            .state
+            .segments
+            .values()
+            .find(|segment| segment.path != early.path)
+            .unwrap()
+            .clone();
+
+        // This append is outside the old file's time bounds and shares one entity.
+        append_single_a(&mut table, root).await?;
+        let sidecar = root.join(distant.coverage_path.as_deref().unwrap());
+        let parked = sidecar.with_extension("parked");
+        std::fs::rename(&sidecar, &parked)?;
+        let report = table.optimize().await;
+        std::fs::rename(&parked, &sidecar)?;
+        let report = report?;
+        assert_eq!(
+            (
+                report.source_segments_replaced,
+                report.replacement_segments_written
+            ),
+            (2, 1)
+        );
+        assert_eq!((report.rows_read, report.rows_written), (3, 3));
+        assert_eq!(table.state.segments.get(&distant.path), Some(&distant));
+        assert!(!table.state.segments.contains_key(&early.path));
+
+        let segment = table
+            .state
+            .segments
+            .values()
+            .find(|segment| segment.path != distant.path)
+            .unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(
+            root.join(&segment.path),
+        )?)?;
+        let schema = reader.schema().clone();
+        let batch = arrow::compute::concat_batches(
+            &schema,
+            &reader.build()?.collect::<Result<Vec<_>, _>>()?,
+        )?;
+        let entities = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let times = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .unwrap();
+        assert_eq!(
+            entities.iter().zip(times.iter()).collect::<Vec<_>>(),
+            [
+                (Some("A"), Some(0)),
+                (Some("A"), Some(240_000)),
+                (Some("C"), Some(60_000))
+            ]
+        );
+
+        let mut reopened = TimeSeriesTable::open(location).await?;
+        assert_eq!(reopened.state(), table.state());
+        assert!(reopened.optimize().await?.no_op);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn optimize_sorted_can_pack_existing_single_files() -> TestResult {
         let temp = TempDir::new()?;
         let root = temp.path();
@@ -1829,7 +1973,7 @@ mod tests {
         let masked = reopened.optimize().await?;
         assert_eq!(
             (masked.rows_written, masked.distinct_identities_materialized),
-            (8, 2)
+            (9, 2)
         );
         assert!(
             reopened

@@ -270,7 +270,9 @@ Call `table.optimize_sorted()` to let small entities share files. In the CLI, ru
 `tstable optimize --table <path> --sorted-entities`. Within a shared file, rows are
 sorted by complete entity key, then by ordered index. The first shared file enables the
 [sorted entity segments feature](../concepts/table_protocol.md#sorted-entity-segments)
-in the same commit. Later `optimize()` calls use the enabled layout.
+in the same commit. Later `optimize()` calls use the enabled layout and can fold new
+rows into existing sorted files. An existing sorted file qualifies when its recorded
+entity range contains a key being rewritten, even when the new row has a later index.
 
 ::: timeseries_table_format.OptimizeReport
     options:
