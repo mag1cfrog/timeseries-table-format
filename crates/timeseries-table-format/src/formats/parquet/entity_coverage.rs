@@ -209,28 +209,25 @@ pub(crate) fn ordered_index_array<'a>(
     typed.ok_or_else(|| arrow_index_error(path, index, format!("Arrow {}", array.data_type())))
 }
 
-pub(crate) async fn compute_entity_coverage_from_stream(
-    mut reader: impl Stream<
-        Item = Result<arrow::record_batch::RecordBatch, parquet::errors::ParquetError>,
-    > + Unpin,
-    path: &str,
-    index: &IndexSpec,
-) -> Result<EntityCoverage, SegmentCoverageError> {
-    let mut by_identity = BTreeMap::<EntityIdentity, RoaringTreemap>::new();
+#[derive(Default)]
+pub(crate) struct EntityCoverageAccumulator {
+    by_identity: BTreeMap<EntityIdentity, RoaringTreemap>,
+}
 
-    while let Some(batch) = reader.next().await {
-        let batch = batch.map_err(|source| SegmentCoverageError::ParquetRead {
-            path: path.to_string(),
-            source,
-            backtrace: Backtrace::capture(),
-        })?;
-        let entities = entity_arrays(&batch, path, &index.entity_columns)?;
-        let ordered_index = ordered_index_array(&batch, path, index)?;
+impl EntityCoverageAccumulator {
+    pub(crate) fn add_batch(
+        &mut self,
+        batch: &arrow::record_batch::RecordBatch,
+        path: &str,
+        index: &IndexSpec,
+    ) -> Result<(), SegmentCoverageError> {
+        let entities = entity_arrays(batch, path, &index.entity_columns)?;
+        let ordered_index = ordered_index_array(batch, path, index)?;
 
         for row in 0..batch.num_rows() {
             let identity = entity_identity_at(&entities, row, path)?;
             if let Some(value) = ordered_index.value(row, path, index)? {
-                match by_identity.entry(identity) {
+                match self.by_identity.entry(identity) {
                     Entry::Occupied(mut entry) => {
                         let (index_interval_id, inserted) =
                             map_and_insert_index_interval_id(entry.get_mut(), path, index, value)?;
@@ -254,18 +251,39 @@ pub(crate) async fn compute_entity_coverage_from_stream(
                     }
                 }
             } else {
-                by_identity.entry(identity).or_default();
+                self.by_identity.entry(identity).or_default();
             }
         }
+        Ok(())
+    }
 
+    pub(crate) fn finish(self) -> EntityCoverage {
+        let mut coverage = EntityCoverage::empty();
+        for (identity, bitmap) in self.by_identity {
+            coverage.union_coverage(identity, Coverage::from_treemap(bitmap));
+        }
+        coverage
+    }
+}
+
+pub(crate) async fn compute_entity_coverage_from_stream(
+    mut reader: impl Stream<
+        Item = Result<arrow::record_batch::RecordBatch, parquet::errors::ParquetError>,
+    > + Unpin,
+    path: &str,
+    index: &IndexSpec,
+) -> Result<EntityCoverage, SegmentCoverageError> {
+    let mut coverage = EntityCoverageAccumulator::default();
+    while let Some(batch) = reader.next().await {
+        let batch = batch.map_err(|source| SegmentCoverageError::ParquetRead {
+            path: path.to_string(),
+            source,
+            backtrace: Backtrace::capture(),
+        })?;
+        coverage.add_batch(&batch, path, index)?;
         tokio::task::yield_now().await;
     }
-
-    let mut coverage = EntityCoverage::empty();
-    for (identity, bitmap) in by_identity {
-        coverage.union_coverage(identity, Coverage::from_treemap(bitmap));
-    }
-    Ok(coverage)
+    Ok(coverage.finish())
 }
 
 /// Compute exact row-aligned entity coverage from one Parquet segment.

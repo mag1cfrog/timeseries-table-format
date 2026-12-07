@@ -1,32 +1,26 @@
 //! Entity-layout optimization for time-series tables.
 
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-};
+use std::collections::{HashMap, HashSet};
 
 use snafu::{Backtrace, ResultExt, Snafu};
 
 use crate::{
     batch_schema::MissingColumnPolicy,
-    coverage::{
-        EntityCoverage,
-        io::{CoverageSidecarError, read_entity_coverage_sidecar},
-    },
+    coverage::{EntityCoverage, io::CoverageSidecarError},
     formats::parquet::{
-        EntityRewriteError, SplitFileGuards, StagedEntityRewrite, cleanup_split_files,
-        rewrite_masked_segment, rewrite_mixed_parquet_segment,
+        ENTITY_REWRITE_TARGET_BYTES, EntityRewriteError, RewriteFileGuards, cleanup_rewrite_files,
+        prepare_entity_source, rewrite_masked_segment, stage_entity_rewrite,
     },
     metadata::{
         index::IndexValueError, protocol::TableProtocolError,
         schema_compat::SchemaCompatibilityError, segments::SegmentEntityLayout,
     },
-    storage::{StorageError, ensure_canonical_relative_storage_path},
+    storage::StorageError,
     table::{
         TableError, TimeSeriesTable,
         compaction::{
-            CompactError, plan_compaction_with_split_outputs,
-            staging::{CompactionFiles, stage_plan_with_split_outputs},
+            CompactError, plan_compaction_for_segments,
+            staging::{CompactionFiles, stage_plan},
         },
     },
     transaction_log::{CommitError, LogAction, SegmentMeta, TableState},
@@ -72,7 +66,7 @@ pub enum OptimizeError {
         source: Box<EntityRewriteError>,
     },
 
-    /// Compaction of live or newly split single-entity files failed.
+    /// Compaction of live single-entity files failed.
     #[snafu(context(false), display("Optimization compaction failed: {source}"))]
     Compaction {
         /// Complete compaction failure.
@@ -191,7 +185,7 @@ pub struct OptimizeReport {
     pub rows_read: u64,
     /// Logical rows in the committed replacement segments.
     pub rows_written: u64,
-    /// Whether neither splitting nor compaction required a replacement.
+    /// Whether optimization required no replacements.
     pub no_op: bool,
 }
 
@@ -239,6 +233,47 @@ fn add(field: &'static str, total: &mut u64, value: u64) -> Result<(), OptimizeE
     Ok(())
 }
 
+fn select_single_companions<'a, 'b>(
+    segments: impl IntoIterator<Item = &'a SegmentMeta>,
+    mixed_sources: impl IntoIterator<Item = (u64, u64, &'b EntityCoverage)>,
+    target_bytes: u64,
+) -> Vec<&'a SegmentMeta> {
+    let mut remaining = HashMap::new();
+    for (rows, bytes, coverage) in mixed_sources {
+        let rows = u128::from(rows);
+        // The coverage counts indexed rows. Any unindexed rows may belong to this identity.
+        let null_rows = rows.saturating_sub(coverage.cardinality());
+        for (identity, intervals) in coverage.iter() {
+            let entity_rows = (u128::from(intervals.cardinality()) + null_rows).min(rows);
+            let bytes = (u128::from(bytes) * entity_rows).div_ceil(rows.max(1)) as u64;
+            let budget = remaining.entry(identity).or_insert(target_bytes);
+            *budget = budget.saturating_sub(bytes);
+        }
+    }
+    segments
+        .into_iter()
+        .filter(|source| {
+            let (SegmentEntityLayout::Single(key), Some(bytes)) =
+                (&source.entity_layout, source.file_size)
+            else {
+                return false;
+            };
+            if bytes >= target_bytes {
+                return false;
+            }
+            let Some(budget) = remaining.get_mut(key) else {
+                return false;
+            };
+            let Some(after) = budget.checked_sub(bytes) else {
+                return false;
+            };
+            *budget = after;
+            true
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn invalid_plan(reason: impl Into<String>) -> OptimizeError {
     OptimizeError::InvalidStagedPlan {
         reason: reason.into(),
@@ -246,158 +281,13 @@ fn invalid_plan(reason: impl Into<String>) -> OptimizeError {
     }
 }
 
-async fn validate_staged_splits(
-    table: &TimeSeriesTable,
-    candidates: &[SegmentMeta],
-    staged: &[StagedEntityRewrite],
-) -> Result<(), OptimizeError> {
-    if candidates.len() != staged.len() {
-        return Err(invalid_plan(format!(
-            "staged {} rewrites for {} candidates",
-            staged.len(),
-            candidates.len()
-        )));
-    }
-
-    let mut candidate_paths = HashSet::new();
-    let mut object_paths = HashSet::new();
-    let mut live_object_paths = HashSet::new();
-    for segment in table.state.segments.values() {
-        live_object_paths.insert(segment.path.as_str());
-        if let Some(vector) = &segment.deletion_vector {
-            live_object_paths.insert(vector.path.as_str());
-        }
-        if let Some(path) = segment.coverage_path.as_deref() {
-            live_object_paths.insert(path);
-        }
-    }
-    if let Some(coverage) = &table.state.table_coverage {
-        live_object_paths.insert(coverage.coverage_path.as_str());
-    }
-    let mut source_coverage = EntityCoverage::empty();
-    let mut replacement_coverage = EntityCoverage::empty();
-    let mut source_rows = 0u64;
-    let mut replacement_rows = 0u64;
-
-    for (candidate, rewrite) in candidates.iter().zip(staged) {
-        if rewrite.source_path != candidate.path {
-            return Err(invalid_plan(format!(
-                "candidate {} is not represented exactly once by its staged rewrite",
-                candidate.path
-            )));
-        }
-        if !candidate_paths.insert(&candidate.path) {
-            return Err(invalid_plan(format!(
-                "candidate path {} appears more than once",
-                candidate.path
-            )));
-        }
-        if table.state.segments.get(&candidate.path) != Some(candidate) {
-            return Err(invalid_plan(format!(
-                "candidate {} is not live in the starting snapshot",
-                candidate.path
-            )));
-        }
-        add("rows_read", &mut source_rows, candidate.row_count)?;
-
-        let source_coverage_path = candidate.coverage_path.as_deref().ok_or_else(|| {
-            invalid_plan(format!(
-                "candidate {} has no coverage sidecar",
-                candidate.path
-            ))
-        })?;
-        let candidate_coverage =
-            read_entity_coverage_sidecar(table.location(), Path::new(source_coverage_path))
-                .await
-                .map_err(OptimizeError::from)?;
-        let mut candidate_replacement_coverage = EntityCoverage::empty();
-        let mut candidate_rows = 0u64;
-
-        for replacement in &rewrite.replacements {
-            let coverage_path = replacement.meta.coverage_path.as_deref().ok_or_else(|| {
-                invalid_plan(format!(
-                    "replacement {} has no coverage sidecar",
-                    replacement.meta.path
-                ))
-            })?;
-            for (path, description) in [
-                (replacement.meta.path.as_str(), "replacement data"),
-                (coverage_path, "replacement coverage"),
-            ] {
-                ensure_canonical_relative_storage_path(path).map_err(|source| {
-                    OptimizeError::InvalidStagedPath {
-                        description,
-                        path: path.to_string(),
-                        source: Box::new(source),
-                    }
-                })?;
-                if !object_paths.insert(path) {
-                    return Err(invalid_plan(format!(
-                        "staged object path {path} appears more than once"
-                    )));
-                }
-                if live_object_paths.contains(path) {
-                    return Err(invalid_plan(format!(
-                        "staged object path {path} conflicts with a live table object"
-                    )));
-                }
-            }
-            if replacement.meta.entity_layout
-                != SegmentEntityLayout::Single(replacement.identity.clone())
-                || replacement.coverage.identity_count() != 1
-                || replacement.coverage.get(&replacement.identity).is_none()
-            {
-                return Err(invalid_plan(format!(
-                    "replacement {} is not truthful Single metadata",
-                    replacement.meta.path
-                )));
-            }
-            add(
-                "rows_written",
-                &mut candidate_rows,
-                replacement.meta.row_count,
-            )?;
-            candidate_replacement_coverage.union_inplace(&replacement.coverage);
-        }
-
-        if candidate_rows != candidate.row_count {
-            return Err(invalid_plan(format!(
-                "replacement rows {candidate_rows} do not equal source rows {} for {}",
-                candidate.row_count, candidate.path
-            )));
-        }
-        if candidate_replacement_coverage != candidate_coverage {
-            return Err(invalid_plan(format!(
-                "replacement coverage does not equal source coverage for {}",
-                candidate.path
-            )));
-        }
-        add("rows_written", &mut replacement_rows, candidate_rows)?;
-        source_coverage.union_inplace(&candidate_coverage);
-        replacement_coverage.union_inplace(&candidate_replacement_coverage);
-    }
-
-    if source_rows != replacement_rows {
-        return Err(invalid_plan(format!(
-            "replacement rows {replacement_rows} do not equal source rows {source_rows}"
-        )));
-    }
-    if source_coverage != replacement_coverage {
-        return Err(invalid_plan(
-            "replacement coverage does not reconstruct selected source coverage",
-        ));
-    }
-
-    Ok(())
-}
-
 fn rollback_optimization(
-    split_files: &mut SplitFileGuards,
+    rewrite_files: &mut RewriteFileGuards,
     compaction_files: &mut CompactionFiles,
     source: OptimizeError,
 ) -> OptimizeError {
     let mut cleanup_errors = compaction_files.cleanup();
-    cleanup_errors.extend(cleanup_split_files(split_files));
+    cleanup_errors.extend(cleanup_rewrite_files(rewrite_files));
     if cleanup_errors.is_empty() {
         source
     } else {
@@ -412,58 +302,84 @@ impl TimeSeriesTable {
     async fn stage_optimization_compaction(
         &self,
         removed: &mut Vec<SegmentMeta>,
-        splits: &[StagedEntityRewrite],
-        split_files: &mut SplitFileGuards,
         compaction_files: &mut CompactionFiles,
     ) -> Result<Vec<SegmentMeta>, OptimizeError> {
-        let mut split_by_path: HashMap<_, _> = splits
+        let rewritten: HashSet<_> = removed
             .iter()
-            .flat_map(|split| &split.replacements)
-            .map(|r| (r.meta.path.as_str(), &r.meta))
+            .map(|segment| segment.path.as_str())
             .collect();
-        let plan =
-            plan_compaction_with_split_outputs(&self.state, split_by_path.values().copied(), None)?;
-        let staged = stage_plan_with_split_outputs(self, &plan, &split_by_path)
-            .await
-            .map_err(|error| match error {
-                CompactError::Commit { source } => OptimizeError::from(source),
-                other => OptimizeError::from(other),
-            })?;
+        let plan = plan_compaction_for_segments(
+            self.state
+                .segments
+                .values()
+                .filter(|source| !rewritten.contains(source.path.as_str())),
+            None,
+        )?;
+        let staged = stage_plan(self, &plan).await.map_err(|error| match error {
+            CompactError::Commit { source } => OptimizeError::from(source),
+            other => OptimizeError::from(other),
+        })?;
         *compaction_files = staged.files;
-        let mut compacted = Vec::new();
+        let mut added = Vec::with_capacity(staged.groups.len());
         for group in staged.groups {
-            for &input in group.inputs {
-                if split_by_path.remove(input.path.as_str()).is_none() {
-                    removed.push(input.clone());
-                }
-            }
-            compacted.push(group.output);
+            removed.extend(group.inputs.iter().map(|&source| source.clone()));
+            added.push(group.output);
         }
-
-        let mut added = Vec::new();
-        let mut consumed = HashSet::new();
-        for rewrite in splits {
-            for replacement in &rewrite.replacements {
-                let split = &replacement.meta;
-                if split_by_path.contains_key(split.path.as_str()) {
-                    added.push(split.clone());
-                } else {
-                    consumed.insert(split.path.as_str());
-                    consumed.extend(split.coverage_path.as_deref());
-                }
-            }
-        }
-        for (path, guard) in split_files {
-            if consumed.contains(path.as_str()) {
-                guard.remove_staged_file().map_err(CompactError::from)?;
-            }
-        }
-        added.extend(compacted);
         Ok(added)
     }
 
-    /// Remove masked rows, split mixed segments by entity, and compact single-entity
-    /// files with a 1 GiB target. Publish the replacements in one expected-version commit.
+    async fn stage_optimized_entities(
+        &self,
+        removed: &mut Vec<SegmentMeta>,
+        rewrite_files: &mut RewriteFileGuards,
+    ) -> Result<Vec<SegmentMeta>, OptimizeError> {
+        if removed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let schema = crate::metadata::schema_compat::require_table_schema(&self.state.table_meta)?;
+        let policy = MissingColumnPolicy::from_table_requirements(&self.state.table_meta);
+        let mut prepared = Vec::new();
+        for source in &*removed {
+            prepared.push(
+                prepare_entity_source(self.location(), schema, &self.index, source, policy, true)
+                    .await?,
+            );
+        }
+
+        let singles = select_single_companions(
+            self.state.segments_sorted_by_index()?,
+            prepared
+                .iter()
+                .map(|source| (source.source.row_count, source.file_size, &source.coverage)),
+            ENTITY_REWRITE_TARGET_BYTES as u64,
+        );
+        for source in &singles {
+            prepared.push(
+                prepare_entity_source(self.location(), schema, &self.index, source, policy, true)
+                    .await
+                    .map_err(CompactError::from)?,
+            );
+        }
+
+        let staged = stage_entity_rewrite(
+            self.location(),
+            schema,
+            &self.index,
+            &prepared,
+            rewrite_files,
+        )
+        .await?;
+        drop(prepared);
+        removed.extend(singles.into_iter().cloned());
+        Ok(staged
+            .replacements
+            .into_iter()
+            .map(|replacement| replacement.meta)
+            .collect())
+    }
+
+    /// Remove masked rows and rewrite mixed and small single-entity segments
+    /// as single-entity files with a 1 GiB target. Publish the replacements in one expected-version commit.
     ///
     /// Optimization preserves logical rows, schema, and per-entity coverage,
     /// but may change physical row order.
@@ -490,7 +406,7 @@ impl TimeSeriesTable {
         )
     )]
     pub async fn optimize(&mut self) -> Result<OptimizeReport, TableError> {
-        let mut split_files = Vec::new();
+        let mut rewrite_files = Vec::new();
         let mut compaction_files = CompactionFiles::default();
         let result: Result<OptimizeReport, OptimizeError> = async {
             self.ensure_write_compatible()
@@ -517,7 +433,6 @@ impl TimeSeriesTable {
             let (mut removed, mut masked): (Vec<_>, Vec<_>) = candidates
                 .into_iter()
                 .partition(|source| source.entity_layout == SegmentEntityLayout::Mixed);
-            let mut splits = Vec::with_capacity(removed.len());
             if candidate_count != 0 {
                 starting_version
                     .checked_add(1)
@@ -525,36 +440,17 @@ impl TimeSeriesTable {
                         field: "committed_version",
                         backtrace: Backtrace::capture(),
                     })?;
-                let schema =
-                    crate::metadata::schema_compat::require_table_schema(&self.state.table_meta)?;
-                for source in &removed {
-                    let (rewrite, files) = rewrite_mixed_parquet_segment(
-                        self.location(),
-                        schema,
-                        &self.index,
-                        source,
-                        crate::batch_schema::MissingColumnPolicy::from_table_requirements(
-                            &self.state.table_meta,
-                        ),
-                    )
-                    .await?;
-                    split_files.extend(files);
-                    splits.push(rewrite);
-                }
-                validate_staged_splits(self, &removed, &splits).await?;
             }
 
-            let mut added = if self.index.entity_columns.is_empty() {
-                Vec::new()
-            } else {
-                self.stage_optimization_compaction(
-                    &mut removed,
-                    &splits,
-                    &mut split_files,
-                    &mut compaction_files,
-                )
-                .await?
-            };
+            let mut added = self
+                .stage_optimized_entities(&mut removed, &mut rewrite_files)
+                .await?;
+            if !self.index.entity_columns.is_empty() {
+                added.extend(
+                    self.stage_optimization_compaction(&mut removed, &mut compaction_files)
+                        .await?,
+                );
+            }
             // Compaction already materialized any masked inputs it consumed.
             let compacted_paths: HashSet<_> = removed.iter().map(|s| s.path.as_str()).collect();
             masked.retain(|source| !compacted_paths.contains(source.path.as_str()));
@@ -571,7 +467,7 @@ impl TimeSeriesTable {
                     &mut files,
                 )
                 .await;
-                split_files.extend(files);
+                rewrite_files.extend(files);
                 added.push(
                     replacement.map_err(|source| OptimizeError::MaskedSegmentRewrite {
                         source: Box::new(source),
@@ -629,7 +525,7 @@ impl TimeSeriesTable {
                     actions,
                     Default::default(),
                     || {
-                        for (_, guard) in &mut split_files {
+                        for (_, guard) in &mut rewrite_files {
                             guard.disarm();
                         }
                         compaction_files.preserve();
@@ -661,13 +557,18 @@ impl TimeSeriesTable {
                     {
                         self.expired_rewrite_conflict(source.as_ref()).await
                     }
+                    OptimizeError::Compaction { source }
+                        if matches!(source.as_ref(), CompactError::EntitySource { .. }) =>
+                    {
+                        self.expired_rewrite_conflict(source.as_ref()).await
+                    }
                     OptimizeError::CoverageSidecar { source } => {
                         self.expired_rewrite_conflict(source.as_ref()).await
                     }
                     _ => None,
                 };
                 Err(rollback_optimization(
-                    &mut split_files,
+                    &mut rewrite_files,
                     &mut compaction_files,
                     conflict.map(OptimizeError::from).unwrap_or(error),
                 ))
@@ -781,6 +682,49 @@ mod tests {
         SegmentEntityLayout::Single(
             EntityIdentity::try_new(vec!["A".into()]).expect("valid identity"),
         )
+    }
+
+    #[test]
+    fn mixed_rewrite_does_not_pull_unbounded_single_history_into_one_job() {
+        let SegmentEntityLayout::Single(identity) = single_identity() else {
+            unreachable!();
+        };
+        let mut coverage = EntityCoverage::empty();
+        coverage.union_coverage(identity, crate::coverage::Coverage::empty());
+        let singles: Vec<_> = (1..=10)
+            .map(|minute| {
+                let mut source = segment(&format!("history-{minute}"), single_identity(), minute);
+                source.file_size = Some(80);
+                source
+            })
+            .collect();
+
+        assert_eq!(
+            select_single_companions(&singles, [(1, 10, &coverage)], 100),
+            [&singles[0]]
+        );
+    }
+
+    #[test]
+    fn a_small_entity_can_merge_with_history_from_a_large_mixed_source() {
+        let SegmentEntityLayout::Single(a) = single_identity() else {
+            unreachable!();
+        };
+        let b = EntityIdentity::try_new(vec!["B".into()]).unwrap();
+        let mut coverage = EntityCoverage::empty();
+        coverage.union_coverage(a, [0].into_iter().collect());
+        coverage.union_coverage(b.clone(), (0..3_999).collect());
+        let mut a_history = segment("a-history", single_identity(), 1);
+        a_history.file_size = Some(1_079);
+        let mut b_history = segment("b-history", SegmentEntityLayout::Single(b), 2);
+        b_history.file_size = Some(1_079);
+        let singles = [a_history, b_history];
+
+        assert_eq!(
+            select_single_companions(&singles, [(4_000, 43_077, &coverage)], 4_000),
+            [&singles[0]]
+        );
+        assert!(select_single_companions(&singles, [(5_000, 43_077, &coverage)], 4_000).is_empty());
     }
 
     fn files_below(root: &Path) -> std::io::Result<BTreeSet<PathBuf>> {
@@ -919,8 +863,8 @@ mod tests {
     #[test]
     fn invalid_staged_path_preserves_storage_source_and_backtrace() {
         let path = "../outside.parquet";
-        let source =
-            ensure_canonical_relative_storage_path(path).expect_err("parent traversal must fail");
+        let source = crate::storage::ensure_canonical_relative_storage_path(path)
+            .expect_err("parent traversal must fail");
         let error = OptimizeError::InvalidStagedPath {
             description: "replacement data",
             path: path.to_string(),
@@ -1175,6 +1119,9 @@ mod tests {
 
     #[tokio::test]
     async fn optimize_atomically_replaces_one_mixed_source() -> Result<(), TableError> {
+        use arrow::array::TimestampMillisecondArray;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
         let temp = TempDir::new().expect("temp directory");
         let location = TableLocation::local(temp.path());
         let mut table = TimeSeriesTable::create(
@@ -1186,9 +1133,9 @@ mod tests {
         write_arrow_parquet_with_unit(
             &temp.path().join(fixture_path),
             TimeUnit::Millisecond,
-            &[Some(1_000), Some(2_000), Some(61_000), Some(62_000)],
+            &[Some(61_000), Some(62_000), Some(1_000), Some(2_000)],
             &["A", "B", "A", "B"],
-            &[10.0, 20.0, 11.0, 21.0],
+            &[11.0, 21.0, 10.0, 20.0],
         )
         .expect("write mixed source");
         append_parquet_fixture(&mut table, fixture_path).await?;
@@ -1305,6 +1252,27 @@ mod tests {
                 .values()
                 .all(|segment| matches!(segment.entity_layout, SegmentEntityLayout::Single(_)))
         );
+        for segment in table.state().segments.values() {
+            let file = std::fs::File::open(temp.path().join(&segment.path)).unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+                .unwrap()
+                .build()
+                .unwrap();
+            let timestamps: Vec<_> = reader
+                .flat_map(|batch| {
+                    batch
+                        .unwrap()
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<TimestampMillisecondArray>()
+                        .unwrap()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            assert_eq!(timestamps.len(), 2);
+            assert!(timestamps.is_sorted());
+        }
         assert_eq!(table.state().table_coverage, table_coverage);
         assert_eq!(
             std::fs::read(temp.path().join(&source_path)).expect("source remains"),
@@ -1374,7 +1342,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn later_staging_failure_cleans_every_earlier_rewrite() -> Result<(), TableError> {
+    async fn missing_mixed_source_leaves_the_snapshot_and_objects_unchanged()
+    -> Result<(), TableError> {
         let temp = TempDir::new().expect("temp directory");
         let mut table = TimeSeriesTable::create(
             TableLocation::local(temp.path()),
@@ -1542,6 +1511,179 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn optimize_merges_a_live_single_segment_with_only_null_indexes() -> TestResult {
+        use arrow::array::TimestampMillisecondArray;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let temp = TempDir::new()?;
+        let root = temp.path();
+        let mut table = TimeSeriesTable::create(
+            TableLocation::local(root),
+            make_table_meta_with_unit(LogicalTimestampUnit::Millis),
+        )
+        .await?;
+        let mixed_path =
+            append_mixed_source(&mut table, root, "data/next.parquet", 120_000).await?;
+        let null_path = "data/null-index.parquet";
+        write_arrow_parquet_with_unit(
+            &root.join(null_path),
+            TimeUnit::Millisecond,
+            &[None],
+            &["A"],
+            &[1.0],
+        )?;
+        // A rotated rewrite shard can contain null indexes only, with inherited bounds.
+        let (mut null_segment, _) = crate::formats::parquet::segment_meta::inspect_segment(
+            table.location(),
+            Path::new(null_path),
+            table.index_spec(),
+            Some(&table.state().segments[&mixed_path]),
+        )
+        .await?;
+        let coverage = crate::formats::parquet::compute_segment_entity_coverage(
+            table.location(),
+            Path::new(null_path),
+            table.index_spec(),
+        )
+        .await?;
+        let sidecar = "_coverage/segments/null-index.roar";
+        crate::coverage::io::write_coverage_sidecar_new_bytes(
+            table.location(),
+            Path::new(sidecar),
+            &crate::coverage::serde::entity_coverage_to_bytes(&coverage)?,
+        )
+        .await?;
+        null_segment.coverage_path = Some(sidecar.to_owned());
+        null_segment.entity_layout = single_identity();
+        table
+            .log
+            .commit_with_expected_version(
+                table.state().version,
+                vec![LogAction::AddSegment(null_segment)],
+            )
+            .await?;
+        table.refresh().await?;
+
+        let report = table.optimize().await?;
+        assert_eq!((report.rows_read, report.rows_written), (5, 5));
+        assert_eq!(report.replacement_segments_written, 2);
+
+        let source = table
+            .state()
+            .segments
+            .values()
+            .find(|segment| segment.entity_layout == single_identity())
+            .unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(
+            root.join(&source.path),
+        )?)?
+        .build()?;
+        let mut timestamps = Vec::new();
+        for batch in reader {
+            let batch = batch?;
+            let time = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .unwrap();
+            timestamps.extend(time.iter());
+        }
+        assert_eq!(timestamps, [None, Some(121_000), Some(181_000)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn optimize_writes_only_final_files_for_interleaved_sources() -> TestResult {
+        use arrow::array::TimestampMillisecondArray;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let temp = TempDir::new()?;
+        let root = temp.path();
+        let mut table = TimeSeriesTable::create(
+            TableLocation::local(root),
+            make_table_meta_with_unit(LogicalTimestampUnit::Millis),
+        )
+        .await?;
+        for (name, start) in [
+            ("data/early.parquet", 0),
+            ("data/overlapping.parquet", 60_000),
+        ] {
+            write_arrow_parquet_with_unit(
+                &root.join(name),
+                TimeUnit::Millisecond,
+                &[
+                    Some(start),
+                    Some(start + 1_000),
+                    Some(start + 120_000),
+                    Some(start + 121_000),
+                ],
+                &["A", "B", "A", "B"],
+                &[1.0, 2.0, 3.0, 4.0],
+            )?;
+            append_parquet_fixture(&mut table, name).await?;
+        }
+        append_single_a(&mut table, root).await?;
+        for source in table.state.segments.values_mut() {
+            if source.entity_layout == SegmentEntityLayout::Mixed {
+                source.file_size = None;
+            }
+        }
+
+        let mut pause =
+            crate::storage::pause_write_new_after_create(root.join(SEGMENT_COVERAGE_DIR));
+        let mut optimization = Box::pin(table.optimize());
+        tokio::select! {
+            () = pause.wait_until_paused() => {},
+            result = &mut optimization => panic!("finished before staging pause: {result:?}"),
+        }
+        assert_eq!(
+            files_below(&root.join(layout::ENTITY_REWRITE_DATA_DIR))?.len(),
+            2
+        );
+        pause.release();
+        let report = optimization.await?;
+        assert_eq!(
+            (
+                report.source_segments_replaced,
+                report.replacement_segments_written
+            ),
+            (3, 2)
+        );
+
+        let source = table
+            .state()
+            .segments
+            .values()
+            .find(|s| s.entity_layout == single_identity())
+            .unwrap();
+        let builder = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(
+            root.join(&source.path),
+        )?)?;
+        assert!(builder.metadata().row_groups().iter().all(|group| {
+            group
+                .columns()
+                .iter()
+                .all(|column| matches!(column.compression(), parquet::basic::Compression::ZSTD(_)))
+        }));
+        let reader = builder.build()?;
+        let timestamps = reader
+            .map(|batch| {
+                let batch = batch?;
+                Ok(batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .unwrap()
+                    .values()
+                    .to_vec())
+            })
+            .collect::<Result<Vec<_>, parquet::errors::ParquetError>>()?;
+        assert_eq!(timestamps.concat(), [0, 60_000, 120_000, 180_000, 240_000]);
+        assert!(table.optimize().await?.no_op);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ambiguous_commit_retains_staged_objects_and_preserves_state() -> Result<(), TableError>
     {
         let temp = TempDir::new().expect("temp directory");
@@ -1601,7 +1743,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_optimize_removes_unpublished_split_files() -> Result<(), TableError> {
+    async fn cancelling_optimize_removes_unpublished_rewrite_files() -> Result<(), TableError> {
         for during_split in [true, false] {
             let temp = TempDir::new().expect("temp directory");
             let root = temp.path();
@@ -1710,7 +1852,7 @@ mod tests {
             "data/_staged/entity-rewrite/first.parquet".to_string(),
             format!("{SEGMENT_COVERAGE_DIR}/second.roar"),
         ];
-        let mut split_files = Vec::new();
+        let mut rewrite_files = Vec::new();
         for path in &paths {
             let absolute = temp.path().join(path);
             std::fs::create_dir_all(absolute.parent().expect("object parent"))
@@ -1722,12 +1864,12 @@ mod tests {
             )
             .unwrap();
             guard.arm();
-            split_files.push((path.clone(), guard));
+            rewrite_files.push((path.clone(), guard));
             crate::storage::inject_cleanup_failure(absolute);
         }
 
         let error = rollback_optimization(
-            &mut split_files,
+            &mut rewrite_files,
             &mut CompactionFiles::default(),
             invalid_plan("primary failure"),
         );
@@ -1913,9 +2055,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compaction_failure_after_split_rolls_back_the_whole_optimization()
-    -> Result<(), TableError> {
-        let temp = TempDir::new().expect("temp directory");
+    async fn compaction_failure_after_entity_rewrite_rolls_back_staged_outputs() -> TestResult {
+        let temp = TempDir::new()?;
         let location = TableLocation::local(temp.path());
         let mut table = TimeSeriesTable::create(
             location.clone(),
@@ -1923,26 +2064,53 @@ mod tests {
         )
         .await?;
         append_mixed_source(&mut table, temp.path(), "data/mixed.parquet", 0).await?;
-        append_single_a(&mut table, temp.path()).await?;
+        for (path, time) in [
+            ("data/c-first.parquet", 0),
+            ("data/c-second.parquet", 60_000),
+        ] {
+            write_arrow_parquet_with_unit(
+                &temp.path().join(path),
+                TimeUnit::Millisecond,
+                &[Some(time)],
+                &["C"],
+                &[1.0],
+            )?;
+            append_parquet_fixture(&mut table, path).await?;
+        }
+        let entity_c = SegmentEntityLayout::Single(EntityIdentity::try_new(vec!["C".into()])?);
         let single = table
             .state()
             .segments
             .values()
-            .find(|s| s.entity_layout == single_identity())
+            .find(|s| s.entity_layout == entity_c)
             .unwrap();
-        crate::storage::inject_parquet_read_failure(temp.path().join(&single.path));
+        let failing_path = temp.path().join(&single.path);
         let before = table.state().clone();
-        let files = optimization_objects(temp.path()).unwrap();
+        let files = optimization_objects(temp.path())?;
+
+        let mut pause =
+            crate::storage::pause_write_new_after_create(temp.path().join(SEGMENT_COVERAGE_DIR));
+        let mut optimization = Box::pin(table.optimize());
+        tokio::select! {
+            () = pause.wait_until_paused() => {},
+            result = &mut optimization => panic!("finished before staging outputs: {result:?}"),
+        }
+        assert_eq!(
+            files_below(&temp.path().join(layout::ENTITY_REWRITE_DATA_DIR))?.len(),
+            2
+        );
+        crate::storage::inject_parquet_read_failure(failing_path);
+        pause.release();
 
         assert!(matches!(
-            table.optimize().await,
+            optimization.await,
             Err(TableError::Optimize {
                 source: OptimizeError::Compaction { .. }
             })
         ));
         assert_eq!(table.state(), &before);
         assert_eq!(TimeSeriesTable::open(location).await?.state(), &before);
-        assert_eq!(optimization_objects(temp.path()).unwrap(), files);
+        assert_eq!(optimization_objects(temp.path())?, files);
         let retry = table.optimize().await?;
         assert_eq!(
             (
@@ -1950,7 +2118,7 @@ mod tests {
                 retry.source_segments_replaced,
                 retry.replacement_segments_written
             ),
-            (1, 2, 2)
+            (1, 3, 3)
         );
         Ok(())
     }

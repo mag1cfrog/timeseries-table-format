@@ -65,6 +65,16 @@ pub enum CompactError {
         /// Original Parquet failure.
         source: parquet::errors::ParquetError,
     },
+    /// Preparing a Single segment for a combined entity rewrite failed.
+    #[snafu(context(false), display("Compaction entity source failed: {source}"))]
+    EntitySource {
+        /// Original validation or read failure.
+        #[snafu(
+            source(from(crate::formats::parquet::EntityRewriteError, Box::new)),
+            backtrace
+        )]
+        source: Box<crate::formats::parquet::EntityRewriteError>,
+    },
     /// An Arrow batch could not be processed.
     #[snafu(context(false), display("Compaction batch error: {source}"))]
     Arrow {

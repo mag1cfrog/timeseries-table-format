@@ -39,19 +39,16 @@ pub fn plan_compaction(
     state: &TableState,
     target_file_size_bytes: Option<NonZeroU64>,
 ) -> Result<CompactionPlan<'_>, IndexValueError> {
-    plan_compaction_with_split_outputs(state, [], target_file_size_bytes)
+    plan_compaction_for_segments(state.segments.values(), target_file_size_bytes)
 }
 
-/// Plan over the snapshot plus staged single-entity outputs. The mixed source
-/// files can stay in the snapshot because they never qualify for compaction.
-pub(crate) fn plan_compaction_with_split_outputs<'a>(
-    state: &'a TableState,
-    split_outputs: impl IntoIterator<Item = &'a SegmentMeta>,
+pub(crate) fn plan_compaction_for_segments<'a>(
+    segments: impl IntoIterator<Item = &'a SegmentMeta>,
     target_file_size_bytes: Option<NonZeroU64>,
 ) -> Result<CompactionPlan<'a>, IndexValueError> {
     let target = target_file_size_bytes.map_or(1 << 30, NonZeroU64::get);
     let mut by_entity = BTreeMap::new();
-    let mut segments: Vec<_> = state.segments.values().chain(split_outputs).collect();
+    let mut segments: Vec<_> = segments.into_iter().collect();
     sort_segment_meta_by_index(&mut segments)?;
     for segment in segments {
         let identity = match &segment.entity_layout {

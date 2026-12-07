@@ -282,12 +282,26 @@ pub enum VacuumError {
 enum ArtifactKind {
     Parquet,
     Coverage,
-    UpdateScratch,
+    Scratch,
     Unrecognized,
 }
 
 fn is_canonical_uuid(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|uuid| uuid.hyphenated().to_string() == value)
+}
+
+fn is_rewrite_attempt_file(path: &str, directory: &str) -> bool {
+    let Some((attempt, ordinal)) = path
+        .strip_prefix(directory)
+        .and_then(|path| path.strip_prefix('/'))
+        .and_then(|path| path.split_once('/'))
+    else {
+        return false;
+    };
+    is_canonical_uuid(attempt)
+        && ordinal
+            .parse::<usize>()
+            .is_ok_and(|value| format!("{value:010}") == ordinal)
 }
 
 fn is_managed_parquet_path(path: &str) -> bool {
@@ -302,26 +316,21 @@ fn is_managed_parquet_path(path: &str) -> bool {
         return !id.contains('/') && is_canonical_uuid(id);
     }
 
-    let Some(path) = [
+    [
         storage::layout::ENTITY_REWRITE_DATA_DIR,
         storage::layout::UPDATE_REWRITE_DATA_DIR,
     ]
-    .iter()
-    .find_map(|prefix| path.strip_prefix(prefix))
-    .and_then(|path| path.strip_prefix('/')) else {
-        return false;
-    };
-    let Some((attempt_id, ordinal)) = path.split_once('/') else {
-        return false;
-    };
-    !ordinal.contains('/')
-        && is_canonical_uuid(attempt_id)
-        && ordinal
-            .parse::<usize>()
-            .is_ok_and(|value| format!("{value:010}") == ordinal)
+    .into_iter()
+    .any(|directory| is_rewrite_attempt_file(path, directory))
 }
 
 fn artifact_kind(path: &str) -> ArtifactKind {
+    if path
+        .strip_suffix(".ipc")
+        .is_some_and(|path| is_rewrite_attempt_file(path, storage::layout::ENTITY_REWRITE_DATA_DIR))
+    {
+        return ArtifactKind::Scratch;
+    }
     if let Some((attempt, file)) = path
         .strip_prefix(storage::layout::UPDATE_PREPARE_DIR)
         .and_then(|path| path.strip_prefix('/'))
@@ -333,7 +342,7 @@ fn artifact_kind(path: &str) -> ArtifactKind {
                 .is_ok_and(|value| format!("{value:020}") == ordinal)
         })
     {
-        return ArtifactKind::UpdateScratch;
+        return ArtifactKind::Scratch;
     }
     if is_managed_parquet_path(path) {
         return ArtifactKind::Parquet;
@@ -960,6 +969,23 @@ mod tests {
         assert!(temp.path().join(&recent).exists());
         assert!(temp.path().join(&unknown).exists());
         Ok(())
+    }
+
+    #[test]
+    fn only_reserved_spill_names_are_managed() {
+        let prefix = "data/_staged/entity-rewrite/00000000-0000-0000-0000-000000000001";
+        assert_eq!(
+            artifact_kind(&format!("{prefix}/0000000000.ipc")),
+            ArtifactKind::Scratch
+        );
+        assert_eq!(
+            artifact_kind(&format!("{prefix}/1.ipc")),
+            ArtifactKind::Unrecognized
+        );
+        assert_eq!(
+            artifact_kind("data/0000000000.ipc"),
+            ArtifactKind::Unrecognized
+        );
     }
 
     fn referenced_segment(

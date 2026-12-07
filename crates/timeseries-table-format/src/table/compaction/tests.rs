@@ -120,7 +120,7 @@ fn groups_by_complete_identity_then_index_bounds_then_path() {
 }
 
 #[test]
-fn split_outputs_and_live_files_merge_together_in_index_order_per_entity() {
+fn plans_supplied_segments_in_index_order_per_entity() {
     let mut mixed_1 = segment("mixed-1", 1, 20);
     let mut mixed_2 = segment("mixed-2", 3, 20);
     mixed_1.entity_layout = SegmentEntityLayout::Mixed;
@@ -133,7 +133,7 @@ fn split_outputs_and_live_files_merge_together_in_index_order_per_entity() {
     b2.entity_layout = b1.entity_layout.clone();
     let outputs = [b2, segment("a2", 3, 10), b1, segment("a1", 1, 10)];
 
-    let plan = plan_compaction_with_split_outputs(&state, &outputs, None).unwrap();
+    let plan = plan_compaction_for_segments(state.segments.values().chain(&outputs), None).unwrap();
     assert_eq!(
         plan.iter().map(paths).collect::<Vec<_>>(),
         [vec!["a1", "live-a", "a2"], vec!["b1", "b2"]]
@@ -141,9 +141,9 @@ fn split_outputs_and_live_files_merge_together_in_index_order_per_entity() {
 }
 
 #[test]
-fn no_split_outputs_still_plans_compaction_of_live_files() {
+fn plans_compaction_of_live_files() {
     let state = snapshot([segment("first", 0, 10), segment("second", 1, 10)]);
-    let plan = plan_compaction_with_split_outputs(&state, [], None).unwrap();
+    let plan = plan_compaction(&state, None).unwrap();
     assert_eq!(plan.len(), 1);
     assert_eq!(paths(&plan[0]), ["first", "second"]);
 }

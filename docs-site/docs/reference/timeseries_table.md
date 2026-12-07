@@ -257,13 +257,14 @@ were replaced and written. When `no_op` is true, both versions are equal.
 `TimeSeriesTable.optimize()` returns this immutable report for both rewrites and successful
 no-ops.
 
-Optimization splits mixed files by entity, then compacts single-entity files with a 1 GiB
-target. Both steps publish their final files in one commit. `candidate_source_segments` counts
-mixed or masked files. `source_segments_replaced` includes existing single-entity files used by compaction.
-File and row counts exclude intermediate split outputs. Optimization preserves logical rows,
-schema, and per-entity coverage. Masked files are rewritten with only their visible rows.
-Physical row order may change. Earlier snapshots can read their
-original files until [vacuum expires those snapshots](#vacuum-files-outside-the-retention-window).
+Optimization writes index-sorted replacements for mixed files by entity and may combine
+those rows with existing small files for the same entity. It also compacts other eligible
+single-entity files. Optimize targets 1 GiB per file and publishes all replacements in one
+commit. `candidate_source_segments` counts mixed or masked files.
+`source_segments_replaced` also counts any existing single-entity files merged in the operation.
+Optimization preserves logical rows, schema, and per-entity coverage. Masked files are
+rewritten with only their visible rows. Physical row order may change. Earlier snapshots can
+read their original files until [vacuum expires those snapshots](#vacuum-files-outside-the-retention-window).
 
 ::: timeseries_table_format.OptimizeReport
     options:
@@ -273,8 +274,8 @@ original files until [vacuum expires those snapshots](#vacuum-files-outside-the-
 ## Vacuum files outside the retention window
 
 `TimeSeriesTable.vacuum(older_than=None, *, apply=False)` previews snapshot expiration and
-cleanup of old segments, coverage files, and temporary row-update files. This includes
-segments replaced by compaction or row updates and files left by interrupted writes.
+cleanup of old segments, coverage files, and scratch files from row updates and optimization.
+This includes segments replaced by compaction or row updates and files left by interrupted writes.
 Vacuum always keeps the latest snapshot. For a commit
 prepared or published at or after the cutoff, it also keeps the preceding snapshot and all later snapshots.
 A replaced Parquet file or coverage sidecar can appear as `removable` once its last snapshot
