@@ -26,7 +26,11 @@ const SUPPORTED_READER_FEATURES: &[&str] = &[
     SORTED_ENTITY_SEGMENTS_FEATURE,
     SUBSECOND_TIME_GRANULARITY_FEATURE,
 ];
-const SUPPORTED_WRITER_FEATURES: &[&str] = &[SCHEMA_METADATA_FEATURE, DELETION_VECTORS_FEATURE];
+const SUPPORTED_WRITER_FEATURES: &[&str] = &[
+    SCHEMA_METADATA_FEATURE,
+    DELETION_VECTORS_FEATURE,
+    SORTED_ENTITY_SEGMENTS_FEATURE,
+];
 
 #[cfg(test)]
 tokio::task_local! {
@@ -186,6 +190,13 @@ impl TableMeta {
             && self
                 .required_writer_features
                 .contains(SORTED_ENTITY_SEGMENTS_FEATURE)
+    }
+
+    pub(crate) fn enable_sorted_entity_segments(&mut self) {
+        self.required_reader_features
+            .insert(SORTED_ENTITY_SEGMENTS_FEATURE.into());
+        self.required_writer_features
+            .insert(SORTED_ENTITY_SEGMENTS_FEATURE.into());
     }
 
     pub(crate) fn ensure_read_compatible(&self) -> Result<(), TableProtocolError> {

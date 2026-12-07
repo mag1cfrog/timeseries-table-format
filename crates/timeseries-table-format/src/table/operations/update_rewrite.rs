@@ -702,18 +702,7 @@ async fn verify_replacement_keys_and_coverage(
         (bytes, id)
     } else {
         let coverage = compute_entity_coverage_from_stream(stream, &source.path, index).await?;
-        let layout_matches = match &source.entity_layout {
-            SegmentEntityLayout::Single(identity) => {
-                coverage.identity_count() == 1
-                    && coverage
-                        .iter()
-                        .next()
-                        .is_some_and(|(found, _)| found == identity)
-            }
-            SegmentEntityLayout::Mixed => coverage.identity_count() > 1,
-            _ => false,
-        };
-        if !layout_matches
+        if !source.entity_layout.matches_entity_coverage(&coverage)
             || coverage != read_entity_coverage_sidecar(location, Path::new(sidecar)).await?
         {
             return Err(invalid(

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use snafu::{Backtrace, prelude::*};
 
 use crate::{
-    coverage::EntityIdentity,
+    coverage::{EntityCoverage, EntityIdentity},
     metadata::{
         index::{IndexKind, IndexValue, IndexValueError},
         logical_schema::{ArrowToLogicalSchemaError, LogicalSchemaValidationError},
@@ -47,10 +47,36 @@ pub enum SegmentEntityLayout {
     /// Rows from multiple entities sorted by complete identity and then by ordered index.
     Sorted {
         /// Inclusive lower bound in the configured entity-column order.
-        entity_min: EntityIdentity,
+        entity_min: Box<EntityIdentity>,
         /// Inclusive upper bound in the configured entity-column order.
-        entity_max: EntityIdentity,
+        entity_max: Box<EntityIdentity>,
     },
+}
+
+impl SegmentEntityLayout {
+    pub(crate) fn matches_entity_coverage(&self, coverage: &EntityCoverage) -> bool {
+        match self {
+            Self::NotApplicable => false,
+            Self::Single(identity) => {
+                coverage.identity_count() == 1 && coverage.get(identity).is_some()
+            }
+            Self::Mixed => coverage.identity_count() >= 2,
+            Self::Sorted {
+                entity_min,
+                entity_max,
+            } => {
+                coverage.identity_count() >= 2
+                    && coverage
+                        .iter()
+                        .next()
+                        .is_some_and(|(first, _)| entity_min.as_ref() <= first)
+                    && coverage
+                        .iter()
+                        .next_back()
+                        .is_some_and(|(last, _)| last <= entity_max.as_ref())
+            }
+        }
+    }
 }
 
 /// Metadata about a single physical segment.
@@ -366,8 +392,12 @@ mod tests {
             (SegmentEntityLayout::Mixed, "\"Mixed\""),
             (
                 SegmentEntityLayout::Sorted {
-                    entity_min: EntityIdentity::try_new(vec!["us".into(), 1i32.into()]).unwrap(),
-                    entity_max: EntityIdentity::try_new(vec!["us".into(), 2i32.into()]).unwrap(),
+                    entity_min: Box::new(
+                        EntityIdentity::try_new(vec!["us".into(), 1i32.into()]).unwrap(),
+                    ),
+                    entity_max: Box::new(
+                        EntityIdentity::try_new(vec!["us".into(), 2i32.into()]).unwrap(),
+                    ),
                 },
                 r#"{"Sorted":{"entity_min":[{"type":"utf8","value":"us"},{"type":"int32","value":1}],"entity_max":[{"type":"utf8","value":"us"},{"type":"int32","value":2}]}}"#,
             ),

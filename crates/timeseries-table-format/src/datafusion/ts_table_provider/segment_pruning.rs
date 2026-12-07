@@ -498,8 +498,8 @@ mod tests {
         };
         let mut sorted = segment("sorted.parquet", IndexValue::Int64(3), IndexValue::Int64(3));
         sorted.entity_layout = SegmentEntityLayout::Sorted {
-            entity_min: entity_min.clone(),
-            entity_max: entity_max.clone(),
+            entity_min: Box::new(entity_min.clone()),
+            entity_max: Box::new(entity_max.clone()),
         };
         let segments = vec![&matching, &conflicting, &mixed, &sorted];
         let cases = [

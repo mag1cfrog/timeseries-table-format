@@ -159,8 +159,8 @@ fn decode_layout(layouts: &LargeBinaryArray, row: usize) -> Result<SegmentEntity
     let layout = if let Some(bounds) = bytes.strip_prefix(&SORTED_LAYOUT_PREFIX) {
         bytes = bounds;
         SegmentEntityLayout::Sorted {
-            entity_min: read_entity_identity(&mut bytes).map_err(external)?,
-            entity_max: read_entity_identity(&mut bytes).map_err(external)?,
+            entity_min: Box::new(read_entity_identity(&mut bytes).map_err(external)?),
+            entity_max: Box::new(read_entity_identity(&mut bytes).map_err(external)?),
         }
     } else {
         SegmentEntityLayout::Single(read_entity_identity(&mut bytes).map_err(external)?)

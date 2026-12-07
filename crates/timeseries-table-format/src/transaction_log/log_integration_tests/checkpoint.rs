@@ -45,8 +45,8 @@ async fn sorted_entity_segment_opens_from_log_and_checkpoint() -> TestResult {
     table.append(batch.clone()).await?;
     let mut segment = table.state().segments.values().next().unwrap().clone();
     segment.entity_layout = SegmentEntityLayout::Sorted {
-        entity_min: EntityIdentity::try_new(vec!["A".into()])?,
-        entity_max: EntityIdentity::try_new(vec!["B".into()])?,
+        entity_min: Box::new(EntityIdentity::try_new(vec!["A".into()])?),
+        entity_max: Box::new(EntityIdentity::try_new(vec!["B".into()])?),
     };
     meta.required_reader_features
         .insert(SORTED_ENTITY_SEGMENTS_FEATURE.into());
@@ -89,11 +89,7 @@ async fn sorted_entity_segment_opens_from_log_and_checkpoint() -> TestResult {
     store.publish_checkpoint(state.clone()).await?;
     let reopened = crate::TimeSeriesTable::open(store.location().clone()).await?;
     assert_eq!(reopened.state(), &state);
-    assert!(matches!(
-        reopened.ensure_write_compatible(),
-        Err(TableProtocolError::UnsupportedWriterFeatures { features })
-            if features == [SORTED_ENTITY_SEGMENTS_FEATURE]
-    ));
+    reopened.ensure_write_compatible()?;
     let rows: Vec<_> = reopened.scan_range(start, end).await?.try_collect().await?;
     assert_eq!(
         arrow::compute::concat_batches(&batch.schema(), &rows)?,
@@ -126,8 +122,8 @@ async fn sorted_entity_segment_rejects_missing_features_and_invalid_bounds() -> 
         }
         let mut segment = sample_segment("sorted", 1);
         segment.entity_layout = SegmentEntityLayout::Sorted {
-            entity_min: min.clone(),
-            entity_max: max.clone(),
+            entity_min: Box::new(min.clone()),
+            entity_max: Box::new(max.clone()),
         };
         store
             .commit_with_expected_version(
