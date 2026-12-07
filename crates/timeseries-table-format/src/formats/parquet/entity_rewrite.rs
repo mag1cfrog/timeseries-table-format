@@ -2,17 +2,16 @@
 
 mod spill;
 
-use std::{
-    collections::{HashMap, HashSet},
-    io::Write,
-    path::Path,
-};
+use std::{collections::HashMap, io::Write, path::Path};
 
 use arrow::{
-    array::UInt32Array, compute::take_record_batch, datatypes::SchemaRef, error::ArrowError,
+    array::UInt32Array,
+    compute::{SortOptions, interleave_record_batch, sort_to_indices, take_record_batch},
+    datatypes::SchemaRef,
+    error::ArrowError,
     record_batch::RecordBatch,
 };
-use futures::{Stream, StreamExt, pin_mut, stream, stream::BoxStream};
+use futures::{Stream, StreamExt, TryStreamExt, stream, stream::BoxStream};
 use parquet::{
     arrow::{
         ArrowWriter,
@@ -66,6 +65,7 @@ use crate::{
 #[cfg(test)]
 const MAX_OPEN_WRITERS: usize = 1;
 const MIXED_BATCH_CACHE_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const ENTITY_REWRITE_TARGET_BYTES: usize = 1 << 30;
 // Allow for row positions and the capacity of their map and vectors.
 const CACHE_BYTES_PER_ROW: usize = 128;
 
@@ -83,7 +83,7 @@ pub struct StagedEntityReplacement {
 /// Completed staged rewrite whose private objects are now caller-owned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedEntityRewrite {
-    /// Committed source segment path that was read without modification.
+    /// First committed source segment read without modification.
     pub source_path: String,
     /// Verified single-entity replacements in canonical identity order.
     pub replacements: Vec<StagedEntityReplacement>,
@@ -278,9 +278,9 @@ fn validate_rewrite_path(path: &str, description: &'static str) -> Result<(), En
     })
 }
 
-pub(crate) type SplitFileGuards = Vec<(String, FileCleanupGuard)>;
+pub(crate) type RewriteFileGuards = Vec<(String, FileCleanupGuard)>;
 
-pub(crate) fn cleanup_split_files(files: &mut SplitFileGuards) -> Vec<StorageError> {
+pub(crate) fn cleanup_rewrite_files(files: &mut RewriteFileGuards) -> Vec<StorageError> {
     let mut errors = Vec::new();
     while let Some((_, mut guard)) = files.pop() {
         if let Err(error) = guard.remove_staged_file() {
@@ -360,12 +360,11 @@ async fn visible_rewrite_batches(
 
 async fn write_rewrite_batches(
     location: &TableLocation,
-    source_path: &str,
     output_path: &str,
-    created_paths: &mut SplitFileGuards,
-    alignment: Option<&BatchSchemaAlignment>,
+    created_paths: &mut RewriteFileGuards,
     schema: SchemaRef,
-    batches: impl Stream<Item = Result<RecordBatch, EntityRewriteError>>,
+    batches: &mut RewriteBatches<'_>,
+    target_bytes: Option<usize>,
 ) -> Result<u64, EntityRewriteError> {
     let (sink, guard) = open_new_rewrite_output(
         location.as_ref(),
@@ -391,34 +390,31 @@ async fn write_rewrite_batches(
     })?;
 
     let mut rows_written = 0u64;
-    pin_mut!(batches);
+    let write_error = |source| EntityRewriteError::Parquet {
+        path: output_path.to_string(),
+        source,
+        backtrace: Backtrace::capture(),
+    };
     while let Some(batch) = batches.next().await {
         let batch = batch?;
         if batch.num_rows() == 0 {
             continue;
         }
-        let batch = match alignment {
-            Some(alignment) => {
-                alignment
-                    .align_batch(&batch)
-                    .map_err(|source| EntityRewriteError::Arrow {
-                        path: source_path.to_string(),
-                        source,
-                        backtrace: Backtrace::capture(),
-                    })?
-            }
-            None => batch,
-        };
         rows_written = rows_written
             .checked_add(batch.num_rows() as u64)
             .ok_or_else(|| invalid_output("rows-written counter overflow"))?;
-        writer
-            .write(&batch)
-            .map_err(|source| EntityRewriteError::Parquet {
-                path: output_path.to_string(),
-                source,
-                backtrace: Backtrace::capture(),
-            })?;
+        writer.write(&batch).map_err(write_error)?;
+        if let Some(limit) = target_bytes
+            && writer
+                .bytes_written()
+                .saturating_add(writer.in_progress_size())
+                >= limit
+        {
+            writer.flush().map_err(write_error)?;
+            if writer.bytes_written() >= limit {
+                break;
+            }
+        }
     }
 
     let sink = writer
@@ -435,6 +431,25 @@ async fn write_rewrite_batches(
     Ok(rows_written)
 }
 
+fn align_rewrite_batch(
+    batch: RecordBatch,
+    alignment: Option<&BatchSchemaAlignment>,
+    path: &str,
+) -> Result<RecordBatch, EntityRewriteError> {
+    match alignment {
+        Some(alignment) => {
+            alignment
+                .align_batch(&batch)
+                .map_err(|source| EntityRewriteError::Arrow {
+                    path: path.to_owned(),
+                    source,
+                    backtrace: Backtrace::capture(),
+                })
+        }
+        None => Ok(batch),
+    }
+}
+
 /// Validate the physical source against its committed metadata and prepare schema alignment.
 async fn validate_source_file(
     location: &TableLocation,
@@ -442,6 +457,7 @@ async fn validate_source_file(
     index: &IndexSpec,
     source: &SegmentMeta,
     policy: MissingColumnPolicy,
+    canonical_order: bool,
 ) -> Result<Option<BatchSchemaAlignment>, EntityRewriteError> {
     index
         .validate()
@@ -469,8 +485,9 @@ async fn validate_source_file(
         .ok_or_else(|| invalid_input("source has no committed coverage sidecar"))?;
     validate_rewrite_path(coverage_path, "source coverage")?;
 
-    let needs_alignment =
-        policy == MissingColumnPolicy::FillNullableWithNull || table_schema.has_metadata();
+    let needs_alignment = canonical_order
+        || policy == MissingColumnPolicy::FillNullableWithNull
+        || table_schema.has_metadata();
     let alignment = if needs_alignment {
         let reader = open_parquet_reader(location.as_ref(), Path::new(&source.path))
             .await
@@ -545,13 +562,14 @@ async fn validate_source_file(
     Ok(alignment)
 }
 
-async fn mixed_source_coverage(
+async fn source_entity_coverage(
     location: &TableLocation,
     index: &IndexSpec,
     source: &SegmentMeta,
 ) -> Result<EntityCoverage, EntityRewriteError> {
-    if index.entity_columns.is_empty() || source.entity_layout != SegmentEntityLayout::Mixed {
-        return Err(invalid_input("expected a mixed-entity source"));
+    if index.entity_columns.is_empty() || source.entity_layout == SegmentEntityLayout::NotApplicable
+    {
+        return Err(invalid_input("expected an entity-indexed source"));
     }
     let coverage_path = source
         .coverage_path
@@ -560,10 +578,16 @@ async fn mixed_source_coverage(
     let committed_coverage = read_entity_coverage_sidecar(location, Path::new(coverage_path))
         .await
         .map_err(|source| EntityRewriteError::CoverageSidecar { source })?;
-    if committed_coverage.identity_count() < 2 {
-        return Err(invalid_input(
-            "Mixed source coverage must contain at least two identities",
-        ));
+    match &source.entity_layout {
+        SegmentEntityLayout::Mixed if committed_coverage.identity_count() >= 2 => {}
+        SegmentEntityLayout::Single(identity)
+            if committed_coverage.identity_count() == 1
+                && committed_coverage.get(identity).is_some() => {}
+        _ => {
+            return Err(invalid_input(
+                "source coverage disagrees with its entity layout",
+            ));
+        }
     }
     for (identity, _) in committed_coverage.iter() {
         if identity.components().len() != index.entity_columns.len() {
@@ -595,9 +619,40 @@ async fn mixed_source_coverage(
     Ok(committed_coverage)
 }
 
+pub(crate) struct PreparedEntitySource<'a> {
+    pub(crate) source: &'a SegmentMeta,
+    pub(crate) coverage: EntityCoverage,
+    alignment: Option<BatchSchemaAlignment>,
+}
+
+pub(crate) async fn prepare_entity_source<'a>(
+    location: &TableLocation,
+    table_schema: &LogicalSchema,
+    index: &IndexSpec,
+    source: &'a SegmentMeta,
+    policy: MissingColumnPolicy,
+    canonical_order: bool,
+) -> Result<PreparedEntitySource<'a>, EntityRewriteError> {
+    let alignment = validate_source_file(
+        location,
+        table_schema,
+        index,
+        source,
+        policy,
+        canonical_order,
+    )
+    .await?;
+    let coverage = source_entity_coverage(location, index, source).await?;
+    Ok(PreparedEntitySource {
+        source,
+        coverage,
+        alignment,
+    })
+}
+
 struct BufferedMixedRows<'a> {
     batches: Vec<RecordBatch>,
-    positions: HashMap<&'a EntityIdentity, Vec<(usize, u32)>>,
+    positions: HashMap<&'a EntityIdentity, Vec<(usize, usize)>>,
 }
 
 type RewriteBatches<'a> = BoxStream<'a, Result<RecordBatch, EntityRewriteError>>;
@@ -621,7 +676,7 @@ impl<'a> BufferedMixedRows<'a> {
                     .ok_or_else(|| {
                         invalid_input("source row has no committed entity in this partition")
                     })?
-                    .push((batch_index, row as u32));
+                    .push((batch_index, row));
             }
         }
         Ok(Self { batches, positions })
@@ -638,12 +693,44 @@ impl<'a> BufferedMixedRows<'a> {
                 .map(|rows| {
                     take_rewrite_rows(
                         &self.batches[rows[0].0],
-                        rows.iter().map(|&(_, row)| row),
+                        rows.iter().map(|&(_, row)| row as u32),
                         path,
                     )
                 }),
         )
         .boxed()
+    }
+
+    fn sorted_entity_batches(
+        &self,
+        identity: &EntityIdentity,
+        index_column: &str,
+        path: &str,
+    ) -> Result<RewriteBatches<'static>, EntityRewriteError> {
+        let positions = &self.positions[identity];
+        if positions.is_empty() {
+            return Ok(stream::empty().boxed());
+        }
+        let batches: Vec<_> = self.batches.iter().collect();
+        let error = |source| EntityRewriteError::Arrow {
+            path: path.to_owned(),
+            source,
+            backtrace: Backtrace::capture(),
+        };
+        let batch = interleave_record_batch(&batches, positions).map_err(error)?;
+        let column = batch
+            .column_by_name(index_column)
+            .ok_or_else(|| invalid_input("missing ordered index column"))?;
+        let sorted =
+            sort_to_indices(column.as_ref(), Some(SortOptions::default()), None).map_err(error)?;
+        let batch = take_record_batch(&batch, &sorted).map_err(error)?;
+        let rows = batch.num_rows();
+        Ok(stream::iter(
+            (0..rows).step_by(INSPECTION_BATCH_SIZE).map(move |offset| {
+                Ok(batch.slice(offset, INSPECTION_BATCH_SIZE.min(rows - offset)))
+            }),
+        )
+        .boxed())
     }
 }
 
@@ -709,183 +796,224 @@ async fn inspect_replacement(
     Ok(meta)
 }
 
-enum MixedRows<'a> {
-    Buffered(BufferedMixedRows<'a>),
-    Staged(Vec<u64>),
-}
-
-fn split_data_path(attempt_id: Uuid, ordinal: usize) -> String {
+fn entity_data_path(attempt_id: Uuid, ordinal: usize) -> String {
     format!("{ENTITY_REWRITE_DATA_DIR}/{attempt_id}/{ordinal:010}.parquet")
 }
 
-async fn rewrite_inner<const CACHE_BYTES: usize>(
+fn checked_source_batches<'a>(
+    batches: impl Stream<Item = Result<RecordBatch, EntityRewriteError>> + Send + 'a,
+    prepared: &'a PreparedEntitySource<'_>,
+) -> RewriteBatches<'a> {
+    stream::try_unfold(
+        (batches.boxed(), prepared.source.row_count),
+        move |(mut batches, remaining)| async move {
+            let Some(batch) = batches.try_next().await? else {
+                if remaining != 0 {
+                    return Err(invalid_input(format!(
+                        "decoded too few rows from {}",
+                        prepared.source.path
+                    )));
+                }
+                return Ok(None);
+            };
+            let remaining = remaining
+                .checked_sub(batch.num_rows() as u64)
+                .ok_or_else(|| {
+                    invalid_input(format!(
+                        "decoded too many rows from {}",
+                        prepared.source.path
+                    ))
+                })?;
+            let batch =
+                align_rewrite_batch(batch, prepared.alignment.as_ref(), &prepared.source.path)?;
+            Ok(Some((batch, (batches, remaining))))
+        },
+    )
+    .boxed()
+}
+
+pub(crate) async fn stage_entity_rewrite(
     location: &TableLocation,
     table_schema: &LogicalSchema,
     index: &IndexSpec,
-    source: &SegmentMeta,
-    attempt_id: Uuid,
-    created_paths: &mut SplitFileGuards,
-    policy: MissingColumnPolicy,
+    sources: &[PreparedEntitySource<'_>],
+    created_paths: &mut RewriteFileGuards,
 ) -> Result<StagedEntityRewrite, EntityRewriteError> {
-    let alignment = validate_source_file(location, table_schema, index, source, policy).await?;
-    let source_coverage = mixed_source_coverage(location, index, source).await?;
-    let mut replacements = Vec::with_capacity(source_coverage.identity_count());
-    let mut materialized_identities = Vec::with_capacity(source_coverage.identity_count());
-    let mut output_coverage = EntityCoverage::empty();
+    rewrite_sources::<MIXED_BATCH_CACHE_BYTES>(
+        location,
+        table_schema,
+        index,
+        sources,
+        Uuid::new_v4(),
+        created_paths,
+    )
+    .await
+}
+
+async fn rewrite_sources<const CACHE_BYTES: usize>(
+    location: &TableLocation,
+    table_schema: &LogicalSchema,
+    index: &IndexSpec,
+    sources: &[PreparedEntitySource<'_>],
+    attempt_id: Uuid,
+    created_paths: &mut RewriteFileGuards,
+) -> Result<StagedEntityRewrite, EntityRewriteError> {
+    let (first, rest) = sources
+        .split_first()
+        .ok_or_else(|| invalid_input("no rewrite sources"))?;
+    let first_source = first.source;
+    let mut source_coverage = EntityCoverage::empty();
     let mut rows_read = 0u64;
-    let mut rows_written = 0u64;
-    let (schema, input) = visible_rewrite_batches(location, source, alignment.as_ref()).await?;
-    let mut input = input
-        .map(|batch| {
-            let batch = batch?;
-            rows_read = rows_read
-                .checked_add(batch.num_rows() as u64)
-                .ok_or_else(|| invalid_output("rows-read counter overflow"))?;
-            Ok(batch)
+    for prepared in sources {
+        if source_coverage.intersection_cardinality(&prepared.coverage) != 0 {
+            return Err(invalid_input("overlapping source coverage"));
+        }
+        source_coverage.union_inplace(&prepared.coverage);
+        rows_read = rows_read
+            .checked_add(prepared.source.row_count)
+            .ok_or_else(|| invalid_input("rows-read counter overflow"))?;
+    }
+
+    let (schema, first_batches) =
+        visible_rewrite_batches(location, first_source, first.alignment.as_ref()).await?;
+    let other_batches = stream::iter(rest)
+        .then(|prepared| async move {
+            let (_, batches) =
+                visible_rewrite_batches(location, prepared.source, prepared.alignment.as_ref())
+                    .await?;
+            Ok(checked_source_batches(batches, prepared))
         })
+        .try_flatten();
+    let mut input = checked_source_batches(first_batches, first)
+        .chain(other_batches)
         .boxed();
-    let (prefix, fits) = if source.row_count > (CACHE_BYTES / CACHE_BYTES_PER_ROW) as u64 {
+    let (prefix, fits) = if rows_read > (CACHE_BYTES / CACHE_BYTES_PER_ROW) as u64 {
         (Vec::new(), false)
     } else {
         buffer_rewrite_batches(&mut input, CACHE_BYTES).await?
     };
-    let rows = if fits {
+
+    let mut output = spill::EntityOutputs {
+        location,
+        source_path: &first_source.path,
+        index,
+        schema: &schema,
+        attempt_id,
+        created_paths,
+        identities: source_coverage.identity_count(),
+        sort_index: !rest.is_empty(),
+        target_bytes: ENTITY_REWRITE_TARGET_BYTES,
+    };
+    let files = if fits {
         drop(input);
-        MixedRows::Buffered(BufferedMixedRows::new(
+        let buffered = BufferedMixedRows::new(
             prefix,
-            source_coverage.iter().map(|(identity, _)| identity),
-            &source.path,
+            source_coverage.iter().map(|(key, _)| key),
+            &first_source.path,
             index,
-        )?)
+        )?;
+        let mut files = Vec::with_capacity(source_coverage.identity_count());
+        for (ordinal, (identity, _)) in source_coverage.iter().enumerate() {
+            files.push(output.write_buffered(ordinal, identity, &buffered).await?);
+        }
+        files
     } else {
-        MixedRows::Staged(
-            spill::Spill {
-                location,
-                source_path: &source.path,
-                index,
-                schema: &schema,
-                alignment: alignment.as_ref(),
-                attempt_id,
-                created_paths,
-            }
+        output
             .stage(prefix, input, &source_coverage, CACHE_BYTES)
-            .await?,
-        )
+            .await?
     };
 
-    for (ordinal, (identity, expected_coverage)) in source_coverage.iter().enumerate() {
-        let data_path = split_data_path(attempt_id, ordinal);
-        let identity_rows_written = match &rows {
-            MixedRows::Buffered(buffered) => {
-                write_rewrite_batches(
-                    location,
-                    &source.path,
-                    &data_path,
-                    created_paths,
-                    alignment.as_ref(),
-                    schema.clone(),
-                    buffered.entity_batches(identity, &source.path),
-                )
-                .await?
+    let mut replacements = Vec::with_capacity(source_coverage.identity_count());
+    let mut materialized_identities = Vec::with_capacity(source_coverage.identity_count());
+    let mut output_coverage = EntityCoverage::empty();
+    let mut rows_written = 0u64;
+    for ((identity, _), files) in source_coverage.iter().zip(files) {
+        if files.is_empty() {
+            return Err(invalid_output(format!("no replacement for {identity:?}")));
+        }
+        for (shard, (data_path, written)) in files.into_iter().enumerate() {
+            rows_written = rows_written
+                .checked_add(written)
+                .ok_or_else(|| invalid_output("rows-written counter overflow"))?;
+            let mut meta = inspect_replacement(
+                location,
+                Path::new(&data_path),
+                table_schema,
+                index,
+                written,
+                Some(first_source),
+            )
+            .await?;
+            let coverage = compute_segment_entity_coverage(location, Path::new(&data_path), index)
+                .await
+                .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
+            if coverage.identity_count() != 1 || coverage.get(identity).is_none() {
+                return Err(invalid_output(format!(
+                    "replacement {data_path} contains an unexpected entity"
+                )));
             }
-            MixedRows::Staged(written) => written[ordinal],
-        };
-        rows_written = rows_written
-            .checked_add(identity_rows_written)
-            .ok_or_else(|| invalid_output("rows-written counter overflow"))?;
-
-        let mut meta = inspect_replacement(
-            location,
-            Path::new(&data_path),
-            table_schema,
-            index,
-            identity_rows_written,
-            expected_coverage.is_empty().then_some(source),
-        )
-        .await?;
-
-        let coverage = compute_segment_entity_coverage(location, Path::new(&data_path), index)
-            .await
-            .map_err(|source| EntityRewriteError::CoverageInspection { source })?;
-        let mut expected = EntityCoverage::empty();
-        expected.union_coverage(identity.clone(), expected_coverage.clone());
-        if coverage != expected {
-            return Err(invalid_output(format!(
-                "replacement {data_path} coverage does not match identity {identity:?}"
-            )));
-        }
-        if output_coverage.intersection_cardinality(&coverage) != 0 {
-            return Err(invalid_output(format!(
-                "replacement {data_path} overlaps an earlier replacement"
-            )));
-        }
-
-        let coverage_bytes = entity_coverage_to_bytes(&coverage)
-            .map_err(|source| EntityRewriteError::CoverageSerialization { source })?;
-        let coverage_id = coverage_file_id_for_attempt(
-            &segment_entity_coverage_id_v1(index, &coverage_bytes),
-            &attempt_id,
-        );
-        let coverage_path = segment_coverage_key(&coverage_id).map_err(|source| {
-            EntityRewriteError::CoverageSidecar {
-                source: CoverageSidecarError::Layout {
-                    source,
-                    backtrace: Backtrace::capture(),
-                },
+            let coverage_attempt = if shard == 0 {
+                attempt_id
+            } else {
+                Uuid::new_v4()
+            };
+            let coverage_bytes = entity_coverage_to_bytes(&coverage)
+                .map_err(|source| EntityRewriteError::CoverageSerialization { source })?;
+            let coverage_id = coverage_file_id_for_attempt(
+                &segment_entity_coverage_id_v1(index, &coverage_bytes),
+                &coverage_attempt,
+            );
+            let coverage_path = segment_coverage_key(&coverage_id).map_err(|source| {
+                EntityRewriteError::CoverageSidecar {
+                    source: CoverageSidecarError::Layout {
+                        source,
+                        backtrace: Backtrace::capture(),
+                    },
+                }
+            })?;
+            let mut guard =
+                FileCleanupGuard::new_disarmed(location.as_ref(), Path::new(&coverage_path))
+                    .map_err(|source| EntityRewriteError::Storage { source })?;
+            let sidecar_write = write_coverage_sidecar_new_bytes(
+                location,
+                Path::new(&coverage_path),
+                &coverage_bytes,
+            )
+            .await;
+            if let Err(source) = sidecar_write {
+                if source.storage_cleanup_failed() {
+                    guard.arm();
+                    created_paths.push((coverage_path, guard));
+                }
+                return Err(EntityRewriteError::CoverageSidecar { source });
             }
-        })?;
-        let mut guard =
-            FileCleanupGuard::new_disarmed(location.as_ref(), Path::new(&coverage_path))
-                .map_err(|source| EntityRewriteError::Storage { source })?;
-        let sidecar_write =
-            write_coverage_sidecar_new_bytes(location, Path::new(&coverage_path), &coverage_bytes)
-                .await;
-        if let Err(source) = sidecar_write {
-            if source.storage_cleanup_failed() {
-                guard.arm();
-                created_paths.push((coverage_path, guard));
+            guard.arm();
+            created_paths.push((coverage_path.clone(), guard));
+            let persisted_coverage =
+                read_entity_coverage_sidecar(location, Path::new(&coverage_path))
+                    .await
+                    .map_err(|source| EntityRewriteError::CoverageSidecar { source })?;
+            if persisted_coverage != coverage {
+                return Err(invalid_output(format!(
+                    "replacement sidecar {coverage_path} does not match derived coverage"
+                )));
             }
-            return Err(EntityRewriteError::CoverageSidecar { source });
-        }
-        guard.arm();
-        created_paths.push((coverage_path.clone(), guard));
-        let persisted_coverage = read_entity_coverage_sidecar(location, Path::new(&coverage_path))
-            .await
-            .map_err(|source| EntityRewriteError::CoverageSidecar { source })?;
-        if persisted_coverage != coverage {
-            return Err(invalid_output(format!(
-                "replacement sidecar {coverage_path} does not match derived coverage"
-            )));
-        }
 
-        meta.entity_layout = SegmentEntityLayout::Single(identity.clone());
-        meta.coverage_path = Some(coverage_path);
-        output_coverage.union_inplace(&coverage);
+            meta.entity_layout = SegmentEntityLayout::Single(identity.clone());
+            meta.coverage_path = Some(coverage_path);
+            output_coverage.union_inplace(&coverage);
+            replacements.push(StagedEntityReplacement {
+                identity: identity.clone(),
+                meta,
+                coverage,
+            });
+        }
         materialized_identities.push(identity.clone());
-        replacements.push(StagedEntityReplacement {
-            identity: identity.clone(),
-            meta,
-            coverage,
-        });
     }
 
-    if replacements.len() != source_coverage.identity_count() {
+    if rows_written != rows_read {
         return Err(invalid_output(format!(
-            "materialized {} outputs for {} source identities",
-            replacements.len(),
-            source_coverage.identity_count()
-        )));
-    }
-    if rows_written != source.row_count {
-        return Err(invalid_output(format!(
-            "wrote {rows_written} rows from a source containing {} rows",
-            source.row_count
-        )));
-    }
-    if rows_read != source.row_count {
-        return Err(invalid_input(format!(
-            "decoded {rows_read} rows from a source containing {} rows",
-            source.row_count
+            "wrote {rows_written} rows from {rows_read} source rows"
         )));
     }
     if output_coverage != source_coverage {
@@ -893,16 +1021,9 @@ async fn rewrite_inner<const CACHE_BYTES: usize>(
             "replacement coverage union does not equal committed source coverage",
         ));
     }
-    let unique_paths = created_paths
-        .iter()
-        .map(|(path, _)| path)
-        .collect::<HashSet<_>>();
-    if unique_paths.len() != created_paths.len() {
-        return Err(invalid_output("staged object paths are not unique"));
-    }
 
     Ok(StagedEntityRewrite {
-        source_path: source.path.clone(),
+        source_path: first_source.path.clone(),
         replacements,
         rows_read,
         rows_written,
@@ -910,6 +1031,33 @@ async fn rewrite_inner<const CACHE_BYTES: usize>(
     })
 }
 
+#[cfg(test)]
+async fn rewrite_inner<const CACHE_BYTES: usize>(
+    location: &TableLocation,
+    table_schema: &LogicalSchema,
+    index: &IndexSpec,
+    source: &SegmentMeta,
+    attempt_id: Uuid,
+    created_paths: &mut RewriteFileGuards,
+    policy: MissingColumnPolicy,
+) -> Result<StagedEntityRewrite, EntityRewriteError> {
+    if source.entity_layout != SegmentEntityLayout::Mixed {
+        return Err(invalid_input("expected a mixed-entity source"));
+    }
+    let prepared =
+        prepare_entity_source(location, table_schema, index, source, policy, false).await?;
+    rewrite_sources::<CACHE_BYTES>(
+        location,
+        table_schema,
+        index,
+        &[prepared],
+        attempt_id,
+        created_paths,
+    )
+    .await
+}
+
+#[cfg(test)]
 async fn rewrite_with_attempt_id(
     location: &TableLocation,
     table_schema: &LogicalSchema,
@@ -917,7 +1065,7 @@ async fn rewrite_with_attempt_id(
     source: &SegmentMeta,
     attempt_id: Uuid,
     policy: MissingColumnPolicy,
-) -> Result<(StagedEntityRewrite, SplitFileGuards), EntityRewriteError> {
+) -> Result<(StagedEntityRewrite, RewriteFileGuards), EntityRewriteError> {
     let mut created_paths = Vec::new();
     match rewrite_inner::<MIXED_BATCH_CACHE_BYTES>(
         location,
@@ -932,7 +1080,7 @@ async fn rewrite_with_attempt_id(
     {
         Ok(rewrite) => Ok((rewrite, created_paths)),
         Err(source) => {
-            let cleanup_errors = cleanup_split_files(&mut created_paths);
+            let cleanup_errors = cleanup_rewrite_files(&mut created_paths);
             if cleanup_errors.is_empty() {
                 Err(source)
             } else {
@@ -958,13 +1106,14 @@ async fn rewrite_with_attempt_id(
 ///
 /// Returns [`EntityRewriteError`] when input validation, reading, writing,
 /// output verification, sidecar creation, or pre-return cleanup fails.
+#[cfg(test)]
 pub(crate) async fn rewrite_mixed_parquet_segment(
     location: &TableLocation,
     table_schema: &LogicalSchema,
     index: &IndexSpec,
     source: &SegmentMeta,
     policy: MissingColumnPolicy,
-) -> Result<(StagedEntityRewrite, SplitFileGuards), EntityRewriteError> {
+) -> Result<(StagedEntityRewrite, RewriteFileGuards), EntityRewriteError> {
     rewrite_with_attempt_id(
         location,
         table_schema,
@@ -984,24 +1133,22 @@ pub(crate) async fn rewrite_masked_segment(
     index: &IndexSpec,
     source: &SegmentMeta,
     policy: MissingColumnPolicy,
-    created_paths: &mut SplitFileGuards,
+    created_paths: &mut RewriteFileGuards,
 ) -> Result<SegmentMeta, EntityRewriteError> {
-    let alignment = validate_source_file(location, table_schema, index, source, policy).await?;
+    let alignment =
+        validate_source_file(location, table_schema, index, source, policy, false).await?;
     let path = format!(
         "{ENTITY_REWRITE_DATA_DIR}/{}/0000000000.parquet",
         Uuid::new_v4()
     );
     let (schema, batches) = visible_rewrite_batches(location, source, alignment.as_ref()).await?;
-    let written = write_rewrite_batches(
-        location,
-        &source.path,
-        &path,
-        created_paths,
-        alignment.as_ref(),
-        schema,
-        batches,
-    )
-    .await?;
+    let mut batches = batches
+        .and_then(|batch| {
+            futures::future::ready(align_rewrite_batch(batch, alignment.as_ref(), &source.path))
+        })
+        .boxed();
+    let written =
+        write_rewrite_batches(location, &path, created_paths, schema, &mut batches, None).await?;
     let output = Path::new(&path);
     if written != source.row_count {
         return Err(invalid_output(format!(
@@ -1058,7 +1205,11 @@ mod tests {
     use std::error::Error as _;
 
     use super::*;
-    use std::{collections::BTreeMap, fs::File, sync::Arc};
+    use std::{
+        collections::{BTreeMap, HashSet},
+        fs::File,
+        sync::Arc,
+    };
 
     use arrow::{
         array::{
@@ -1490,9 +1641,50 @@ mod tests {
                 source: StorageError::OtherIo { .. }
             }
         ));
-        assert!(cleanup_split_files(&mut guards).is_empty());
+        assert!(cleanup_rewrite_files(&mut guards).is_empty());
         assert!(!attempt_dir.exists());
         assert!(fixture.temp.path().join(&fixture.source.path).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn entity_writer_rolls_to_another_final_file_at_target() -> TestResult {
+        let fixture = rewrite_fixture().await?;
+        let batch = read_batch(&fixture.temp.path().join(&fixture.source.path))?;
+        let identity = EntityIdentity::try_new(vec!["A".into()])?;
+        let buffered = BufferedMixedRows::new(
+            vec![batch.slice(0, 2), batch.slice(2, 2)],
+            fixture.source_coverage.iter().map(|(identity, _)| identity),
+            &fixture.source.path,
+            &fixture.index,
+        )?;
+        let mut guards = Vec::new();
+        let files = spill::EntityOutputs {
+            location: &fixture.location,
+            source_path: &fixture.source.path,
+            index: &fixture.index,
+            schema: &batch.schema(),
+            attempt_id: Uuid::new_v4(),
+            created_paths: &mut guards,
+            identities: fixture.source_coverage.identity_count(),
+            sort_index: false,
+            target_bytes: 1,
+        }
+        .write_buffered(0, &identity, &buffered)
+        .await?;
+        assert_eq!(files.len(), 2);
+        let mut rows = Vec::new();
+        for (path, row_count) in files {
+            assert_eq!(row_count, 1);
+            rows.extend(read_rows(&fixture.temp.path().join(path))?);
+        }
+        assert_eq!(
+            rows,
+            [
+                (1000, "A".to_string(), 10.0),
+                (61000, "A".to_string(), 11.0)
+            ]
+        );
         Ok(())
     }
 

@@ -1,9 +1,6 @@
 //! Stage a compaction plan without changing the table snapshot.
 
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-};
+use std::{collections::HashSet, path::Path};
 
 use futures::TryStreamExt;
 use parquet::arrow::{ArrowWriter, async_reader::ParquetRecordBatchStreamBuilder};
@@ -62,7 +59,6 @@ fn invalid(reason: &'static str) -> CompactError {
 }
 
 /// One group's inputs and verified replacement awaiting publication.
-/// Inputs can be live segments or files staged by the split phase of `optimize`.
 pub(crate) struct StagedCompactionGroup<'a> {
     pub(crate) inputs: &'a [&'a SegmentMeta],
     pub(crate) output: SegmentMeta,
@@ -77,17 +73,9 @@ pub(crate) async fn stage_plan<'a>(
     table: &TimeSeriesTable,
     plan: &'a [CompactionGroup<'a>],
 ) -> Result<StagedCompaction<'a>, CompactError> {
-    stage_plan_with_split_outputs(table, plan, &HashMap::new()).await
-}
-
-pub(crate) async fn stage_plan_with_split_outputs<'a>(
-    table: &TimeSeriesTable,
-    plan: &'a [CompactionGroup<'a>],
-    split_outputs: &HashMap<&str, &SegmentMeta>,
-) -> Result<StagedCompaction<'a>, CompactError> {
     table.ensure_write_compatible()?;
     let mut files = CompactionFiles::default();
-    match stage_groups(table, plan, split_outputs, &mut files).await {
+    match stage_groups(table, plan, &mut files).await {
         Ok(groups) => Ok(StagedCompaction { groups, files }),
         Err(source) => {
             let source = table
@@ -136,7 +124,6 @@ impl TimeSeriesTable {
 async fn stage_groups<'a>(
     table: &TimeSeriesTable,
     plan: &'a [CompactionGroup<'a>],
-    split_outputs: &HashMap<&str, &SegmentMeta>,
     files: &mut CompactionFiles,
 ) -> Result<Vec<StagedCompactionGroup<'a>>, CompactError> {
     let mut paths = HashSet::new();
@@ -154,17 +141,13 @@ async fn stage_groups<'a>(
             return Err(invalid("a merge needs at least two inputs"));
         }
         for &source in &group.inputs {
-            let expected = table
-                .state()
-                .segments
-                .get(&source.path)
-                .or_else(|| split_outputs.get(source.path.as_str()).copied());
+            let expected = table.state().segments.get(&source.path);
             if expected != Some(source)
                 || source.entity_layout != first.entity_layout
                 || !paths.insert(&source.path)
             {
                 return Err(invalid(
-                    "inputs must be distinct snapshot or staged split segments of the group's entity",
+                    "inputs must be distinct snapshot segments of the group's entity",
                 ));
             }
         }

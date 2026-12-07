@@ -8,37 +8,41 @@ use std::{
 use arrow::ipc::{reader::StreamReader, writer::StreamWriter};
 
 use super::{
-    ArrowError, Backtrace, BatchSchemaAlignment, BufferedMixedRows, ENTITY_REWRITE_DATA_DIR,
-    EntityCoverage, EntityIdentity, EntityRewriteError, IndexSpec, OutputSink, RecordBatch,
-    RewriteBatches, SchemaRef, SplitFileGuards, StreamExt, TableLocation, Uuid,
-    buffer_rewrite_batches, entity_arrays, entity_identity_at, invalid_input,
-    open_new_rewrite_output, split_data_path, stream, take_rewrite_rows, write_rewrite_batches,
+    ArrowError, Backtrace, BufferedMixedRows, ENTITY_REWRITE_DATA_DIR, EntityCoverage,
+    EntityIdentity, EntityRewriteError, IndexSpec, OutputSink, RecordBatch, RewriteBatches,
+    RewriteFileGuards, SchemaRef, StreamExt, TableLocation, Uuid, buffer_rewrite_batches,
+    entity_arrays, entity_data_path, entity_identity_at, invalid_input, open_new_rewrite_output,
+    stream, take_rewrite_rows, write_rewrite_batches,
 };
 use crate::storage::open_regular_file;
 
-pub(super) struct Spill<'a> {
+pub(super) struct EntityOutputs<'a> {
     pub(super) location: &'a TableLocation,
     pub(super) source_path: &'a str,
     pub(super) index: &'a IndexSpec,
     pub(super) schema: &'a SchemaRef,
-    pub(super) alignment: Option<&'a BatchSchemaAlignment>,
     pub(super) attempt_id: Uuid,
-    pub(super) created_paths: &'a mut SplitFileGuards,
+    pub(super) created_paths: &'a mut RewriteFileGuards,
+    pub(super) identities: usize,
+    pub(super) sort_index: bool,
+    pub(super) target_bytes: usize,
 }
+
+pub(super) type EntityFiles = Vec<Vec<(String, u64)>>;
 
 struct Bucket {
     ranks: Range<usize>,
     guard: usize,
 }
 
-impl Spill<'_> {
+impl EntityOutputs<'_> {
     pub(super) async fn stage(
         mut self,
         prefix: Vec<RecordBatch>,
         input: RewriteBatches<'_>,
         coverage: &EntityCoverage,
         cache_bytes: usize,
-    ) -> Result<Vec<u64>, EntityRewriteError> {
+    ) -> Result<EntityFiles, EntityRewriteError> {
         let hasher = BuildHasherDefault::<DefaultHasher>::default();
         let mut identities: Vec<_> = coverage
             .iter()
@@ -52,7 +56,7 @@ impl Spill<'_> {
             .enumerate()
             .map(|(rank, &(_, key))| (key, rank))
             .collect();
-        let mut written = vec![0; identities.len()];
+        let mut written = vec![Vec::new(); identities.len()];
         let mut pending = Vec::new();
         self.partition(
             with_prefix(prefix, input),
@@ -68,29 +72,28 @@ impl Spill<'_> {
         }) = pending.pop()
         {
             let mut input = self.open_bucket(guard).await?;
-            if range.len() == 1 {
-                let ordinal = identities[range.start].0;
-                written[ordinal] = self.write_single(ordinal, input).await?;
-            } else {
-                let (prefix, fits) = buffer_rewrite_batches(&mut input, cache_bytes).await?;
-                if fits {
-                    let keys = &identities[range];
-                    let buffered = BufferedMixedRows::new(
-                        prefix,
-                        keys.iter().map(|&(_, key)| key),
-                        self.source_path,
-                        self.index,
-                    )?;
-                    for &(ordinal, key) in keys {
-                        written[ordinal] = self
-                            .write_single(ordinal, buffered.entity_batches(key, self.source_path))
-                            .await?;
-                    }
-                    drop(input);
-                } else {
-                    self.partition(with_prefix(prefix, input), &ranks, range, &mut pending)
-                        .await?;
+            let (prefix, fits) = buffer_rewrite_batches(&mut input, cache_bytes).await?;
+            if fits {
+                let keys = &identities[range];
+                let buffered = BufferedMixedRows::new(
+                    prefix,
+                    keys.iter().map(|&(_, key)| key),
+                    self.source_path,
+                    self.index,
+                )?;
+                for &(ordinal, key) in keys {
+                    written[ordinal] = self.write_buffered(ordinal, key, &buffered).await?;
                 }
+                drop(input);
+            } else if range.len() == 1 {
+                let ordinal = identities[range.start].0;
+                // shortcut: oversized single entities stream in source order, until an external index sort is needed.
+                written[ordinal] = self
+                    .write_entity(ordinal, with_prefix(prefix, input))
+                    .await?;
+            } else {
+                self.partition(with_prefix(prefix, input), &ranks, range, &mut pending)
+                    .await?;
             }
             self.created_paths[guard]
                 .1
@@ -195,21 +198,45 @@ impl Spill<'_> {
         )
     }
 
-    async fn write_single(
+    pub(super) async fn write_buffered(
         &mut self,
         ordinal: usize,
-        input: RewriteBatches<'_>,
-    ) -> Result<u64, EntityRewriteError> {
-        write_rewrite_batches(
-            self.location,
-            self.source_path,
-            &split_data_path(self.attempt_id, ordinal),
-            self.created_paths,
-            self.alignment,
-            self.schema.clone(),
-            input,
-        )
-        .await
+        identity: &EntityIdentity,
+        buffered: &BufferedMixedRows<'_>,
+    ) -> Result<Vec<(String, u64)>, EntityRewriteError> {
+        let path = self.source_path;
+        let input = if self.sort_index {
+            buffered.sorted_entity_batches(identity, &self.index.column, path)?
+        } else {
+            buffered.entity_batches(identity, path)
+        };
+        self.write_entity(ordinal, input).await
+    }
+
+    async fn write_entity(
+        &mut self,
+        mut ordinal: usize,
+        mut input: RewriteBatches<'_>,
+    ) -> Result<Vec<(String, u64)>, EntityRewriteError> {
+        let mut files = Vec::new();
+        while let Some(batch) = input.next().await {
+            let path = entity_data_path(self.attempt_id, ordinal);
+            let mut batches = stream::iter([batch]).chain(&mut input).boxed();
+            let rows = write_rewrite_batches(
+                self.location,
+                &path,
+                self.created_paths,
+                self.schema.clone(),
+                &mut batches,
+                Some(self.target_bytes),
+            )
+            .await?;
+            files.push((path, rows));
+            ordinal = ordinal
+                .checked_add(self.identities)
+                .ok_or_else(|| super::invalid_output("output file ordinal overflow"))?;
+        }
+        Ok(files)
     }
 }
 
