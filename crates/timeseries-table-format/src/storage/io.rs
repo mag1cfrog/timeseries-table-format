@@ -36,8 +36,15 @@ pub(crate) struct StorageFileMetadata {
 /// Dropping the guard releases exclusion. Native handles stay inside storage.
 #[must_use = "hold the lock until publication and cleanup finish"]
 pub(crate) struct PublicationLock {
-    _local_file: std::fs::File,
+    file: std::fs::File,
     staging_path: PathBuf,
+}
+
+impl Drop for PublicationLock {
+    fn drop(&mut self) {
+        // A child process can inherit the open file description until exec.
+        let _ = self.file.unlock();
+    }
 }
 
 /// Guard that removes a file on drop unless disarmed.
@@ -556,9 +563,10 @@ pub(crate) async fn try_acquire_publication_lock(
     match location {
         StorageLocation::Local(_) => {
             let path = join_local(location, rel_path)?;
+            let staging_rel = rel_path.with_added_extension("pending.tmp");
+            let staging_path = join_local(location, &staging_rel)?;
             create_parent_dir(location, &path).await?;
             // Keep this inode in place so all publishers lock the same object.
-            // Closing the handle, including on process death, releases its lock.
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -578,17 +586,14 @@ pub(crate) async fn try_acquire_publication_lock(
                     });
                 }
             }
+            let lock = PublicationLock { file, staging_path };
             // Only the lock holder can have a live write in this reserved slot.
-            let staging_rel = rel_path.with_added_extension("pending.tmp");
             match regular_file_metadata(location, &staging_rel).await {
                 Ok(_) => remove_file(location, &staging_rel).await?,
                 Err(StorageError::NotFound { .. }) => {}
                 Err(error) => return Err(error),
             }
-            Ok(Some(PublicationLock {
-                _local_file: file,
-                staging_path: join_local(location, &staging_rel)?,
-            }))
+            Ok(Some(lock))
         }
     }
 }
@@ -1417,10 +1422,15 @@ mod tests {
                 .await?
                 .is_none()
         );
+        // A fork can leave another handle to the same lock open until exec.
+        #[cfg(unix)]
+        let inherited_handle = first.file.try_clone()?;
         drop(first);
         let second = try_acquire_publication_lock(&location, &key)
             .await?
             .expect("lock released on drop");
+        #[cfg(unix)]
+        drop(inherited_handle);
         assert_eq!(std::fs::read(path)?, b"persistent lock inode");
         drop(second);
         Ok(())
