@@ -1947,6 +1947,32 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         table_root: String,
     }
 
+    impl TimeSeriesTable {
+        fn optimize_layout(
+            &mut self,
+            py: Python<'_>,
+            sorted_entities: bool,
+        ) -> PyResult<OptimizeReport> {
+            let rt = tokio_runner::global_runtime()?;
+            let root = &self.table_root;
+            let entities = self.inner.index_spec().entity_columns.clone();
+            let table = &mut self.inner;
+            let report = tokio_runner::run_blocking_map_err(
+                py,
+                rt.as_ref(),
+                async move {
+                    if sorted_entities {
+                        table.optimize_sorted().await
+                    } else {
+                        table.optimize().await
+                    }
+                },
+                |py, err| table_error_to_py_with_root(py, root, &entities, err),
+            )?;
+            Ok(report.into())
+        }
+    }
+
     #[pymethods]
     impl TimeSeriesTable {
         #[classmethod]
@@ -2589,6 +2615,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
         /// Remove masked rows and rewrite or merge files by entity in one commit (1 GiB target).
         ///
+        /// Tables that use sorted multi-entity segments continue using that layout.
         /// Preserves logical rows, schema, and per-entity coverage, but may change physical row
         /// order. Query results are unordered unless the SQL query uses ORDER BY.
         ///
@@ -2604,25 +2631,27 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         ///     If optimization is not applicable or rewriting, validation, commit, or cleanup
         ///     fails. The exception includes a `table_root` attribute.
         fn optimize(&mut self, py: Python<'_>) -> PyResult<OptimizeReport> {
-            let rt = tokio_runner::global_runtime()?;
-            let table_root_for_err = self.table_root.clone();
-            let entity_columns_for_err = self.inner.index_spec().entity_columns.clone();
-            let table = &mut self.inner;
+            self.optimize_layout(py, false)
+        }
 
-            let report = tokio_runner::run_blocking_map_err(
-                py,
-                rt.as_ref(),
-                table.optimize(),
-                move |py, err| {
-                    table_error_to_py_with_root(
-                        py,
-                        &table_root_for_err,
-                        &entity_columns_for_err,
-                        err,
-                    )
-                },
-            )?;
-            Ok(report.into())
+        /// Optimize and let small entities share Parquet files (1 GiB target).
+        ///
+        /// Rows are sorted by complete entity key, then by index within each entity.
+        /// The first shared file enables the sorted segment protocol in the same commit.
+        /// Later `optimize()` calls use the enabled layout.
+        ///
+        /// Returns
+        /// -------
+        /// OptimizeReport
+        ///     Counts and versions for the operation, including no-ops.
+        ///
+        /// Raises
+        /// ------
+        /// TimeseriesTableError
+        ///     If optimization is not applicable or rewriting, validation, commit, or cleanup
+        ///     fails. The exception includes a `table_root` attribute.
+        fn optimize_sorted(&mut self, py: Python<'_>) -> PyResult<OptimizeReport> {
+            self.optimize_layout(py, true)
         }
 
         /// Inspect or delete expired files unreachable from retained table history.

@@ -200,10 +200,14 @@ enum Command {
         target_file_size_bytes: Option<NonZeroU64>,
     },
 
-    /// Remove masked rows, split mixed segments and compact files per entity
+    /// Remove masked rows and optimize the entity layout
     Optimize {
         #[arg(long)]
         table: PathBuf,
+
+        /// Let small entities share files. Writing a shared file enables the sorted segment protocol.
+        #[arg(long)]
+        sorted_entities: bool,
     },
 
     /// Preview or apply snapshot expiration and file cleanup
@@ -609,10 +613,15 @@ async fn cmd_compact(table: &Path, target_file_size_bytes: Option<NonZeroU64>) -
     Ok(())
 }
 
-async fn cmd_optimize(table: &Path) -> CliResult<()> {
+async fn cmd_optimize(table: &Path, sorted_entities: bool) -> CliResult<()> {
     let location = parse_table_root(table)?;
     let mut table_handle = open_table(location, table).await?;
-    let report = table_handle.optimize().await.context(OptimizeTableSnafu {
+    let report = if sorted_entities {
+        table_handle.optimize_sorted().await
+    } else {
+        table_handle.optimize().await
+    }
+    .context(OptimizeTableSnafu {
         table: table.display().to_string(),
     })?;
     print_optimize_report(&report);
@@ -760,7 +769,10 @@ async fn run() -> CliResult<()> {
             target_file_size_bytes,
         } => cmd_compact(&table, target_file_size_bytes).await,
 
-        Command::Optimize { table } => cmd_optimize(&table).await,
+        Command::Optimize {
+            table,
+            sorted_entities,
+        } => cmd_optimize(&table, sorted_entities).await,
 
         Command::Vacuum {
             table,

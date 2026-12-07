@@ -254,10 +254,10 @@ were replaced and written. When `no_op` is true, both versions are equal.
 
 ## OptimizeReport
 
-`TimeSeriesTable.optimize()` returns this immutable report for both rewrites and successful
-no-ops.
+`TimeSeriesTable.optimize()` and `TimeSeriesTable.optimize_sorted()` return this immutable
+report for both rewrites and successful no-ops.
 
-Optimization writes index-sorted replacements for mixed files by entity and may combine
+By default, optimization writes index-sorted replacements for mixed files by entity and may combine
 those rows with existing small files for the same entity. It also compacts other eligible
 single-entity files. Optimize targets 1 GiB per file and publishes all replacements in one
 commit. `candidate_source_segments` counts mixed or masked files.
@@ -265,6 +265,12 @@ commit. `candidate_source_segments` counts mixed or masked files.
 Optimization preserves logical rows, schema, and per-entity coverage. Masked files are
 rewritten with only their visible rows. Physical row order may change. Earlier snapshots can
 read their original files until [vacuum expires those snapshots](#vacuum-files-outside-the-retention-window).
+
+Call `table.optimize_sorted()` to let small entities share files. In the CLI, run
+`tstable optimize --table <path> --sorted-entities`. Within a shared file, rows are
+sorted by complete entity key, then by ordered index. The first shared file enables the
+[sorted entity segments feature](../concepts/table_protocol.md#sorted-entity-segments)
+in the same commit. Later `optimize()` calls use the enabled layout.
 
 ::: timeseries_table_format.OptimizeReport
     options:

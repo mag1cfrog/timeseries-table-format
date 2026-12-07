@@ -637,11 +637,33 @@ class TimeSeriesTable:
     def optimize(self) -> OptimizeReport:
         """Remove masked rows and rewrite or merge files by entity in one commit (1 GiB target).
 
+        Tables that use sorted multi-entity segments continue using that layout.
+
         Returns
         -------
         OptimizeReport
             Complete counts and versions for the operation. A successful no-op returns a
             report with `no_op=True` and equal starting and committed versions.
+
+        Raises
+        ------
+        TimeseriesTableError
+            If optimization is not applicable or rewriting, validation, commit, or cleanup
+            fails. The exception includes a `table_root` attribute.
+        """
+        ...
+
+    def optimize_sorted(self) -> OptimizeReport:
+        """Optimize and let small entities share Parquet files (1 GiB target).
+
+        Rows are sorted by complete entity key, then by index within each entity.
+        The first shared file enables the sorted segment protocol in the same commit.
+        Later `optimize()` calls use the enabled layout.
+
+        Returns
+        -------
+        OptimizeReport
+            Counts and versions for the operation, including no-ops.
 
         Raises
         ------
