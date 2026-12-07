@@ -273,6 +273,43 @@ fn select_single_companions<'a, 'b>(
         .collect()
 }
 
+fn select_packable_singles<'a>(
+    segments: &[&'a SegmentMeta],
+    target_bytes: u64,
+    already_packed: bool,
+) -> Vec<&'a SegmentMeta> {
+    let large_entities: HashSet<_> = segments
+        .iter()
+        .filter_map(|source| {
+            let (SegmentEntityLayout::Single(identity), Some(size)) =
+                (&source.entity_layout, source.file_size)
+            else {
+                return None;
+            };
+            (size >= target_bytes).then_some(identity)
+        })
+        .collect();
+    segments
+        .iter()
+        .copied()
+        .filter(|source| {
+            let (SegmentEntityLayout::Single(identity), Some(size)) =
+                (&source.entity_layout, source.file_size)
+            else {
+                return false;
+            };
+            // Keep the undersized tail of an oversized entity with its own layout.
+            size < target_bytes
+                && !large_entities.contains(identity)
+                && !(already_packed
+                    && source
+                        .path
+                        .strip_prefix(ENTITY_REWRITE_DATA_DIR)
+                        .is_some_and(|suffix| suffix.starts_with('/')))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 fn invalid_plan(reason: impl Into<String>) -> OptimizeError {
     OptimizeError::InvalidStagedPlan {
@@ -339,24 +376,12 @@ impl TimeSeriesTable {
             return Ok(Vec::new());
         }
         let segments = self.state.segments_sorted_by_index()?;
-        let already_packed = self.state.table_meta.declares_sorted_entity_segments();
         let small_singles: Vec<_> = if pack_entities {
-            segments
-                .iter()
-                .copied()
-                .filter(|source| {
-                    // A previous optimize can leave a small Single tail of a large entity.
-                    matches!(source.entity_layout, SegmentEntityLayout::Single(_))
-                        && source
-                            .file_size
-                            .is_some_and(|size| size < ENTITY_REWRITE_TARGET_BYTES as u64)
-                        && !(already_packed
-                            && source
-                                .path
-                                .strip_prefix(ENTITY_REWRITE_DATA_DIR)
-                                .is_some_and(|suffix| suffix.starts_with('/')))
-                })
-                .collect()
+            select_packable_singles(
+                &segments,
+                ENTITY_REWRITE_TARGET_BYTES as u64,
+                self.state.table_meta.declares_sorted_entity_segments(),
+            )
         } else {
             Vec::new()
         };
@@ -799,6 +824,24 @@ mod tests {
         SegmentEntityLayout::Single(
             EntityIdentity::try_new(vec!["A".into()]).expect("valid identity"),
         )
+    }
+
+    #[test]
+    fn sorting_does_not_repack_the_small_tail_of_a_large_entity() {
+        let mut full = segment("data/full.parquet", single_identity(), 1);
+        full.file_size = Some(100);
+        let tail = segment("data/tail.parquet", single_identity(), 2);
+        let small = segment(
+            "data/small.parquet",
+            SegmentEntityLayout::Single(EntityIdentity::try_new(vec!["B".into()]).unwrap()),
+            3,
+        );
+        for already_packed in [false, true] {
+            assert_eq!(
+                select_packable_singles(&[&full, &tail, &small], 100, already_packed),
+                [&small]
+            );
+        }
     }
 
     #[test]

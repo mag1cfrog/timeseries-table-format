@@ -1,4 +1,4 @@
-//! Staging mixed-entity Parquet segments as single-entity replacements.
+//! Staging rewritten Parquet segments.
 
 mod sort;
 mod spill;
@@ -714,15 +714,15 @@ impl<'a> BufferedMixedRows<'a> {
         Ok(Self { batches, positions })
     }
 
-    fn sorted_entity_batches(
+    fn sorted_entity_batch(
         &self,
         identity: &EntityIdentity,
         index_column: &str,
         path: &str,
-    ) -> Result<RewriteBatches<'static>, EntityRewriteError> {
+    ) -> Result<RecordBatch, EntityRewriteError> {
         let positions = &self.positions[identity];
         if positions.is_empty() {
-            return Ok(stream::empty().boxed());
+            return Err(invalid_input("buffered entity has no rows to sort"));
         }
         let mut batches = Vec::new();
         let mut local_positions = Vec::with_capacity(positions.len());
@@ -732,11 +732,7 @@ impl<'a> BufferedMixedRows<'a> {
             local_positions.extend(rows.iter().map(|&(_, row)| (local_batch, row)));
         }
         let batch = sort::gather_rows(&batches, &local_positions, path)?;
-        Ok(sort::sliced_batches(sort::sort_batch(
-            &batch,
-            index_column,
-            path,
-        )?))
+        sort::sort_batch(&batch, index_column, path)
     }
 }
 
@@ -1450,15 +1446,13 @@ mod tests {
             &fixture.index,
         )?;
         let a = EntityIdentity::try_new(vec![EntityValue::from("A")])?;
-        let sorted: Vec<_> = buffered
-            .sorted_entity_batches(&a, &fixture.index.column, &fixture.source.path)?
-            .try_collect()
-            .await?;
+        let sorted =
+            buffered.sorted_entity_batch(&a, &fixture.index.column, &fixture.source.path)?;
         let expected = arrow::compute::concat_batches(
             &batch.schema(),
             [&batch.slice(0, 1), &batch.slice(2, 1)],
         )?;
-        assert_eq!(sorted, [expected]);
+        assert_eq!(sorted, expected);
         Ok(())
     }
 
@@ -1788,6 +1782,119 @@ mod tests {
             assert!(!attempt_dir.exists());
         }
         assert!(fixture.temp.path().join(&fixture.source.path).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_large_entity_keeps_every_shard_separate_from_its_neighbors() -> TestResult {
+        let fixture = rewrite_fixture().await?;
+        let path = "data/large-entity.parquet";
+        let count = INSPECTION_BATCH_SIZE * 2 + 31;
+        let mut times: Vec<_> = (0..count)
+            .rev()
+            .map(|row| Some(row as i64 * 60_000))
+            .collect();
+        let mut symbols = vec!["B"; count];
+        let mut prices: Vec<_> = (0..count)
+            .rev()
+            .map(|row| {
+                (row as u64)
+                    .wrapping_mul(0x9e3779b97f4a7c15)
+                    .rotate_left(17) as f64
+            })
+            .collect();
+        for symbol in ["D", "AA", "C", "A"] {
+            times.push(Some(0));
+            symbols.push(symbol);
+            prices.push(1.0);
+        }
+        write_arrow_parquet_with_unit(
+            &fixture.temp.path().join(path),
+            TimeUnit::Millisecond,
+            &times,
+            &symbols,
+            &prices,
+        )?;
+        let coverage =
+            compute_segment_entity_coverage(&fixture.location, Path::new(path), &fixture.index)
+                .await?;
+        let sidecar = "_coverage/segments/large-entity.roar";
+        write_coverage_sidecar_new_bytes(
+            &fixture.location,
+            Path::new(sidecar),
+            &entity_coverage_to_bytes(&coverage)?,
+        )
+        .await?;
+        let (mut meta, _) =
+            segment_meta_from_parquet(&fixture.location, Path::new(path), &fixture.index).await?;
+        meta.entity_layout = SegmentEntityLayout::Mixed;
+        meta.coverage_path = Some(sidecar.into());
+        let prepared = [prepare_entity_source(
+            &fixture.location,
+            &fixture.table_schema,
+            &fixture.index,
+            &meta,
+            MissingColumnPolicy::Reject,
+            true,
+        )
+        .await?];
+
+        let mut expected = read_rows(&fixture.temp.path().join(path))?;
+        expected.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
+        let large = EntityIdentity::try_new(vec!["B".into()])?;
+        for spill in [false, true] {
+            let mut guards = Vec::new();
+            let attempt = Uuid::new_v4();
+            let target = RewriteTarget::Sorted(16 * 1024);
+            let rewrite = if spill {
+                rewrite_sources::<{ 32 * 1024 }>(
+                    &fixture.location,
+                    &fixture.table_schema,
+                    &fixture.index,
+                    &prepared,
+                    attempt,
+                    &mut guards,
+                    target,
+                )
+                .await?
+            } else {
+                rewrite_sources::<MIXED_BATCH_CACHE_BYTES>(
+                    &fixture.location,
+                    &fixture.table_schema,
+                    &fixture.index,
+                    &prepared,
+                    attempt,
+                    &mut guards,
+                    target,
+                )
+                .await?
+            };
+            let mut actual = Vec::new();
+            let mut large_files = 0;
+            let mut shared_files = 0;
+            for replacement in &rewrite.replacements {
+                let rows = read_rows(&fixture.temp.path().join(&replacement.meta.path))?;
+                if rows.iter().any(|(_, symbol, _)| symbol == "B") {
+                    assert!(rows.iter().all(|(_, symbol, _)| symbol == "B"));
+                    assert_eq!(
+                        replacement.meta.entity_layout,
+                        SegmentEntityLayout::Single(large.clone())
+                    );
+                    large_files += 1;
+                } else {
+                    assert!(matches!(
+                        replacement.meta.entity_layout,
+                        SegmentEntityLayout::Sorted { .. }
+                    ));
+                    shared_files += 1;
+                }
+                actual.extend(rows);
+            }
+            assert!(large_files > 1);
+            assert_eq!(shared_files, 2);
+            assert_eq!(actual, expected);
+            assert_eq!(guards.len(), 2 * rewrite.replacements.len());
+        }
         Ok(())
     }
 

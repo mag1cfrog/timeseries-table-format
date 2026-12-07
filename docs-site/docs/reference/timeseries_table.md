@@ -268,7 +268,8 @@ read their original files until [vacuum expires those snapshots](#vacuum-files-o
 
 Call `table.optimize_sorted()` to let small entities share files. In the CLI, run
 `tstable optimize --table <path> --sorted-entities`. Within a shared file, rows are
-sorted by complete entity key, then by ordered index. The first shared file enables the
+sorted by complete entity key, then by ordered index. An entity that exceeds the file
+target on its own gets one or more files dedicated to it. The first shared file enables the
 [sorted entity segments feature](../concepts/table_protocol.md#sorted-entity-segments)
 in the same commit. Later `optimize()` calls use the enabled layout and can fold new
 rows into existing sorted files. An existing sorted file qualifies when its recorded
