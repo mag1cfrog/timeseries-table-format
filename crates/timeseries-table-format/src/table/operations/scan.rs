@@ -755,7 +755,8 @@ impl TimeSeriesTable {
     ///
     /// Use `i64` bounds for `int64` indexes and `u64` bounds for `uint64` indexes.
     /// For timestamp indexes, pass `DateTime<Utc>` bounds or construct them from
-    /// Unix microseconds with [`IndexValue::timestamp_micros`].
+    /// Unix timestamps with [`IndexValue::timestamp_millis`],
+    /// [`IndexValue::timestamp_micros`], or [`IndexValue::timestamp_nanos`].
     ///
     /// Input rows need not be ordered. The returned batches and rows have no
     /// ordering guarantee; callers that need ordered results must sort them.
@@ -2186,8 +2187,8 @@ mod tests {
 
         append_parquet_fixture(&mut table, rel).await?;
 
-        let start = Utc.timestamp_millis_opt(1_000).single().expect("valid ts");
-        let end = Utc.timestamp_millis_opt(2_000).single().expect("valid ts");
+        let start = IndexValue::timestamp_millis(1_000)?;
+        let end = IndexValue::timestamp_millis(2_000)?;
         let rows = collect_scan_rows(&table, start, end).await?;
         assert_eq!(rows, vec![(1_000, "A".to_string(), 10.0)]);
 
@@ -2344,8 +2345,8 @@ mod tests {
         let rows = collect_scan_rows(&table, start, end).await?;
 
         assert_eq!(rows, vec![(1_500_000_000, "B".to_string(), 2.0)]);
-        let start = DateTime::from_timestamp_nanos(i64::MIN);
-        let end = DateTime::from_timestamp_nanos(i64::MIN + 1);
+        let start = IndexValue::timestamp_nanos(i64::MIN);
+        let end = IndexValue::timestamp_nanos(i64::MIN + 1);
         assert_eq!(
             collect_scan_rows(&table, start, end).await?,
             vec![(i64::MIN, "A".to_string(), 1.0)]
