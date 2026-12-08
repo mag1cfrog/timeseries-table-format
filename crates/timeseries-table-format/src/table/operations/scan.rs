@@ -637,6 +637,17 @@ impl TimeSeriesTable {
                         },
                     )?;
                 }
+            } else if let Some(identity) = entities
+                .iter()
+                .find(|identity| identity.components().len() != self.index.entity_columns.len())
+            {
+                return Err(ScanError::Schema {
+                    path: None,
+                    source: Box::new(SchemaCompatibilityError::EntityIdentityArityMismatch {
+                        expected: self.index.entity_columns.len(),
+                        actual: identity.components().len(),
+                    }),
+                });
             }
             let mut sorted = entities.to_vec();
             sorted.sort_unstable();
@@ -2944,6 +2955,14 @@ mod tests {
                 .await
                 .is_none()
         );
+        let wrong_arity = EntityIdentity::try_new(vec![1i32.into(), 2i32.into()])?;
+        assert!(matches!(
+            empty.scan_entities(&[wrong_arity], start, end).await,
+            Err(TableError::Scan { source: ScanError::Schema { source, .. } })
+                if matches!(source.as_ref(), SchemaCompatibilityError::EntityIdentityArityMismatch {
+                    expected: 1, actual: 2,
+                })
+        ));
 
         let table = TimeSeriesTable::create(
             TableLocation::local(tmp.path().join("global")),

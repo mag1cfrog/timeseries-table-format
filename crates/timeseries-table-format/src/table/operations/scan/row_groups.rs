@@ -1,5 +1,7 @@
 //! Conservative row group pruning for native entity scans.
 
+use std::ops::Range;
+
 use arrow::{
     array::BooleanBufferBuilder,
     datatypes::{DataType, Schema},
@@ -26,7 +28,7 @@ pub(super) fn with_entity_row_group_pruning<T>(
     entities: Option<&[EntityIdentity]>,
 ) -> ParquetResult<ArrowReaderBuilder<T>> {
     let Some(groups) = entities.and_then(|entities| {
-        entity_row_selection(
+        entity_row_groups(
             builder.metadata(),
             builder.schema(),
             entity_columns,
@@ -35,40 +37,69 @@ pub(super) fn with_entity_row_group_pruning<T>(
     }) else {
         return with_visible_rows(builder, visible);
     };
-    // Both selections use physical file offsets. The reader skips row groups with no
-    // selected rows, so deleting a group never shifts the deletion vector's offsets.
-    let selection = if let Some(visible) = visible {
-        validate_visible_row_selection(&visible, builder.metadata().file_metadata().num_rows())?;
-        if !groups.selects_any() {
-            groups
-        } else if let Some(mask) = visible.as_mask() {
-            // Keep dense deletion vectors packed. A mask/selector intersection would expand them.
-            let mut combined = BooleanBufferBuilder::new(mask.len());
-            let mut row = 0;
-            for run in groups.iter() {
-                if run.skip {
-                    combined.append_n(run.row_count, false);
-                } else {
-                    combined.append_buffer(&mask.slice(row, run.row_count));
-                }
-                row += run.row_count;
-            }
-            RowSelection::from_boolean_buffer(combined.finish())
-        } else {
-            visible.intersection(&groups)
-        }
+    let selection = if let Some(visible) = &visible {
+        validate_visible_row_selection(visible, builder.metadata().file_metadata().num_rows())?;
+        Some(visibility_for_groups(visible, &groups))
     } else {
-        groups
+        None
     };
-    Ok(builder.with_row_selection(selection))
+    let builder = builder.with_row_groups(groups.into_iter().map(|(index, _)| index).collect());
+    Ok(if let Some(selection) = selection {
+        builder.with_row_selection(selection)
+    } else {
+        builder
+    })
 }
 
-fn entity_row_selection(
+// Parquet applies a row selection after restricting row groups. Remove skipped groups'
+// physical ranges from the deletion vector before handing it to the reader.
+fn visibility_for_groups(visible: &RowSelection, groups: &[(usize, Range<usize>)]) -> RowSelection {
+    if let Some(mask) = visible.as_mask() {
+        let rows = groups.iter().map(|(_, range)| range.len()).sum();
+        let mut selected = BooleanBufferBuilder::new(rows);
+        for (_, range) in groups {
+            selected.append_buffer(&mask.slice(range.start, range.len()));
+        }
+        return RowSelection::from_boolean_buffer(selected.finish());
+    }
+
+    let mut row = 0;
+    let mut visible_ranges = visible
+        .iter()
+        .filter_map(|run| {
+            let start = row;
+            row += run.row_count;
+            (!run.skip).then_some(start..row)
+        })
+        .peekable();
+    let mut selected = Vec::new();
+    let mut offset = 0;
+    for (_, group) in groups {
+        while let Some(run) = visible_ranges.peek() {
+            if run.start >= group.end {
+                break;
+            }
+            let start = run.start.max(group.start);
+            let end = run.end.min(group.end);
+            if start < end {
+                selected.push(offset + (start - group.start)..offset + (end - group.start));
+            }
+            if run.end > group.end {
+                break;
+            }
+            visible_ranges.next();
+        }
+        offset += group.len();
+    }
+    RowSelection::from_consecutive_ranges(selected.into_iter(), offset)
+}
+
+fn entity_row_groups(
     metadata: &ParquetMetaData,
     schema: &Schema,
     entity_columns: &[String],
     entities: &[EntityIdentity],
-) -> Option<RowSelection> {
+) -> Option<Vec<(usize, Range<usize>)>> {
     let file = metadata.file_metadata();
     let column_orders = file.column_orders()?;
     let columns: Vec<_> = entity_columns
@@ -91,8 +122,7 @@ fn entity_row_selection(
 
     let mut row = 0usize;
     let mut kept = Vec::new();
-    let mut pruned = false;
-    for group in metadata.row_groups() {
+    for (index, group) in metadata.row_groups().iter().enumerate() {
         let end = row.checked_add(usize::try_from(group.num_rows()).ok()?)?;
         let may_match = entities.iter().any(|identity| {
             identity
@@ -110,14 +140,12 @@ fn entity_row_selection(
                 })
         });
         if may_match {
-            kept.push(row..end);
-        } else {
-            pruned = true;
+            kept.push((index, row..end));
         }
         row = end;
     }
-    (pruned && usize::try_from(file.num_rows()).ok() == Some(row))
-        .then(|| RowSelection::from_consecutive_ranges(kept.into_iter(), row))
+    (kept.len() < metadata.num_row_groups() && usize::try_from(file.num_rows()).ok() == Some(row))
+        .then_some(kept)
 }
 
 fn stats_exclude_value(stats: &Statistics, data_type: &DataType, value: &EntityValue) -> bool {
@@ -161,7 +189,22 @@ fn outside<T: Ord>(value: T, min: Option<T>, max: Option<T>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::buffer::BooleanBuffer;
     use parquet::file::statistics::ValueStatistics;
+
+    #[test]
+    fn visibility_retains_only_physical_ranges_of_kept_groups() {
+        let kept = [(1, 2..5), (3, 8..12)];
+        let visible = RowSelection::from_consecutive_ranges([1..4, 5..9, 10..13].into_iter(), 14);
+        let packed = RowSelection::from_boolean_buffer(BooleanBuffer::collect_bool(14, |row| {
+            (1..4).contains(&row) || (5..9).contains(&row) || (10..13).contains(&row)
+        }));
+        let expected = RowSelection::from_consecutive_ranges([0..2, 3..4, 5..7].into_iter(), 7);
+        assert_eq!(visibility_for_groups(&visible, &kept), expected);
+        let selected = visibility_for_groups(&packed, &kept);
+        assert!(selected.as_mask().is_some());
+        assert_eq!(selected, expected);
+    }
 
     #[test]
     fn unsigned_bounds_use_unsigned_order_and_require_exact_statistics() {
