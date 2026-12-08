@@ -339,6 +339,17 @@ pub enum IndexValue {
 }
 
 impl IndexValue {
+    /// Construct a UTC timestamp from signed microseconds since the Unix epoch.
+    ///
+    /// # Errors
+    /// Returns [`IndexValueError::TimestampMicrosOutOfRange`] if the value is outside
+    /// the supported UTC timestamp range.
+    pub fn timestamp_micros(micros: i64) -> Result<Self, IndexValueError> {
+        DateTime::from_timestamp_micros(micros)
+            .map(Self::Timestamp)
+            .ok_or(IndexValueError::TimestampMicrosOutOfRange { micros })
+    }
+
     /// Stable user-facing domain name.
     pub fn kind_name(&self) -> &'static str {
         match self {
@@ -463,6 +474,12 @@ pub enum IndexSpecError {
 #[derive(Debug, Snafu, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IndexValueError {
+    /// A Unix timestamp in microseconds is outside the supported UTC range.
+    #[snafu(display("Unix timestamp {micros} microseconds is out of range"))]
+    TimestampMicrosOutOfRange {
+        /// Supplied microseconds since the Unix epoch.
+        micros: i64,
+    },
     /// Two values use different ordered domains.
     #[snafu(display("ordered index domain mismatch: left={left}, right={right}"))]
     DomainMismatch {
@@ -651,6 +668,25 @@ mod tests {
                 .unwrap(),
             Ordering::Greater
         );
+    }
+
+    #[test]
+    fn timestamp_micros_accepts_signed_values_and_checks_the_utc_range() {
+        let min = DateTime::<Utc>::MIN_UTC.timestamp_micros();
+        let max = DateTime::<Utc>::MAX_UTC.timestamp_micros();
+        for micros in [min, -1, 0, 1, max] {
+            let IndexValue::Timestamp(timestamp) = IndexValue::timestamp_micros(micros).unwrap()
+            else {
+                panic!("expected a timestamp for {micros} microseconds");
+            };
+            assert_eq!(timestamp.timestamp_micros(), micros);
+        }
+        for micros in [i64::MIN, min - 1, max + 1, i64::MAX] {
+            assert_eq!(
+                IndexValue::timestamp_micros(micros),
+                Err(IndexValueError::TimestampMicrosOutOfRange { micros })
+            );
+        }
     }
 
     #[test]
