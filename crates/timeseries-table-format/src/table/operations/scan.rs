@@ -16,6 +16,8 @@
 //! For nullable-column evolution, the schema is captured with the
 //! selected segments. Each file gets one validated name mapping, applied after
 //! filtering, with typed nulls for absent nullable payload fields.
+mod row_groups;
+
 use std::{collections::BTreeSet, path::Path, pin::Pin, sync::Arc};
 
 use arrow::array::{
@@ -29,7 +31,10 @@ use arrow::datatypes::{DataType, Field, TimeUnit};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, future};
 use parquet::{
-    arrow::async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder},
+    arrow::{
+        arrow_reader::RowSelection,
+        async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder},
+    },
     errors::ParquetError,
 };
 use snafu::{Backtrace, IntoError, prelude::*};
@@ -39,7 +44,6 @@ use crate::batch_schema::{BatchSchemaAlignment, MissingColumnPolicy};
 use crate::coverage::EntityIdentity;
 use crate::formats::parquet::{
     SegmentCoverageError,
-    deletion_vector::with_visible_rows,
     entity_coverage::{entity_arrays, entity_identity_at},
 };
 use crate::metadata::{
@@ -55,11 +59,18 @@ use crate::storage::{self, TableLocation};
 use crate::table::error::ScanSnafu;
 use crate::table::{TableError, TimeSeriesScan, TimeSeriesTable};
 use crate::transaction_log::TableState;
+use row_groups::with_entity_row_group_pruning;
 
 const SCAN_BATCH_SIZE: usize = 8_192;
 
 type SegmentScanStream =
     Pin<Box<dyn futures::Stream<Item = Result<RecordBatch, ScanError>> + Send>>;
+
+#[derive(Default)]
+struct SegmentScanOptions<'a> {
+    canonical_schema: Option<(&'a LogicalSchema, MissingColumnPolicy)>,
+    entities: Option<Arc<BTreeSet<EntityIdentity>>>,
+}
 
 /// Errors from planning or lazily executing a table scan.
 #[derive(Debug, Snafu)]
@@ -355,12 +366,12 @@ fn timestamp_bounds_for_field(
 
 async fn build_segment_scan_stream<S, E>(
     reader: impl AsyncFileReader + Unpin + 'static,
-    selection: Option<parquet::arrow::arrow_reader::RowSelection>,
+    selection: Option<RowSelection>,
     path: String,
     index: &IndexSpec,
     start: S,
     end: E,
-    canonical_schema: Option<(&LogicalSchema, MissingColumnPolicy)>,
+    options: SegmentScanOptions<'_>,
 ) -> Result<SegmentScanStream, ScanError>
 where
     S: Into<IndexValue>,
@@ -377,7 +388,13 @@ where
             path: &path,
             operation: "reading metadata",
         })?;
-    let builder = with_visible_rows(builder, selection).context(ParquetSnafu {
+    let builder = with_entity_row_group_pruning(
+        builder,
+        selection,
+        &index.entity_columns,
+        options.entities.as_deref(),
+    )
+    .context(ParquetSnafu {
         path: &path,
         operation: "validating deletion vector row count",
     })?;
@@ -392,7 +409,8 @@ where
 
     // Parquet omits schema metadata from batches; use the built stream's schema.
     let schema = reader.schema();
-    let alignment = canonical_schema
+    let alignment = options
+        .canonical_schema
         .map(|(table_schema, policy)| {
             let alignment = BatchSchemaAlignment::for_historical_segment(
                 Arc::clone(schema),
@@ -440,6 +458,9 @@ where
     };
 
     let index_column = index_column.to_string();
+    let entity_filter = options
+        .entities
+        .map(|entities| (entities, index.entity_columns.clone(), path.clone()));
 
     let stream = reader
         .then(move |batch_res| {
@@ -525,7 +546,19 @@ where
         })
         .try_filter_map(|batch| future::ready(Ok(batch)));
 
-    Ok(Box::pin(stream))
+    Ok(if let Some((entities, columns, path)) = entity_filter {
+        Box::pin(stream.try_filter_map(move |batch| {
+            let filtered = filter_entity_batch(batch, &entities, &columns, &path);
+            async {
+                if matches!(filtered, Ok(None)) {
+                    tokio::task::yield_now().await;
+                }
+                filtered
+            }
+        }))
+    } else {
+        Box::pin(stream)
+    })
 }
 
 async fn open_segment_scan<S, E>(
@@ -534,7 +567,7 @@ async fn open_segment_scan<S, E>(
     index: &IndexSpec,
     start: S,
     end: E,
-    canonical_schema: Option<(&LogicalSchema, MissingColumnPolicy)>,
+    options: SegmentScanOptions<'_>,
 ) -> Result<SegmentScanStream, ScanError>
 where
     S: Into<IndexValue>,
@@ -554,7 +587,7 @@ where
         index,
         start,
         end,
-        canonical_schema,
+        options,
     )
     .await
 }
@@ -672,34 +705,26 @@ impl TimeSeriesTable {
                 {
                     continue;
                 }
-                let stream = open_segment_scan(
-                    &state.location,
-                    &segment,
-                    &state.index,
-                    state.start.clone(),
-                    state.end.clone(),
-                    state.canonical_schema.as_ref().zip(state.alignment_policy),
-                )
-                .await?;
+                let options = SegmentScanOptions {
+                    canonical_schema: state.canonical_schema.as_ref().zip(state.alignment_policy),
+                    entities: state
+                        .entities
+                        .as_ref()
+                        .filter(|_| {
+                            !matches!(segment.entity_layout, SegmentEntityLayout::Single(_))
+                        })
+                        .cloned(),
+                };
                 state.current = Some(
-                    if let Some(entities) = &state.entities
-                        && !matches!(segment.entity_layout, SegmentEntityLayout::Single(_))
-                    {
-                        let entities = Arc::clone(entities);
-                        let columns = state.index.entity_columns.clone();
-                        let path = segment.path;
-                        Box::pin(stream.try_filter_map(move |batch| {
-                            let filtered = filter_entity_batch(batch, &entities, &columns, &path);
-                            async {
-                                if matches!(filtered, Ok(None)) {
-                                    tokio::task::yield_now().await;
-                                }
-                                filtered
-                            }
-                        }))
-                    } else {
-                        stream
-                    },
+                    open_segment_scan(
+                        &state.location,
+                        &segment,
+                        &state.index,
+                        state.start.clone(),
+                        state.end.clone(),
+                        options,
+                    )
+                    .await?,
                 );
             }
         });
@@ -728,6 +753,7 @@ impl TimeSeriesTable {
     /// Repeated identities are read once, and an empty list returns an empty stream.
     /// Batches and rows have no ordering guarantee.
     /// Mixed segments with verified coverage can be skipped before opening their Parquet files.
+    /// Exact entity statistics can also rule out row groups in multi-entity files.
     ///
     /// # Errors
     /// Returns an error if the table has no entity columns, an identity does not match
@@ -782,16 +808,19 @@ mod tests {
         table::TableMeta,
     };
 
-    use arrow::array::{ArrayRef, Int32Array, StringArray};
     use arrow::datatypes::{Schema, TimeUnit as ArrowTimeUnit};
+    use arrow::{
+        array::{ArrayRef, Int32Array, StringArray},
+        buffer::BooleanBuffer,
+    };
 
     use chrono::{TimeZone, Utc};
     use futures::{FutureExt, StreamExt, future::BoxFuture};
     use parquet::arrow::ArrowWriter;
-    use parquet::arrow::arrow_reader::ArrowReaderOptions;
+    use parquet::arrow::arrow_reader::{ArrowReaderOptions, RowSelector};
     use parquet::errors::Result as ParquetResult;
     use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
-    use parquet::file::properties::WriterProperties;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
     use snafu::ErrorCompat;
     use std::error::Error as _;
@@ -1123,7 +1152,10 @@ mod tests {
             &signed_scan_index(),
             0i64,
             2i64,
-            Some((&canonical, MissingColumnPolicy::FillNullableWithNull)),
+            SegmentScanOptions {
+                canonical_schema: Some((&canonical, MissingColumnPolicy::FillNullableWithNull)),
+                ..Default::default()
+            },
         )
         .await?;
         assert_eq!(stats.read_calls.load(Ordering::SeqCst), 0);
@@ -1146,7 +1178,10 @@ mod tests {
             &signed_scan_index(),
             0i64,
             2i64,
-            Some((&canonical, MissingColumnPolicy::FillNullableWithNull)),
+            SegmentScanOptions {
+                canonical_schema: Some((&canonical, MissingColumnPolicy::FillNullableWithNull)),
+                ..Default::default()
+            },
         )
         .await?;
         assert_eq!(stats.read_calls.load(Ordering::SeqCst), 0);
@@ -1490,7 +1525,7 @@ mod tests {
             &signed_scan_index(),
             0i64,
             2i64,
-            None,
+            SegmentScanOptions::default(),
         )
         .await?;
         assert_eq!(stats.read_calls.load(Ordering::SeqCst), 0);
@@ -1519,7 +1554,7 @@ mod tests {
             &signed_scan_index(),
             0i64,
             2i64,
-            None,
+            SegmentScanOptions::default(),
         )
         .await?;
         assert_eq!(
@@ -1561,7 +1596,7 @@ mod tests {
             &signed_scan_index(),
             0i64,
             2i64,
-            None,
+            SegmentScanOptions::default(),
         )
         .await?;
 
@@ -1797,7 +1832,7 @@ mod tests {
             &timestamp_scan_index(),
             Utc.timestamp_millis_opt(0).single().unwrap(),
             Utc.timestamp_millis_opt(4_000).single().unwrap(),
-            None,
+            SegmentScanOptions::default(),
         )
         .await?;
 
@@ -1828,7 +1863,7 @@ mod tests {
             &timestamp_scan_index(),
             Utc.timestamp_millis_opt(0).single().unwrap(),
             Utc.timestamp_millis_opt(4_000).single().unwrap(),
-            None,
+            SegmentScanOptions::default(),
         )
         .await?;
         let mut timestamps = Vec::new();
@@ -1893,7 +1928,7 @@ mod tests {
             &timestamp_scan_index(),
             Utc.timestamp_millis_opt(10_000).single().unwrap(),
             Utc.timestamp_millis_opt(20_000).single().unwrap(),
-            None,
+            SegmentScanOptions::default(),
         )
         .await?;
 
@@ -1942,7 +1977,7 @@ mod tests {
             &timestamp_scan_index(),
             start,
             end,
-            None,
+            SegmentScanOptions::default(),
         )
         .await
         {
@@ -1986,7 +2021,7 @@ mod tests {
             &timestamp_scan_index(),
             start,
             end,
-            None,
+            SegmentScanOptions::default(),
         )
         .await
         {
@@ -2614,6 +2649,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn entity_row_group_pruning_preserves_physical_deletion_offsets() -> TestResult {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "ts",
+                Arc::new(Int64Array::from_iter_values(0..8)) as ArrayRef,
+            ),
+            (
+                "symbol",
+                Arc::new(StringArray::from(vec![
+                    "A", "A", "A", "A", "B", "B", "A", "A",
+                ])),
+            ),
+            (
+                "adjustment",
+                Arc::new(Int32Array::from(vec![3, 3, 1, 1, 1, 1, 1, 1])),
+            ),
+        ])?;
+        let index = IndexSpec {
+            entity_columns: vec!["symbol".into(), "adjustment".into()],
+            ..signed_scan_index()
+        };
+        let entities = Arc::new(BTreeSet::from([
+            EntityIdentity::try_new(vec!["A".into(), 1i32.into()])?,
+            EntityIdentity::try_new(vec!["Z".into(), 3i32.into()])?,
+        ]));
+
+        for packed_selection in [false, true] {
+            let mut bytes_read = Vec::new();
+            for statistics in [EnabledStatistics::Chunk, EnabledStatistics::None] {
+                let properties = WriterProperties::builder()
+                    .set_max_row_group_row_count(Some(2))
+                    .set_statistics_enabled(statistics)
+                    .build();
+                let mut writer =
+                    ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties))?;
+                writer.write(&batch)?;
+                let (reader, stats) = TrackingReader::new(writer.into_inner()?.into());
+                let selection = if packed_selection {
+                    RowSelection::from_boolean_buffer(BooleanBuffer::collect_bool(8, |row| {
+                        row != 2 && row != 7
+                    }))
+                } else {
+                    vec![
+                        RowSelector::select(2),
+                        RowSelector::skip(1),
+                        RowSelector::select(4),
+                        RowSelector::skip(1),
+                    ]
+                    .into()
+                };
+                let stream = build_segment_scan_stream(
+                    reader,
+                    Some(selection),
+                    "entity-groups.parquet".into(),
+                    &index,
+                    0i64,
+                    8i64,
+                    SegmentScanOptions {
+                        entities: Some(Arc::clone(&entities)),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                let batches = stream.try_collect::<Vec<_>>().await?;
+                let rows: Vec<_> = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap()
+                            .iter()
+                            .flatten()
+                    })
+                    .collect();
+                assert_eq!(rows, [3, 6]);
+                let expected_reads = if statistics == EnabledStatistics::Chunk {
+                    2
+                } else {
+                    4
+                };
+                assert_eq!(stats.read_calls.load(Ordering::SeqCst), expected_reads);
+                bytes_read.push(stats.bytes_read.load(Ordering::SeqCst));
+            }
+            assert!(
+                bytes_read[0] < bytes_read[1],
+                "pruning must avoid reading row group data: {bytes_read:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn scan_entities_filters_visible_composite_keys_and_skips_unrelated_files() -> TestResult
     {
         let batch =
@@ -2647,7 +2776,9 @@ mod tests {
                 LogicalSchema::try_from_arrow_schema(initial.schema().as_ref())?,
             );
             let mut table = TimeSeriesTable::create(TableLocation::local(tmp.path()), meta).await?;
-            table.append(initial).await?;
+            table
+                .append(crate::AppendRequest::new(initial).max_rows_per_row_group(1))
+                .await?;
             if sorted {
                 table.optimize_sorted().await?;
                 table

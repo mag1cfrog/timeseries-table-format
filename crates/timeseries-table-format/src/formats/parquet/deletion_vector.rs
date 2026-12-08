@@ -75,13 +75,20 @@ pub(crate) fn with_visible_rows<T>(
     let Some(selection) = selection else {
         return Ok(builder);
     };
+    validate_visible_row_selection(&selection, builder.metadata().file_metadata().num_rows())?;
+    Ok(builder.with_row_selection(selection))
+}
+
+pub(crate) fn validate_visible_row_selection(
+    selection: &RowSelection,
+    file_rows: i64,
+) -> ParquetResult<()> {
     // Iterating a packed selection would materialize all of its runs.
     let expected = match selection.as_mask() {
         Some(mask) => mask.len(),
         None => selection.iter().map(|run| run.row_count).sum(),
     };
-    validate_physical_row_count(expected, builder.metadata().file_metadata().num_rows())?;
-    Ok(builder.with_row_selection(selection))
+    validate_physical_row_count(expected, file_rows)
 }
 
 fn select_visible_rows(deleted: &Coverage, physical_rows: usize) -> RowSelection {
