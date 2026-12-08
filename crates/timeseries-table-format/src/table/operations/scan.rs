@@ -753,6 +753,11 @@ impl TimeSeriesTable {
     /// Scan the time-series table for record batches overlapping `[start, end)`,
     /// returning a stream of filtered batches from the segments covering that range.
     ///
+    /// Use `i64` bounds for `int64` indexes and `u64` bounds for `uint64` indexes.
+    /// For timestamp indexes, pass `DateTime<Utc>` bounds or construct them from
+    /// Unix timestamps with [`IndexValue::timestamp_millis`],
+    /// [`IndexValue::timestamp_micros`], or [`IndexValue::timestamp_nanos`].
+    ///
     /// Input rows need not be ordered. The returned batches and rows have no
     /// ordering guarantee; callers that need ordered results must sort them.
     ///
@@ -2182,8 +2187,8 @@ mod tests {
 
         append_parquet_fixture(&mut table, rel).await?;
 
-        let start = Utc.timestamp_millis_opt(1_000).single().expect("valid ts");
-        let end = Utc.timestamp_millis_opt(2_000).single().expect("valid ts");
+        let start = IndexValue::timestamp_millis(1_000)?;
+        let end = IndexValue::timestamp_millis(2_000)?;
         let rows = collect_scan_rows(&table, start, end).await?;
         assert_eq!(rows, vec![(1_000, "A".to_string(), 10.0)]);
 
@@ -2274,24 +2279,33 @@ mod tests {
         write_arrow_parquet_with_unit(
             &path,
             ArrowTimeUnit::Microsecond,
-            &[Some(1_000_000), Some(2_000_000), Some(3_000_000)],
+            &[Some(1_000_001), Some(2_000_001), Some(3_000_001)],
             &["A", "B", "C"],
             &[1.0, 2.0, 3.0],
         )?;
 
         append_parquet_fixture(&mut table, rel).await?;
 
-        let start = Utc
-            .timestamp_opt(1, 500_000_000)
-            .single()
-            .expect("valid start");
-        let end = Utc
-            .timestamp_opt(2, 500_000_000)
-            .single()
-            .expect("valid end");
+        let start = IndexValue::timestamp_micros(2_000_001)?;
+        let end = IndexValue::timestamp_micros(3_000_001)?;
         let rows = collect_scan_rows(&table, start, end).await?;
 
-        assert_eq!(rows, vec![(2_000_000, "B".to_string(), 2.0)]);
+        assert_eq!(rows, vec![(2_000_001, "B".to_string(), 2.0)]);
+
+        let Err(TableError::Scan { source }) = table.scan_range(2_000_001i64, 3_000_001i64).await
+        else {
+            panic!("expected integer bounds to fail for a timestamp index");
+        };
+        assert!(matches!(
+            source.as_ref(),
+            ScanError::InvalidRange {
+                source: IndexValueError::KindMismatch {
+                    expected: "timestamp",
+                    actual: "int64"
+                },
+                ..
+            }
+        ));
         Ok(())
     }
 
@@ -2331,8 +2345,8 @@ mod tests {
         let rows = collect_scan_rows(&table, start, end).await?;
 
         assert_eq!(rows, vec![(1_500_000_000, "B".to_string(), 2.0)]);
-        let start = DateTime::from_timestamp_nanos(i64::MIN);
-        let end = DateTime::from_timestamp_nanos(i64::MIN + 1);
+        let start = IndexValue::timestamp_nanos(i64::MIN);
+        let end = IndexValue::timestamp_nanos(i64::MIN + 1);
         assert_eq!(
             collect_scan_rows(&table, start, end).await?,
             vec![(i64::MIN, "A".to_string(), 1.0)]

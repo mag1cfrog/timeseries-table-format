@@ -753,10 +753,10 @@ pub(crate) fn make_basic_table_meta() -> TableMeta {
 
 pub(crate) async fn collect_scan_rows(
     table: &TimeSeriesTable,
-    ts_start: DateTime<Utc>,
-    ts_end: DateTime<Utc>,
+    start: impl Into<crate::IndexValue>,
+    end: impl Into<crate::IndexValue>,
 ) -> Result<Vec<(i64, String, f64)>, TableError> {
-    let mut stream = table.scan_range(ts_start, ts_end).await?;
+    let mut stream = table.scan_range(start, end).await?;
     let mut rows = Vec::new();
 
     while let Some(batch_res) = stream.next().await {
