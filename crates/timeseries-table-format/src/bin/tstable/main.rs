@@ -687,9 +687,8 @@ async fn cmd_vacuum(table: &Path, older_than: DateTime<Utc>, apply: bool) -> Cli
     let report = match table_handle.vacuum(older_than, mode).await {
         Ok(report) => report,
         Err(source) => {
-            if let timeseries_table_format::table::TableError::Vacuum {
-                source: VacuumError::Delete { partial_report, .. },
-            } = &source
+            if let timeseries_table_format::table::TableError::Vacuum { source } = &source
+                && let VacuumError::Delete { partial_report, .. } = source.as_ref()
             {
                 print_vacuum_report(partial_report);
             }

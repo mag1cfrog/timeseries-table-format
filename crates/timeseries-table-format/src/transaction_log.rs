@@ -355,7 +355,7 @@ pub enum CommitError {
         /// Rejected persisted layout.
         layout: SegmentEntityLayout,
         /// Backtrace captured while rebuilding table state.
-        backtrace: Backtrace,
+        backtrace: Box<Backtrace>,
     },
 
     /// Incrementing the transaction-log version would overflow `u64`.
@@ -401,8 +401,8 @@ pub enum CommitError {
         /// Path of the commit whose CURRENT update may not survive power loss.
         commit_path: String,
         /// Directory synchronization failure after publication.
-        #[snafu(backtrace)]
-        source: StorageError,
+        #[snafu(source(from(StorageError, Box::new)), backtrace)]
+        source: Box<StorageError>,
     },
 }
 

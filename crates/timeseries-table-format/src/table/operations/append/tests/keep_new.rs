@@ -256,14 +256,13 @@ async fn keep_new_recomputes_replacements_after_a_concurrent_append() -> TestRes
     let original = winner.append(timestamp_only_batch(1)?).await?;
     let incoming = timestamp_only_batch_with_millis([1, 60_001])?;
     let strict = AppendRequest::new(incoming.clone()).commit_retries(0);
-    assert!(matches!(
-        stale.append_keep_new(strict).await,
-        Err(TableError::Append {
-            source: AppendError::Commit {
+    assert!(
+        matches!(stale.append_keep_new(strict).await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::Commit {
                 source: CommitError::Conflict { .. }
-            }
-        })
-    ));
+            }))
+    );
     let report = stale.append_keep_new(incoming).await?;
     assert_eq!(report.starting_version, original.committed_version);
     assert_eq!(stale.state().segments.len(), 1);
@@ -457,20 +456,21 @@ async fn keep_new_rejects_missing_input_keys_and_preserves_old_rows_without_keys
             None,
         ]))],
     )?;
-    assert!(matches!(
-        table.append_keep_new(batch.clone()).await,
-        Err(TableError::Append {
-            source: AppendError::NullKeepNewIndex { .. }
-        })
-    ));
+    assert!(
+        matches!(table.append_keep_new(batch.clone()).await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::NullKeepNewIndex { .. }))
+    );
     table.append(batch.clone()).await?;
     let old = table.state().clone();
     let duplicate = vec![batch.slice(0, 1), batch.slice(0, 1)];
-    assert!(
-        matches!(table.append_keep_new(duplicate).await, Err(TableError::Append {
-        source: AppendError::GeneratedSegmentCoverage { source, .. }
-    }) if matches!(*source, SegmentCoverageError::DuplicateIndexInterval { .. }))
-    );
+    assert!(match table.append_keep_new(duplicate).await {
+        Err(TableError::Append {
+            source: boxed_source,
+        }) =>
+            matches!(*boxed_source, AppendError::GeneratedSegmentCoverage { source, .. } if matches!(*source, SegmentCoverageError::DuplicateIndexInterval { .. })),
+        _ => false,
+    });
     assert_eq!(table.state(), &old);
     table.append_keep_new(batch.slice(0, 1)).await?;
     let path = old.segments.keys().next().unwrap();
@@ -638,16 +638,13 @@ async fn masked_append_conflict_cleans_sidecars_and_corrupt_masks_fail_closed() 
     let files = coverage_files(temp.path())?;
     let data = data_files(temp.path())?;
     let batch = timestamp_only_batch_with_millis([1])?;
-    assert!(matches!(
-        stale
-            .append_keep_new(AppendRequest::new(batch.clone()).commit_retries(0))
-            .await,
-        Err(TableError::Append {
-            source: AppendError::Commit {
-                source: CommitError::Conflict { .. }
-            }
-        })
-    ));
+    assert!(matches!(stale
+        .append_keep_new(AppendRequest::new(batch.clone()).commit_retries(0))
+        .await, Err(TableError::Append {
+        source: boxed_source
+    }) if matches!(*boxed_source, AppendError::Commit {
+            source: CommitError::Conflict { .. }
+        })));
     assert_eq!(coverage_files(temp.path())?, files);
     assert_eq!(data_files(temp.path())?, data);
     table.append_keep_new(batch).await?;

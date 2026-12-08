@@ -288,14 +288,11 @@ mod tests {
         );
 
         std::fs::write(dir.path().join(layout::commit_rel_path(2)), b"{}")?;
-        assert!(matches!(
-            table.versions_to_retain_since(cutoff).await,
-            Err(TableError::StateAccess {
-                source: TableStateAccessError::Commit {
-                    source: CommitError::CommitDeserialization { version: 2, .. }
-                }
-            })
-        ));
+        assert!(
+            matches!(table.versions_to_retain_since(cutoff).await, Err(TableError::StateAccess { source }) if matches!(source.as_ref(), TableStateAccessError::Commit {
+                source: CommitError::CommitDeserialization { version: 2, .. }
+            }))
+        );
         Ok(())
     }
 
@@ -400,17 +397,12 @@ mod tests {
         let current_path = current_tmp.path().join(layout::current_rel_path());
         std::fs::remove_file(&current_path)?;
         std::fs::create_dir(&current_path)?;
-        assert!(matches!(
-            current_table
-                .current_version()
-                .await
-                .expect_err("unreadable CURRENT must fail"),
-            TableError::StateAccess {
-                source: TableStateAccessError::Commit {
-                    source: CommitError::Storage { .. }
-                }
-            }
-        ));
+        assert!(matches!(current_table
+        .current_version()
+        .await
+        .expect_err("unreadable CURRENT must fail"), TableError::StateAccess { source } if matches!(source.as_ref(), TableStateAccessError::Commit {
+            source: CommitError::Storage { .. }
+        })));
 
         let refresh_tmp = TempDir::new()?;
         let mut table = TimeSeriesTable::create(
@@ -424,17 +416,12 @@ mod tests {
             b"not json",
         )?;
         std::fs::write(refresh_tmp.path().join(layout::current_rel_path()), b"2\n")?;
-        assert!(matches!(
-            table
-                .load_latest_state()
-                .await
-                .expect_err("corrupt commit must fail"),
-            TableError::StateAccess {
-                source: TableStateAccessError::Commit {
-                    source: CommitError::CommitDeserialization { .. }
-                }
-            }
-        ));
+        assert!(matches!(table
+        .load_latest_state()
+        .await
+        .expect_err("corrupt commit must fail"), TableError::StateAccess { source } if matches!(source.as_ref(), TableStateAccessError::Commit {
+            source: CommitError::CommitDeserialization { .. }
+        })));
         assert!(table.refresh().await.is_err());
         assert_eq!(table.state(), &state_before);
         Ok(())
@@ -452,25 +439,17 @@ mod tests {
             .commit_with_expected_version(1, vec![LogAction::UpdateTableMeta(generic_meta)])
             .await?;
 
-        assert!(matches!(
-            table
-                .load_latest_state()
-                .await
-                .expect_err("generic update must fail"),
-            TableError::StateAccess {
-                source: TableStateAccessError::Commit {
-                    source: CommitError::SchemaEvolution { .. }
-                }
-            }
-        ));
-        assert!(matches!(
-            table.refresh().await.expect_err("generic update must fail"),
-            TableError::StateAccess {
-                source: TableStateAccessError::Commit {
-                    source: CommitError::SchemaEvolution { .. }
-                }
-            }
-        ));
+        assert!(matches!(table
+        .load_latest_state()
+        .await
+        .expect_err("generic update must fail"), TableError::StateAccess { source } if matches!(source.as_ref(), TableStateAccessError::Commit {
+            source: CommitError::SchemaEvolution { .. }
+        })));
+        assert!(
+            matches!(table.refresh().await.expect_err("generic update must fail"), TableError::StateAccess { source } if matches!(source.as_ref(), TableStateAccessError::Commit {
+                source: CommitError::SchemaEvolution { .. }
+            }))
+        );
         assert_eq!(table.state(), &state_before);
         Ok(())
     }
@@ -502,18 +481,19 @@ mod tests {
                 .await?,
             0.0
         );
-        assert!(matches!(
-            table
-                .optimize()
-                .await
-                .expect_err("unknown writer feature must reject optimize after refresh"),
+        assert!(match table
+            .optimize()
+            .await
+            .expect_err("unknown writer feature must reject optimize after refresh")
+        {
             TableError::Optimize {
-                source: OptimizeError::Protocol {
+                source: boxed_source,
+            } => matches!(*boxed_source, OptimizeError::Protocol {
                     source: TableProtocolError::UnsupportedWriterFeatures { features },
                     ..
-                }
-            } if features == ["future_writer"]
-        ));
+                } if features == ["future_writer"]),
+            _ => false,
+        });
 
         let state_before_reader_upgrade = table.state().clone();
         let mut reader_meta = writer_meta;
@@ -524,20 +504,21 @@ mod tests {
             .commit_with_expected_version(2, vec![LogAction::UpdateTableMeta(reader_meta)])
             .await?;
 
-        assert!(matches!(
-            table
-                .refresh()
-                .await
-                .expect_err("unknown reader feature must reject refresh"),
+        assert!(match table
+            .refresh()
+            .await
+            .expect_err("unknown reader feature must reject refresh")
+        {
             TableError::StateAccess {
-                source: TableStateAccessError::Commit {
+                source: boxed_source,
+            } => matches!(*boxed_source, TableStateAccessError::Commit {
                     source: CommitError::Protocol {
                         source: TableProtocolError::UnsupportedReaderFeatures { features },
                         ..
                     }
-                }
-            } if features == ["future_reader"]
-        ));
+                } if features == ["future_reader"]),
+            _ => false,
+        });
         assert_eq!(table.state(), &state_before_reader_upgrade);
         Ok(())
     }

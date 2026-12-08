@@ -430,12 +430,13 @@ async fn vacuum_reclaims_compaction_inputs_only_after_their_last_snapshot_expire
         reopened.versions_to_retain_since(old).await?,
         latest..=latest
     );
-    assert!(matches!(
-        before.versions_to_retain_since(old).await,
+    assert!(match before.versions_to_retain_since(old).await {
         Err(TableError::StateAccess {
-            source: crate::TableStateAccessError::SnapshotExpired { version, oldest }
-        }) if version == compact.starting_version && oldest == latest
-    ));
+            source: boxed_source,
+        }) =>
+            matches!(*boxed_source, crate::TableStateAccessError::SnapshotExpired { version, oldest } if version == compact.starting_version && oldest == latest),
+        _ => false,
+    });
     assert_eq!(
         reopened
             .vacuum(later_cutoff, VacuumMode::Apply)
@@ -467,12 +468,13 @@ async fn expired_handle_rejects_new_range_scans_until_refreshed() -> TestResult 
     assert_eq!(applied.deleted_files, 0);
     let start = utc_datetime(1970, 1, 1, 0, 0, 0);
     let end = utc_datetime(1970, 1, 2, 0, 0, 0);
-    assert!(matches!(
-        reader.scan_range(start, end).await,
+    assert!(match reader.scan_range(start, end).await {
         Err(TableError::StateAccess {
-            source: TableStateAccessError::SnapshotExpired { version, oldest }
-        }) if version == compact.starting_version && oldest == compact.committed_version
-    ));
+            source: boxed_source,
+        }) =>
+            matches!(*boxed_source, TableStateAccessError::SnapshotExpired { version, oldest } if version == compact.starting_version && oldest == compact.committed_version),
+        _ => false,
+    });
     assert!(reader.refresh().await?);
     assert_eq!(rows(&reader).await?, expected);
     Ok(())
@@ -489,22 +491,16 @@ async fn stale_maintenance_handles_fail_before_creating_rewrites() -> TestResult
             vec![LogAction::UpdateTableMeta(stale.state().table_meta.clone())],
         )
         .await?;
-    assert!(matches!(
-        stale.compact().await,
-        Err(TableError::Compact {
-            source: CompactError::Commit {
-                source: CommitError::Conflict { .. }
-            }
-        })
-    ));
-    assert!(matches!(
-        stale.optimize().await,
-        Err(TableError::Optimize {
-            source: crate::table::OptimizeError::Commit {
-                source: CommitError::Conflict { .. }
-            }
-        })
-    ));
+    assert!(
+        matches!(stale.compact().await, Err(TableError::Compact { source }) if matches!(source.as_ref(), CompactError::Commit {
+            source: CommitError::Conflict { .. }
+        }))
+    );
+    assert!(
+        matches!(stale.optimize().await, Err(TableError::Optimize { source }) if matches!(source.as_ref(), crate::table::OptimizeError::Commit {
+            source: CommitError::Conflict { .. }
+        }))
+    );
     assert!(!dir.path().join(layout::ENTITY_REWRITE_DATA_DIR).exists());
     assert_eq!(stale.state().version, version);
     Ok(())
@@ -556,12 +552,18 @@ async fn expired_compaction_and_optimization_report_the_winning_version() -> Tes
         pause.release();
         let error = staging.await.unwrap_err();
         let conflict = match error {
-            TableError::Optimize {
-                source: OptimizeError::Commit { source },
-            } if optimize => source,
-            TableError::Compact {
-                source: CompactError::Commit { source },
-            } if !optimize => source,
+            TableError::Optimize { source } if optimize => {
+                let OptimizeError::Commit { source } = *source else {
+                    panic!("expected version conflict: {source}");
+                };
+                source
+            }
+            TableError::Compact { source } if !optimize => {
+                let CompactError::Commit { source } = *source else {
+                    panic!("expected version conflict: {source}");
+                };
+                source
+            }
             other => panic!("expected version conflict: {other}"),
         };
         assert!(
@@ -597,14 +599,11 @@ async fn stale_writer_cleans_its_own_files_and_keeps_winners_readable() -> TestR
     }
     expected.sort();
     pause.release();
-    assert!(matches!(
-        compaction.await,
-        Err(TableError::Compact {
-            source: CompactError::Commit {
-                source: CommitError::Conflict { .. }
-            }
-        })
-    ));
+    assert!(
+        matches!(compaction.await, Err(TableError::Compact { source }) if matches!(source.as_ref(), CompactError::Commit {
+            source: CommitError::Conflict { .. }
+        }))
+    );
     assert_eq!(stale.state(), &previous);
     assert_eq!(expected, artifacts(&winner).await?);
     assert_eq!(rows(&winner).await?, rows(&stale).await?);
@@ -627,11 +626,11 @@ async fn uncertain_publication_keeps_replacements_and_leaves_handle_on_old_snaps
                 true,
             );
         }
-        let Err(TableError::Compact {
-            source: CompactError::Commit { source },
-        }) = table.compact().await
-        else {
+        let Err(TableError::Compact { source }) = table.compact().await else {
             panic!("expected uncertain commit");
+        };
+        let CompactError::Commit { source } = *source else {
+            panic!("unexpected compact error: {source:?}");
         };
         assert!(source.may_have_committed());
         assert_eq!(
@@ -695,11 +694,11 @@ async fn rollback_reports_both_commit_and_cleanup_failure() -> TestResult {
         false,
     );
     storage::inject_cleanup_failure(dir.path().join(layout::ENTITY_REWRITE_DATA_DIR));
-    let Err(TableError::Compact {
-        source: CompactError::Cleanup { source, failures },
-    }) = table.compact().await
-    else {
+    let Err(TableError::Compact { source }) = table.compact().await else {
         panic!("expected commit and cleanup errors");
+    };
+    let CompactError::Cleanup { source, failures } = *source else {
+        panic!("unexpected compact error: {source:?}");
     };
     assert!(matches!(*source, CompactError::Commit { source } if !source.may_have_committed()));
     assert_eq!(failures.len(), 1);
@@ -723,20 +722,14 @@ async fn no_op_checks_version_and_writer_protocol() -> TestResult {
             vec![LogAction::UpdateTableMeta(meta)],
         )
         .await?;
-    assert!(matches!(
-        stale.compact().await,
-        Err(TableError::Compact {
-            source: CompactError::Commit {
-                source: CommitError::Conflict { .. }
-            }
-        })
-    ));
+    assert!(
+        matches!(stale.compact().await, Err(TableError::Compact { source }) if matches!(source.as_ref(), CompactError::Commit {
+            source: CommitError::Conflict { .. }
+        }))
+    );
     table.refresh().await?;
-    assert!(matches!(
-        table.compact().await,
-        Err(TableError::Compact {
-            source: CompactError::Protocol { .. }
-        })
-    ));
+    assert!(
+        matches!(table.compact().await, Err(TableError::Compact { source }) if matches!(source.as_ref(), CompactError::Protocol { .. }))
+    );
     Ok(())
 }

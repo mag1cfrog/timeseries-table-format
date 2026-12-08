@@ -9,10 +9,10 @@ fn external_error_mapping_preserves_scan_hierarchy() {
 
     let storage = StorageLocation::parse("").expect_err("empty location must fail");
     let error = df_external(TableError::Scan {
-        source: ScanError::Storage {
+        source: Box::new(ScanError::Storage {
             path: "data/missing.parquet".to_string(),
             source: Box::new(storage),
-        },
+        }),
     });
 
     let DataFusionError::External(source) = error else {
@@ -20,9 +20,8 @@ fn external_error_mapping_preserves_scan_hierarchy() {
     };
     assert!(matches!(
         source.downcast_ref::<TableError>(),
-        Some(TableError::Scan {
-            source: ScanError::Storage { path, .. }
-        }) if path == "data/missing.parquet"
+        Some(TableError::Scan { source })
+            if matches!(source.as_ref(), ScanError::Storage { path, .. } if path == "data/missing.parquet")
     ));
 }
 

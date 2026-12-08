@@ -271,9 +271,13 @@ mod tests {
             if valid {
                 result?;
             } else {
-                assert!(matches!(result, Err(TableError::Create {
-                    source: CreateTableError::SchemaValidation { source, .. }
-                }) if matches!(*source, SchemaCompatibilityError::IndexGranularityTooFine { .. })));
+                assert!(match result {
+                    Err(TableError::Create {
+                        source: boxed_source,
+                    }) =>
+                        matches!(*boxed_source, CreateTableError::SchemaValidation { source, .. } if matches!(*source, SchemaCompatibilityError::IndexGranularityTooFine { .. })),
+                    _ => false,
+                });
                 assert!(!tmp.path().join(layout::log_rel_dir()).exists());
             }
         }
@@ -291,18 +295,18 @@ mod tests {
             let error = TimeSeriesTable::create(location.clone(), meta)
                 .await
                 .expect_err("unsupported protocol version must fail");
-            assert!(matches!(
-                error,
+            assert!(match error {
                 TableError::Create {
-                    source: CreateTableError::Protocol {
+                    source: boxed_source,
+                } => matches!(*boxed_source, CreateTableError::Protocol {
                         source: TableProtocolError::UnsupportedVersion {
                             expected: TABLE_PROTOCOL_VERSION,
                             found: actual,
                         },
                         ..
-                    }
-                } if actual == u64::from(found)
-            ));
+                    } if actual == u64::from(found)),
+                _ => false,
+            });
         }
 
         let mut unsupported = make_basic_table_meta();
@@ -312,62 +316,58 @@ mod tests {
         let error = TimeSeriesTable::create(location.clone(), unsupported)
             .await
             .expect_err("unsupported writer feature must fail");
-        assert!(matches!(
-            error,
+        assert!(match error {
             TableError::Create {
-                source: CreateTableError::Protocol {
+                source: boxed_source,
+            } => matches!(*boxed_source, CreateTableError::Protocol {
                     source: TableProtocolError::UnsupportedWriterFeatures { features },
                     ..
-                }
-            } if features == ["future_writer"]
-        ));
+                } if features == ["future_writer"]),
+            _ => false,
+        });
 
         let mut invalid_index = make_basic_table_meta();
         let TableKind::TimeSeries(index) = &mut invalid_index.kind else {
             unreachable!("test metadata is time-series");
         };
         index.entity_columns = vec![index.column.clone()];
-        assert!(matches!(
-            TimeSeriesTable::create(location.clone(), invalid_index)
-                .await
-                .expect_err("invalid ordered index must fail"),
-            TableError::Create {
-                source: CreateTableError::IndexSpecValidation {
-                    source: IndexSpecError::EntityColumnMatchesIndex { .. },
-                    ..
-                }
-            }
-        ));
+        assert!(
+            matches!(TimeSeriesTable::create(location.clone(), invalid_index)
+            .await
+            .expect_err("invalid ordered index must fail"), TableError::Create { source } if matches!(source.as_ref(), CreateTableError::IndexSpecValidation {
+                source: IndexSpecError::EntityColumnMatchesIndex { .. },
+                ..
+            }))
+        );
 
         let mut invalid_schema = make_basic_table_meta();
         let TableKind::TimeSeries(index) = &mut invalid_schema.kind else {
             unreachable!("test metadata is time-series");
         };
         index.entity_columns = vec!["price".to_string()];
-        assert!(matches!(
-            TimeSeriesTable::create(location.clone(), invalid_schema)
+        assert!(
+            match TimeSeriesTable::create(location.clone(), invalid_schema)
                 .await
-                .expect_err("unsupported entity type must fail"),
-            TableError::Create {
-                source: CreateTableError::SchemaValidation { source, .. }
-            } if matches!(
-                *source,
-                SchemaCompatibilityError::UnsupportedEntityColumnType { .. }
-            )
-        ));
+                .expect_err("unsupported entity type must fail")
+            {
+                TableError::Create {
+                    source: boxed_source,
+                } =>
+                    matches!(*boxed_source, CreateTableError::SchemaValidation { source, .. } if matches!(
+                        *source,
+                        SchemaCompatibilityError::UnsupportedEntityColumnType { .. }
+                    )),
+                _ => false,
+            }
+        );
 
         let mut generic = make_basic_table_meta();
         generic.kind = TableKind::Generic;
-        assert!(matches!(
-            TimeSeriesTable::create(location, generic)
-                .await
-                .expect_err("generic metadata must fail"),
-            TableError::Create {
-                source: CreateTableError::NotTimeSeries {
-                    kind: TableKind::Generic
-                }
-            }
-        ));
+        assert!(matches!(TimeSeriesTable::create(location, generic)
+        .await
+        .expect_err("generic metadata must fail"), TableError::Create { source } if matches!(source.as_ref(), CreateTableError::NotTimeSeries {
+            kind: TableKind::Generic
+        })));
         assert!(!tmp.path().join(layout::log_rel_dir()).exists());
         Ok(())
     }
@@ -379,14 +379,9 @@ mod tests {
         let meta = make_basic_table_meta();
         TimeSeriesTable::create(location.clone(), meta.clone()).await?;
 
-        assert!(matches!(
-            TimeSeriesTable::create(location, meta)
+        assert!(matches!(TimeSeriesTable::create(location, meta)
                 .await
-                .expect_err("existing table must fail"),
-            TableError::Create {
-                source: CreateTableError::AlreadyExists { current_version: 1 }
-            }
-        ));
+                .expect_err("existing table must fail"), TableError::Create { source } if matches!(source.as_ref(), CreateTableError::AlreadyExists { current_version: 1 })));
         Ok(())
     }
 }

@@ -18,6 +18,7 @@ use super::operations::{
 /// Each variant carries enough context for callers to surface actionable
 /// messages to users or implement retries where appropriate (for example,
 /// conflicts on optimistic concurrency control).
+/// Larger operation errors are boxed so callers can add their own context by value.
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 #[non_exhaustive]
@@ -26,39 +27,39 @@ pub enum TableError {
     #[snafu(display("Row update failed: {source}"))]
     UpdateRows {
         /// Complete row-update failure.
-        #[snafu(source, backtrace)]
-        source: UpdateRowsError,
+        #[snafu(source(from(UpdateRowsError, Box::new)), backtrace)]
+        source: Box<UpdateRowsError>,
     },
     /// A nullable-column addition failed.
     #[snafu(display("Column addition failed: {source}"))]
     AddColumns {
         /// Complete column-addition failure.
-        #[snafu(source, backtrace)]
-        source: AddColumnsError,
+        #[snafu(source(from(AddColumnsError, Box::new)), backtrace)]
+        source: Box<AddColumnsError>,
     },
 
     /// A table creation operation failed.
     #[snafu(display("Table creation failed: {source}"))]
     Create {
         /// Complete table creation failure.
-        #[snafu(source, backtrace)]
-        source: CreateTableError,
+        #[snafu(source(from(CreateTableError, Box::new)), backtrace)]
+        source: Box<CreateTableError>,
     },
 
     /// Publishing a table state checkpoint failed.
     #[snafu(display("Checkpoint failed: {source}"))]
     Checkpoint {
         /// Complete checkpoint publication failure.
-        #[snafu(source, backtrace)]
-        source: CheckpointError,
+        #[snafu(source(from(CheckpointError, Box::new)), backtrace)]
+        source: Box<CheckpointError>,
     },
 
     /// A table open operation failed.
     #[snafu(display("Table open failed: {source}"))]
     Open {
         /// Complete table open failure.
-        #[snafu(source, backtrace)]
-        source: OpenTableError,
+        #[snafu(source(from(OpenTableError, Box::new)), backtrace)]
+        source: Box<OpenTableError>,
     },
 
     /// A table state access or refresh operation failed.
@@ -70,24 +71,24 @@ pub enum TableError {
     #[snafu(display("Table state access failed: {source}"))]
     StateAccess {
         /// Complete state-access failure.
-        #[snafu(source, backtrace)]
-        source: TableStateAccessError,
+        #[snafu(source(from(TableStateAccessError, Box::new)), backtrace)]
+        source: Box<TableStateAccessError>,
     },
 
     /// An append operation failed.
     #[snafu(display("Append failed: {source}"))]
     Append {
         /// Complete append-owned failure.
-        #[snafu(source, backtrace)]
-        source: AppendError,
+        #[snafu(source(from(AppendError, Box::new)), backtrace)]
+        source: Box<AppendError>,
     },
 
     /// A table scan failed during planning or lazy execution.
     #[snafu(display("Table scan failed: {source}"))]
     Scan {
         /// Complete scan operation error.
-        #[snafu(source, backtrace)]
-        source: ScanError,
+        #[snafu(source(from(ScanError, Box::new)), backtrace)]
+        source: Box<ScanError>,
     },
 
     /// A table coverage query failed.
@@ -102,24 +103,24 @@ pub enum TableError {
     #[snafu(display("Compaction failed: {source}"))]
     Compact {
         /// Complete planning, staging, or publication failure.
-        #[snafu(source, backtrace)]
-        source: CompactError,
+        #[snafu(source(from(CompactError, Box::new)), backtrace)]
+        source: Box<CompactError>,
     },
 
     /// An entity-layout optimization operation failed.
     #[snafu(display("Entity-layout optimization failed: {source}"))]
     Optimize {
         /// Complete optimization-owned failure.
-        #[snafu(source, backtrace)]
-        source: OptimizeError,
+        #[snafu(source(from(OptimizeError, Box::new)), backtrace)]
+        source: Box<OptimizeError>,
     },
 
     /// A vacuum operation failed.
     #[snafu(display("Vacuum failed: {source}"))]
     Vacuum {
         /// Complete vacuum-owned failure.
-        #[snafu(source, backtrace)]
-        source: VacuumError,
+        #[snafu(source(from(VacuumError, Box::new)), backtrace)]
+        source: Box<VacuumError>,
     },
 }
 
@@ -141,6 +142,41 @@ mod tests {
     use crate::transaction_log::CommitError;
 
     use super::*;
+
+    #[test]
+    fn table_error_fits_in_a_downstream_snafu_error() {
+        #[derive(Debug, Snafu)]
+        enum DownstreamError {
+            #[snafu(display("Failed to {what} table {table}: {source}"))]
+            Table {
+                what: &'static str,
+                table: &'static str,
+                source: TableError,
+            },
+            #[snafu(display("Invalid market"))]
+            InvalidMarket,
+        }
+
+        #[deny(clippy::result_large_err)]
+        fn append() -> Result<(), DownstreamError> {
+            Err(AppendSnafu.into_error(AppendError::EmptyInput)).context(TableSnafu {
+                what: "append a batch",
+                table: "market prices",
+            })
+        }
+
+        const {
+            assert!(size_of::<TableError>() <= 64);
+            assert!(size_of::<DownstreamError>() <= 96);
+        }
+        let error = append().unwrap_err();
+        assert!(
+            error
+                .source()
+                .is_some_and(|source| source.is::<TableError>())
+        );
+        assert!(DownstreamError::InvalidMarket.source().is_none());
+    }
 
     #[test]
     fn update_wrappers_preserve_the_originating_backtrace() {
@@ -237,7 +273,7 @@ mod tests {
 
         let append_source = error
             .source()
-            .and_then(|source| source.downcast_ref::<AppendError>())
+            .and_then(|source| source.downcast_ref::<Box<AppendError>>().map(Box::as_ref))
             .expect("append source");
         let arrow_source = append_source
             .source()
@@ -261,7 +297,7 @@ mod tests {
 
         let append_source = error
             .source()
-            .and_then(|source| source.downcast_ref::<AppendError>())
+            .and_then(|source| source.downcast_ref::<Box<AppendError>>().map(Box::as_ref))
             .expect("append source");
         let parquet_source = append_source
             .source()
@@ -296,7 +332,7 @@ mod tests {
 
         let append = error
             .source()
-            .and_then(|source| source.downcast_ref::<AppendError>())
+            .and_then(|source| source.downcast_ref::<Box<AppendError>>().map(Box::as_ref))
             .expect("append source");
         let schema = append
             .source()
@@ -345,7 +381,7 @@ mod tests {
 
         let rollback = error
             .source()
-            .and_then(|source| source.downcast_ref::<AppendError>())
+            .and_then(|source| source.downcast_ref::<Box<AppendError>>().map(Box::as_ref))
             .expect("rollback source");
         let cleanup_errors = match rollback {
             AppendError::Rollback { cleanup_errors, .. } => cleanup_errors,
@@ -400,7 +436,8 @@ mod tests {
 
         let create = error
             .source()
-            .and_then(|source| source.downcast_ref::<CreateTableError>())
+            .and_then(|source| source.downcast_ref::<Box<CreateTableError>>())
+            .map(Box::as_ref)
             .expect("create source");
         let index = create
             .source()
@@ -416,22 +453,22 @@ mod tests {
 
     #[test]
     fn open_facade_preserves_commit_source_and_backtrace() {
-        let error = OpenSnafu.into_error(OpenTableError::Commit {
-            source: CommitError::Conflict {
-                expected: 8,
-                found: 9,
-                backtrace: Backtrace::capture(),
-            },
-        });
+        let error = OpenSnafu.into_error(OpenTableError::from(CommitError::Conflict {
+            expected: 8,
+            found: 9,
+            backtrace: Backtrace::capture(),
+        }));
 
         let open = error
             .source()
-            .and_then(|source| source.downcast_ref::<OpenTableError>())
+            .and_then(|source| source.downcast_ref::<Box<OpenTableError>>())
+            .map(Box::as_ref)
             .expect("open source");
         let commit = open
             .source()
-            .and_then(|source| source.downcast_ref::<CommitError>())
-            .expect("commit source");
+            .and_then(|source| source.downcast_ref::<Box<CommitError>>())
+            .expect("commit source")
+            .as_ref();
         let commit_backtrace = ErrorCompat::backtrace(commit).expect("commit backtrace");
 
         assert!(matches!(commit, CommitError::Conflict { .. }));
@@ -456,7 +493,8 @@ mod tests {
 
         let state_access = error
             .source()
-            .and_then(|source| source.downcast_ref::<TableStateAccessError>())
+            .and_then(|source| source.downcast_ref::<Box<TableStateAccessError>>())
+            .map(Box::as_ref)
             .expect("state access source");
         let commit = state_access
             .source()
@@ -486,7 +524,8 @@ mod tests {
 
         let scan = error
             .source()
-            .and_then(|source| source.downcast_ref::<ScanError>())
+            .and_then(|source| source.downcast_ref::<Box<ScanError>>())
+            .map(Box::as_ref)
             .expect("scan source");
         let parquet = scan
             .source()
@@ -554,7 +593,8 @@ mod tests {
 
         let optimize = error
             .source()
-            .and_then(|source| source.downcast_ref::<OptimizeError>())
+            .and_then(|source| source.downcast_ref::<Box<OptimizeError>>())
+            .map(Box::as_ref)
             .expect("optimize source");
         let commit = optimize
             .source()
@@ -592,7 +632,8 @@ mod tests {
 
         let optimize = error
             .source()
-            .and_then(|source| source.downcast_ref::<OptimizeError>())
+            .and_then(|source| source.downcast_ref::<Box<OptimizeError>>())
+            .map(Box::as_ref)
             .expect("optimize source");
         let rewrite = optimize
             .source()
@@ -642,7 +683,8 @@ mod tests {
 
         let rollback = error
             .source()
-            .and_then(|source| source.downcast_ref::<OptimizeError>())
+            .and_then(|source| source.downcast_ref::<Box<OptimizeError>>())
+            .map(Box::as_ref)
             .expect("optimize source");
         let cleanup_errors = match rollback {
             OptimizeError::Rollback { cleanup_errors, .. } => cleanup_errors,

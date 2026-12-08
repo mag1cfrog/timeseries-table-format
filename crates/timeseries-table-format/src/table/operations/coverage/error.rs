@@ -25,7 +25,8 @@ pub enum CoverageQueryError {
     #[snafu(display("Coverage query index interval mapping failed: {source}"))]
     IndexIntervalMapping {
         /// Complete interval mapping error.
-        source: IndexIntervalMappingError,
+        #[snafu(source(from(IndexIntervalMappingError, Box::new)))]
+        source: Box<IndexIntervalMappingError>,
         /// Backtrace captured at the coverage query boundary.
         backtrace: Box<Backtrace>,
     },

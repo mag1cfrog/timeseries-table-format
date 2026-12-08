@@ -1125,15 +1125,15 @@ mod tests {
             .await
             .expect_err("unsupported writer feature must reject optimize");
 
-        assert!(matches!(
-            error,
+        assert!(match error {
             TableError::Optimize {
-                source: OptimizeError::Protocol {
+                source: boxed_source,
+            } => matches!(*boxed_source, OptimizeError::Protocol {
                     source: TableProtocolError::UnsupportedWriterFeatures { features },
                     ..
-                }
-            } if features == ["future_writer"]
-        ));
+                } if features == ["future_writer"]),
+            _ => false,
+        });
         assert_eq!(table.state(), &state_before);
         assert_eq!(table.current_version().await?, 1);
         assert_eq!(
@@ -1161,13 +1161,13 @@ mod tests {
             .await
             .expect_err("entity-free table must be rejected");
 
-        assert!(matches!(
-            error,
+        assert!(match error {
             TableError::Optimize {
-                source: OptimizeError::NotApplicable { table_root }
-            }
-                if table_root == temp.path().display().to_string()
-        ));
+                source: boxed_source,
+            } =>
+                matches!(*boxed_source, OptimizeError::NotApplicable { table_root } if table_root == temp.path().display().to_string()),
+            _ => false,
+        });
         let span = captured_optimize_span(&capture);
         assert_eq!(
             span.fields.get("outcome").map(String::as_str),
@@ -1201,12 +1201,13 @@ mod tests {
             .await
             .expect_err("missing canonical schema must fail");
 
-        assert!(matches!(
-            error,
+        assert!(match error {
             TableError::Optimize {
-                source: OptimizeError::SchemaValidation { source, .. }
-            } if matches!(*source, SchemaCompatibilityError::MissingTableSchema)
-        ));
+                source: boxed_source,
+            } =>
+                matches!(*boxed_source, OptimizeError::SchemaValidation { source, .. } if matches!(*source, SchemaCompatibilityError::MissingTableSchema)),
+            _ => false,
+        });
         assert_eq!(table.state(), &state_before);
         assert_eq!(
             optimization_objects(temp.path()).expect("optimization objects"),
@@ -1239,15 +1240,12 @@ mod tests {
             .await
             .expect_err("mixed ordered-index domains must fail");
 
-        assert!(matches!(
-            error,
-            TableError::Optimize {
-                source: OptimizeError::InvalidSegmentBounds {
-                    source: IndexValueError::DomainMismatch { .. },
-                    ..
-                }
-            }
-        ));
+        assert!(
+            matches!(error, TableError::Optimize { source } if matches!(source.as_ref(), OptimizeError::InvalidSegmentBounds {
+                source: IndexValueError::DomainMismatch { .. },
+                ..
+            }))
+        );
         assert_eq!(table.state(), &state_before);
         assert_eq!(
             optimization_objects(temp.path()).expect("optimization objects"),
@@ -1280,19 +1278,19 @@ mod tests {
             .await
             .expect_err("missing source coverage must fail");
 
-        assert!(matches!(
-            error,
+        assert!(match error {
             TableError::Optimize {
-                source: OptimizeError::MixedSegmentRewrite { source }
-            } if matches!(
+                source: boxed_source,
+            } => matches!(*boxed_source, OptimizeError::MixedSegmentRewrite { source } if matches!(
                 *source,
                 EntityRewriteError::CoverageSidecar {
                     source: CoverageSidecarError::Storage {
                         source: StorageError::NotFound { .. }
                     }
                 }
-            )
-        ));
+            )),
+            _ => false,
+        });
         assert_eq!(table.state(), &state_before);
         assert_eq!(
             optimization_objects(temp.path()).expect("optimization objects"),
@@ -1543,12 +1541,9 @@ mod tests {
 
         let error = table.optimize().await.expect_err("later staging must fail");
 
-        assert!(matches!(
-            error,
-            TableError::Optimize {
-                source: OptimizeError::MixedSegmentRewrite { .. }
-            }
-        ));
+        assert!(
+            matches!(error, TableError::Optimize { source } if matches!(source.as_ref(), OptimizeError::MixedSegmentRewrite { .. }))
+        );
         assert_eq!(table.state(), &state_before);
         assert_eq!(
             optimization_objects(temp.path()).expect("optimization objects"),
@@ -1603,18 +1598,18 @@ mod tests {
         let error = split
             .await
             .expect_err("the second mixed source has expired");
-        match error {
-            TableError::Optimize {
-                source:
-                    OptimizeError::Commit {
-                        source:
-                            CommitError::Conflict {
-                                expected, found, ..
-                            },
-                    },
-            } => assert_eq!((expected, found), (base, report.committed_version)),
-            other => panic!("expected version conflict: {other}"),
-        }
+        let TableError::Optimize { source } = error else {
+            panic!("expected optimization error: {error}");
+        };
+        let OptimizeError::Commit {
+            source: CommitError::Conflict {
+                expected, found, ..
+            },
+        } = *source
+        else {
+            panic!("expected version conflict: {source}");
+        };
+        assert_eq!((expected, found), (base, report.committed_version));
         assert_eq!(stale.state().version, base);
         for segment in winner.state().segments.values() {
             expected_files.insert(root.join(&segment.path));
@@ -1656,14 +1651,11 @@ mod tests {
         pause.release();
         let error = optimization.await.expect_err("stale commit must fail");
 
-        assert!(matches!(
-            error,
-            TableError::Optimize {
-                source: OptimizeError::Commit {
-                    source: CommitError::Conflict { .. }
-                }
-            }
-        ));
+        assert!(
+            matches!(error, TableError::Optimize { source } if matches!(source.as_ref(), OptimizeError::Commit {
+                source: CommitError::Conflict { .. }
+            }))
+        );
         assert_eq!(table.state(), &state_before);
         assert_eq!(
             table
@@ -2235,14 +2227,11 @@ mod tests {
             .await
             .expect_err("commit outcome must be ambiguous");
 
-        assert!(matches!(
-            error,
-            TableError::Optimize {
-                source: OptimizeError::Commit {
-                    source: CommitError::AmbiguousOutcome { .. }
-                }
-            }
-        ));
+        assert!(
+            matches!(error, TableError::Optimize { source } if matches!(source.as_ref(), OptimizeError::Commit {
+                source: CommitError::AmbiguousOutcome { .. }
+            }))
+        );
         let span = captured_optimize_span(&capture);
         assert_eq!(
             span.fields.get("outcome").map(String::as_str),
@@ -2333,14 +2322,11 @@ mod tests {
         append_single_a(&mut table, temp.path()).await?;
         let before = table.state().clone();
         crate::storage::inject_parent_sync_failure(temp.path().join(layout::current_rel_path()));
-        assert!(matches!(
-            table.optimize().await,
-            Err(TableError::Optimize {
-                source: OptimizeError::Commit {
-                    source: CommitError::PublicationUncertain { .. }
-                }
-            })
-        ));
+        assert!(
+            matches!(table.optimize().await, Err(TableError::Optimize { source }) if matches!(source.as_ref(), OptimizeError::Commit {
+                source: CommitError::PublicationUncertain { .. }
+            }))
+        );
         assert_eq!(table.state(), &before);
         let reopened = TimeSeriesTable::open(location).await?;
         assert_eq!(reopened.state().version, before.version + 1);
@@ -2630,12 +2616,9 @@ mod tests {
         crate::storage::inject_parquet_read_failure(failing_path);
         pause.release();
 
-        assert!(matches!(
-            optimization.await,
-            Err(TableError::Optimize {
-                source: OptimizeError::Compaction { .. }
-            })
-        ));
+        assert!(
+            matches!(optimization.await, Err(TableError::Optimize { source }) if matches!(source.as_ref(), OptimizeError::Compaction { .. }))
+        );
         assert_eq!(table.state(), &before);
         assert_eq!(TimeSeriesTable::open(location).await?.state(), &before);
         assert_eq!(optimization_objects(temp.path())?, files);
@@ -2689,15 +2672,12 @@ mod tests {
             .await
             .expect_err("version overflow must fail");
 
-        assert!(matches!(
-            error,
-            TableError::Optimize {
-                source: OptimizeError::CountOverflow {
-                    field: "committed_version",
-                    ..
-                }
-            }
-        ));
+        assert!(
+            matches!(error, TableError::Optimize { source } if matches!(source.as_ref(), OptimizeError::CountOverflow {
+                field: "committed_version",
+                ..
+            }))
+        );
         assert_eq!(table.state().version, u64::MAX);
         assert_eq!(
             optimization_objects(temp.path()).expect("optimization objects"),

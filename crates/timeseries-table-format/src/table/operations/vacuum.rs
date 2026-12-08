@@ -271,8 +271,8 @@ pub enum VacuumError {
         /// Canonical table-relative path selected for deletion.
         path: String,
         /// Complete storage failure.
-        #[snafu(source, backtrace)]
-        source: StorageError,
+        #[snafu(source(from(StorageError, Box::new)), backtrace)]
+        source: Box<StorageError>,
         /// Report state after every deletion completed before this failure.
         partial_report: Box<VacuumReport>,
     },
@@ -761,7 +761,7 @@ async fn apply_vacuum_candidates(
     if let Some((path, source)) = delete_failure {
         return Err(VacuumError::Delete {
             path,
-            source,
+            source: Box::new(source),
             partial_report: Box::new(report),
         });
     }
@@ -1239,12 +1239,9 @@ mod tests {
             .push(serde_json::json!({"FutureAction": {}}));
         fs::write(path, serde_json::to_vec(&commit)?)?;
         for mode in [VacuumMode::DryRun, VacuumMode::Apply] {
-            assert!(matches!(
-                table.vacuum(expired_cutoff(), mode).await,
-                Err(TableError::Vacuum {
-                    source: VacuumError::UnknownAction { version: 1 }
-                })
-            ));
+            assert!(
+                matches!(table.vacuum(expired_cutoff(), mode).await, Err(TableError::Vacuum { source }) if matches!(source.as_ref(), VacuumError::UnknownAction { version: 1 }))
+            );
         }
         Ok(())
     }
@@ -1518,14 +1515,11 @@ mod tests {
         mark_expired(&dir.path().join(orphan))?;
 
         for mode in [VacuumMode::DryRun, VacuumMode::Apply] {
-            assert!(matches!(
-                table.vacuum(expired_cutoff(), mode).await,
-                Err(TableError::Vacuum {
-                    source: VacuumError::Commit {
-                        source: CommitError::InvalidPublicationTime { version: 3, .. }
-                    }
-                })
-            ));
+            assert!(
+                matches!(table.vacuum(expired_cutoff(), mode).await, Err(TableError::Vacuum { source }) if matches!(source.as_ref(), VacuumError::Commit {
+                    source: CommitError::InvalidPublicationTime { version: 3, .. }
+                }))
+            );
             assert!(!missing.exists());
             assert!(!dir.path().join(layout::oldest_retained_rel_path()).exists());
             assert!(dir.path().join(orphan).exists());
@@ -1547,14 +1541,11 @@ mod tests {
             .await
             .expect_err("corrupt retained history must stop vacuum");
 
-        assert!(matches!(
-            error,
-            TableError::Vacuum {
-                source: VacuumError::Commit {
-                    source: CommitError::CommitDeserialization { version: 1, .. }
-                }
-            }
-        ));
+        assert!(
+            matches!(error, TableError::Vacuum { source } if matches!(source.as_ref(), VacuumError::Commit {
+                source: CommitError::CommitDeserialization { version: 1, .. }
+            }))
+        );
         assert!(temp.path().join(orphan).exists());
         Ok(())
     }
@@ -1647,14 +1638,11 @@ mod tests {
         mark_expired(&dir.path().join(orphan))?;
         for invalid in ["", "bad", "0", "3"] {
             fs::write(&pointer, invalid)?;
-            assert!(matches!(
-                table.vacuum(cutoff, VacuumMode::Apply).await,
-                Err(TableError::Vacuum {
-                    source: VacuumError::Commit {
-                        source: CommitError::InvalidRetentionPointer { current: 2, .. }
-                    }
-                })
-            ));
+            assert!(
+                matches!(table.vacuum(cutoff, VacuumMode::Apply).await, Err(TableError::Vacuum { source }) if matches!(source.as_ref(), VacuumError::Commit {
+                    source: CommitError::InvalidRetentionPointer { current: 2, .. }
+                }))
+            );
             assert!(dir.path().join(orphan).is_file());
         }
         Ok(())
@@ -1916,14 +1904,9 @@ mod tests {
 
         // A competing vacuum expires the old snapshots but stops at its first unlink.
         inject_cleanup_failure(tmp.path().join(orphan));
-        assert!(matches!(
-            table
+        assert!(matches!(table
                 .vacuum(cutoff + Duration::seconds(1), VacuumMode::Apply)
-                .await,
-            Err(TableError::Vacuum {
-                source: VacuumError::Delete { .. }
-            })
-        ));
+                .await, Err(TableError::Vacuum { source }) if matches!(source.as_ref(), VacuumError::Delete { .. })));
         assert_eq!(table.oldest_retained_version().await?, 3);
         storage::inject_parquet_read_failure(tmp.path().join(orphan));
         let applied = apply_vacuum_candidates(
@@ -2072,14 +2055,11 @@ mod tests {
         );
 
         let lock = table.log.acquire_commit_lock().await?;
-        assert!(matches!(
-            table.vacuum(cutoff, VacuumMode::Apply).await,
-            Err(TableError::Vacuum {
-                source: VacuumError::Commit {
-                    source: CommitError::CommitInProgress { .. }
-                }
-            })
-        ));
+        assert!(
+            matches!(table.vacuum(cutoff, VacuumMode::Apply).await, Err(TableError::Vacuum { source }) if matches!(source.as_ref(), VacuumError::Commit {
+                source: CommitError::CommitInProgress { .. }
+            }))
+        );
         assert!(temp.path().join(path).is_file());
         drop(lock);
 
@@ -2137,16 +2117,16 @@ mod tests {
             .await
             .expect_err("injected deletion failure must fail apply");
 
-        let TableError::Vacuum {
-            source:
-                VacuumError::Delete {
-                    path,
-                    partial_report,
-                    ..
-                },
-        } = error
-        else {
+        let TableError::Vacuum { source } = error else {
             panic!("unexpected error: {error:?}");
+        };
+        let VacuumError::Delete {
+            path,
+            partial_report,
+            ..
+        } = *source
+        else {
+            panic!("unexpected vacuum error: {source:?}");
         };
         assert_eq!(table.oldest_retained_version().await?, 2);
         assert_eq!(partial_report.oldest_retained_version_before, 1);
@@ -2197,14 +2177,14 @@ mod tests {
             .await
             .expect_err("a future retention cutoff must fail");
 
-        assert!(matches!(
-            error,
+        assert!(match error {
             TableError::Vacuum {
-                source: VacuumError::FutureCutoff {
+                source: boxed_source,
+            } => matches!(*boxed_source, VacuumError::FutureCutoff {
                     older_than: rejected
-                }
-            } if rejected == older_than
-        ));
+                } if rejected == older_than),
+            _ => false,
+        });
         Ok(())
     }
 }

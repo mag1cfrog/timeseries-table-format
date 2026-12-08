@@ -96,7 +96,13 @@ impl TimeSeriesTable {
         error: &(dyn std::error::Error + Sync + 'static),
     ) -> Option<CommitError> {
         let storage::StorageError::NotFound { path, .. } = snafu::ChainCompat::new(error)
-            .find_map(|cause| cause.downcast_ref::<storage::StorageError>())?
+            .find_map(|cause| {
+                cause.downcast_ref::<storage::StorageError>().or_else(|| {
+                    cause
+                        .downcast_ref::<Box<storage::StorageError>>()
+                        .map(Box::as_ref)
+                })
+            })?
         else {
             return None;
         };

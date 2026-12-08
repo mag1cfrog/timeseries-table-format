@@ -386,34 +386,34 @@ mod tests {
         init_python();
         let uncertain = || CommitError::PublicationUncertain {
             commit_path: "_timeseries_log/0000000002.json".into(),
-            source: invalid_location_error(),
+            source: Box::new(invalid_location_error()),
         };
         let errors = [
             TableError::Append {
-                source: AppendError::CommitAmbiguous {
+                source: Box::new(AppendError::CommitAmbiguous {
                     segment_path: "data/preserved.parquet".into(),
                     source: Box::new(uncertain()),
-                },
+                }),
             },
             TableError::Optimize {
-                source: OptimizeError::Commit {
+                source: Box::new(OptimizeError::Commit {
                     source: uncertain(),
-                },
+                }),
             },
             TableError::UpdateRows {
-                source: UpdateRowsError::Commit {
+                source: Box::new(UpdateRowsError::Commit {
                     source: uncertain(),
-                },
+                }),
             },
             TableError::AddColumns {
-                source: timeseries_table_format::AddColumnsError::Commit {
+                source: Box::new(timeseries_table_format::AddColumnsError::Commit {
                     source: uncertain(),
-                },
+                }),
             },
             TableError::Create {
-                source: CreateTableError::Commit {
+                source: Box::new(CreateTableError::Commit {
                     source: uncertain(),
-                },
+                }),
             },
         ];
         Python::attach(|py| {
@@ -437,7 +437,15 @@ mod tests {
     fn update_publication_errors_keep_their_categories_and_attributes() {
         init_python();
         Python::attach(|py| {
-            let map = |source| table_error_to_py(py, TableError::UpdateRows { source }, &[]);
+            let map = |source| {
+                table_error_to_py(
+                    py,
+                    TableError::UpdateRows {
+                        source: Box::new(source),
+                    },
+                    &[],
+                )
+            };
             let mismatch = map(UpdateRowsError::SnapshotMismatch {
                 expected: u64::MAX,
                 found: 9,
@@ -505,12 +513,14 @@ mod tests {
             assert!(!race.value(py).hasattr("found").unwrap());
 
             let ambiguous = TableError::UpdateRows {
-                source: CommitError::AmbiguousOutcome {
-                    commit_path: "_timeseries_log/0000000010.json".into(),
-                    operation_error: Box::new(invalid_location_error()),
-                    cleanup_error: Box::new(invalid_location_error()),
-                }
-                .into(),
+                source: Box::new(
+                    CommitError::AmbiguousOutcome {
+                        commit_path: "_timeseries_log/0000000010.json".into(),
+                        operation_error: Box::new(invalid_location_error()),
+                        cleanup_error: Box::new(invalid_location_error()),
+                    }
+                    .into(),
+                ),
             };
             let message = ambiguous.to_string();
             let error = table_error_to_py(py, ambiguous, &[]);
@@ -565,7 +575,7 @@ mod tests {
         init_python();
         Python::attach(|py| {
             let schema = TableError::AddColumns {
-                source: AddColumnsError::from(SchemaEvolutionError::MissingSchema),
+                source: Box::new(AddColumnsError::from(SchemaEvolutionError::MissingSchema)),
             };
             assert!(
                 table_error_to_py(py, schema, &[])
@@ -577,13 +587,13 @@ mod tests {
                 panic!("expected an invalid location");
             };
             let storage = TableError::AddColumns {
-                source: AddColumnsError::from(CommitError::Storage {
+                source: Box::new(AddColumnsError::from(CommitError::Storage {
                     source: CoreStorageError::AlreadyExists {
                         path: "_timeseries_log/0000000003.json".into(),
                         source: std::io::Error::from(std::io::ErrorKind::AlreadyExists).into(),
                         backtrace,
                     },
-                }),
+                })),
             };
             let error = table_error_to_py(py, storage, &[]);
             assert!(error.get_type(py).is(py.get_type::<StorageError>()));
@@ -598,11 +608,11 @@ mod tests {
             );
 
             let ambiguous = TableError::AddColumns {
-                source: AddColumnsError::from(CommitError::AmbiguousOutcome {
+                source: Box::new(AddColumnsError::from(CommitError::AmbiguousOutcome {
                     commit_path: "_timeseries_log/0000000003.json".into(),
                     operation_error: Box::new(invalid_location_error()),
                     cleanup_error: Box::new(invalid_location_error()),
-                }),
+                })),
             };
             let message = ambiguous.to_string();
             let error = table_error_to_py(py, ambiguous, &[]);
@@ -620,27 +630,25 @@ mod tests {
 
         let attached = Python::try_attach(|py| {
             let storage = TableError::Open {
-                source: OpenTableError::Commit {
-                    source: CommitError::Storage {
-                        source: invalid_location_error(),
-                    },
-                },
+                source: Box::new(OpenTableError::from(CommitError::Storage {
+                    source: invalid_location_error(),
+                })),
             };
             assert!(table_error_to_py(py, storage, &[]).is_instance_of::<StorageError>(py));
 
             let state_storage = TableError::StateAccess {
-                source: TableStateAccessError::Commit {
+                source: Box::new(TableStateAccessError::Commit {
                     source: CommitError::Storage {
                         source: invalid_location_error(),
                     },
-                },
+                }),
             };
             assert!(table_error_to_py(py, state_storage, &[]).is_instance_of::<StorageError>(py));
 
             let schema = TableError::Create {
-                source: CreateTableError::from(
+                source: Box::new(CreateTableError::from(
                     timeseries_table_format::metadata::schema_compat::SchemaCompatibilityError::MissingTableSchema,
-                ),
+                )),
             };
             assert!(table_error_to_py(py, schema, &[]).is_instance_of::<SchemaMismatchError>(py));
         });
@@ -653,12 +661,12 @@ mod tests {
 
         Python::attach(|py| {
             let error = TableError::StateAccess {
-                source: TableStateAccessError::Commit {
+                source: Box::new(TableStateAccessError::Commit {
                     source: CommitError::from(TableProtocolError::UnsupportedVersion {
                         expected: 1,
                         found: 2,
                     }),
-                },
+                }),
             };
             let python_error = table_error_to_py(py, error, &[]);
 
@@ -677,10 +685,10 @@ mod tests {
         let attached = Python::try_attach(|py| {
             let errors = [
                 TableError::Scan {
-                    source: ScanError::Storage {
+                    source: Box::new(ScanError::Storage {
                         path: "data/missing.parquet".to_string(),
                         source: Box::new(invalid_location_error()),
-                    },
+                    }),
                 },
                 TableError::CoverageQuery {
                     source: CoverageQueryError::CoverageSnapshotRead {
@@ -722,33 +730,33 @@ mod tests {
 
         let errors = [
             TableError::Append {
-                source: AppendError::SegmentMetadata {
+                source: Box::new(AppendError::SegmentMetadata {
                     source: Box::new(SegmentError::from(invalid_location_error())),
-                },
+                }),
             },
             TableError::Append {
-                source: AppendError::GeneratedSegmentCoverage {
+                source: Box::new(AppendError::GeneratedSegmentCoverage {
                     source: Box::new(SegmentCoverageError::Storage {
                         path: "data/segment.parquet".to_string(),
                         source: invalid_location_error(),
                     }),
-                },
+                }),
             },
             TableError::Append {
-                source: AppendError::CoverageSidecar {
+                source: Box::new(AppendError::CoverageSidecar {
                     source: Box::new(CoverageSidecarError::Storage {
                         source: invalid_location_error(),
                     }),
-                },
+                }),
             },
             TableError::Append {
-                source: AppendError::ExistingSegmentCoverageSidecarRead {
+                source: Box::new(AppendError::ExistingSegmentCoverageSidecarRead {
                     segment_path: "data/segment.parquet".to_string(),
                     coverage_path: "_coverage/segments/missing.roar".to_string(),
                     source: Box::new(CoverageSidecarError::Storage {
                         source: invalid_location_error(),
                     }),
-                },
+                }),
             },
         ];
 
@@ -773,7 +781,7 @@ mod tests {
         let cleanup_error =
             StorageLocation::parse("").expect_err("empty storage location must fail");
         let error = TableError::Append {
-            source: AppendError::Rollback {
+            source: Box::new(AppendError::Rollback {
                 source: Box::new(AppendError::PersistedIndexIntervalOverlap {
                     segment_path: "data/test.parquet".to_string(),
                     overlap_count: 1,
@@ -782,7 +790,7 @@ mod tests {
                     example_index_interval: Box::new(example_index_interval),
                 }),
                 cleanup_errors: vec![cleanup_error],
-            },
+            }),
         };
 
         Python::attach(|py| {
@@ -804,21 +812,21 @@ mod tests {
     fn optimize_commit_and_rollback_preserve_storage_python_categories() {
         init_python();
         let commit = TableError::Optimize {
-            source: OptimizeError::Commit {
+            source: Box::new(OptimizeError::Commit {
                 source: CommitError::Storage {
                     source: invalid_location_error(),
                 },
-            },
+            }),
         };
         let rollback = TableError::Optimize {
-            source: OptimizeError::Rollback {
+            source: Box::new(OptimizeError::Rollback {
                 source: Box::new(OptimizeError::MixedSegmentRewrite {
                     source: Box::new(EntityRewriteError::Storage {
                         source: invalid_location_error(),
                     }),
                 }),
                 cleanup_errors: vec![invalid_location_error()],
-            },
+            }),
         };
 
         Python::attach(|py| {

@@ -19,12 +19,11 @@ async fn keep_existing_full_replay_publishes_nothing() -> TestResult {
     assert_eq!(data_files(temp.path())?, data_before);
     assert_eq!(coverage_files(temp.path())?, coverage_before);
 
-    assert!(matches!(
-        table.append_keep_existing(timestamp_only_batch(0)?).await,
-        Err(TableError::Append {
-            source: AppendError::EmptyInput
-        })
-    ));
+    assert!(
+        matches!(table.append_keep_existing(timestamp_only_batch(0)?).await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::EmptyInput))
+    );
     Ok(())
 }
 
@@ -141,12 +140,11 @@ async fn keep_existing_rejects_null_index_before_publishing() -> TestResult {
             None,
         ]))],
     )?;
-    assert!(matches!(
-        table.append_keep_existing(batch).await,
-        Err(TableError::Append {
-            source: AppendError::NullKeepExistingIndex { .. }
-        })
-    ));
+    assert!(
+        matches!(table.append_keep_existing(batch).await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::NullKeepExistingIndex { .. }))
+    );
     assert_eq!(table.current_version().await?, 1);
     assert!(data_files(temp.path())?.is_empty());
     Ok(())
@@ -162,18 +160,17 @@ async fn keep_existing_checks_snapshot_before_reporting_full_replay() -> TestRes
     table
         .append(timestamp_only_batch_with_millis([60_000])?)
         .await?;
-    assert!(matches!(
-        stale.append_keep_existing(timestamp_only_batch(1)?).await,
-        Err(TableError::Append {
-            source: AppendError::Commit {
+    assert!(
+        matches!(stale.append_keep_existing(timestamp_only_batch(1)?).await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::Commit {
                 source: CommitError::Conflict {
                     expected: 2,
                     found: 3,
                     ..
                 }
-            }
-        })
-    ));
+            }))
+    );
     Ok(())
 }
 

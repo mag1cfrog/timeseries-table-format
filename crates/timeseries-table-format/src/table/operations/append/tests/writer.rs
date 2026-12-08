@@ -136,10 +136,13 @@ async fn keep_existing_counts_skips_and_checks_keys_per_commit() -> TestResult {
         .write(&timestamp_only_batch_with_millis([120_001])?)
         .await
         .unwrap_err();
-    assert!(
-        matches!(err, TableError::Append { source: AppendError::GeneratedSegmentCoverage { source, .. } }
-        if matches!(*source, SegmentCoverageError::DuplicateIndexInterval { .. }))
-    );
+    assert!(match err {
+        TableError::Append {
+            source: boxed_source,
+        } =>
+            matches!(*boxed_source, AppendError::GeneratedSegmentCoverage { source, .. } if matches!(*source, SegmentCoverageError::DuplicateIndexInterval { .. })),
+        _ => false,
+    });
     assert_eq!(writer.pending_rows(), 0);
     assert_eq!(data_files(temp.path())?, files_before_replay);
     writer.write(&next).await?;
@@ -169,10 +172,13 @@ async fn keep_new_replaces_across_commits_but_rejects_duplicate_input_within_a_c
         .write(&timestamp_only_batch_with_millis([20])?)
         .await?;
     let err = writer.commit_with_report().await.unwrap_err();
-    assert!(
-        matches!(err, TableError::Append { source: AppendError::GeneratedSegmentCoverage { source, .. } }
-        if matches!(*source, SegmentCoverageError::DuplicateIndexInterval { .. }))
-    );
+    assert!(match err {
+        TableError::Append {
+            source: boxed_source,
+        } =>
+            matches!(*boxed_source, AppendError::GeneratedSegmentCoverage { source, .. } if matches!(*source, SegmentCoverageError::DuplicateIndexInterval { .. })),
+        _ => false,
+    });
     assert_eq!(
         TimeSeriesTable::open(location.clone())
             .await?
@@ -263,18 +269,15 @@ async fn keep_existing_commit_conflicts_if_vacuum_expires_its_cached_filter() ->
         .await?;
     assert_eq!(vacuum.oldest_retained_version_after, 5);
     assert!(!old_coverage.exists());
-    assert!(matches!(
-        writer.commit().await,
-        Err(TableError::Append {
-            source: AppendError::Commit {
-                source: CommitError::Conflict {
-                    expected: 3,
-                    found: 5,
-                    ..
-                }
+    assert!(matches!(writer.commit().await, Err(TableError::Append {
+        source: boxed_source
+    }) if matches!(*boxed_source, AppendError::Commit {
+            source: CommitError::Conflict {
+                expected: 3,
+                found: 5,
+                ..
             }
-        })
-    ));
+        })));
     assert_eq!(maintenance.log.load_current_version().await?, 5);
     Ok(())
 }
@@ -296,18 +299,15 @@ async fn keep_existing_full_replay_checks_version_but_idle_commit_does_not() -> 
     concurrent
         .append_keep_new(timestamp_only_batch_with_millis([1])?)
         .await?;
-    assert!(matches!(
-        writer.commit().await,
-        Err(TableError::Append {
-            source: AppendError::Commit {
-                source: CommitError::Conflict {
-                    expected: 2,
-                    found: 3,
-                    ..
-                }
+    assert!(matches!(writer.commit().await, Err(TableError::Append {
+        source: boxed_source
+    }) if matches!(*boxed_source, AppendError::Commit {
+            source: CommitError::Conflict {
+                expected: 2,
+                found: 3,
+                ..
             }
-        })
-    ));
+        })));
     let idle = writer.commit_with_report().await?;
     assert_eq!(idle.rows_skipped, 0);
     assert!(idle.appended_segment.is_none());
@@ -418,12 +418,9 @@ async fn overlap_with_existing_and_own_commits_cleans_up_and_allows_reuse() -> T
             .commit()
             .await
             .expect_err("overlap waits until commit");
-        assert!(matches!(
-            error,
-            TableError::Append {
-                source: AppendError::PersistedIndexIntervalOverlap { .. }
-            }
-        ));
+        assert!(matches!(error, TableError::Append {
+                source: boxed_source
+            } if matches!(*boxed_source, AppendError::PersistedIndexIntervalOverlap { .. })));
         assert_eq!(writer.pending_rows(), 0);
         assert_eq!(data_files(temp.path())?, files_before);
         assert_eq!(coverage_files(temp.path())?, coverage_before);
@@ -475,9 +472,13 @@ async fn duplicate_intervals_fail_at_commit_within_and_across_batches() -> TestR
                 .await?;
         }
         assert_eq!(writer.pending_rows(), 2);
-        assert!(matches!(writer.commit().await, Err(TableError::Append {
-            source: AppendError::GeneratedSegmentCoverage { source }
-        }) if matches!(*source, SegmentCoverageError::DuplicateIndexInterval { .. })));
+        assert!(match writer.commit().await {
+            Err(TableError::Append {
+                source: boxed_source,
+            }) =>
+                matches!(*boxed_source, AppendError::GeneratedSegmentCoverage { source } if matches!(*source, SegmentCoverageError::DuplicateIndexInterval { .. })),
+            _ => false,
+        });
         assert_eq!(writer.pending_rows(), 0);
         assert!(data_files(temp.path())?.is_empty());
         assert!(coverage_files(temp.path())?.is_empty());
@@ -525,18 +526,17 @@ async fn disabled_retry_preserves_stale_handle_until_caller_refreshes() -> TestR
     let data_before = data_files(temp.path())?;
     let coverage_before = coverage_files(temp.path())?;
     writer.write(&batch).await?;
-    assert!(matches!(
-        writer.commit_with_retry(0).await,
-        Err(TableError::Append {
-            source: AppendError::Commit {
+    assert!(
+        matches!(writer.commit_with_retry(0).await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::Commit {
                 source: CommitError::Conflict {
                     expected: 1,
                     found: 2,
                     ..
                 }
-            }
-        })
-    ));
+            }))
+    );
     assert_eq!(writer.pending_rows(), 0);
     assert!(writer.commit().await?.is_none());
     assert_eq!(data_files(temp.path())?, data_before);
@@ -569,12 +569,11 @@ async fn mismatched_batches_discard_pending_rows_including_on_empty_input() -> T
         let mut writer = table.writer(batch.schema())?;
         writer.write(&batch).await?;
         let wrong = input_batch(if zero_rows { vec![] } else { vec![1] })?;
-        assert!(matches!(
-            writer.write(&wrong).await,
-            Err(TableError::Append {
-                source: AppendError::ArrowInput { .. }
-            })
-        ));
+        assert!(
+            matches!(writer.write(&wrong).await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::ArrowInput { .. }))
+        );
         assert_eq!(writer.pending_rows(), 0);
         assert!(data_files(temp.path())?.is_empty());
         assert!(coverage_files(temp.path())?.is_empty());
@@ -601,17 +600,14 @@ async fn mid_segment_write_failure_cleans_up_and_allows_reuse() -> TestResult {
     )?;
     writer.write(&batch).await?;
     crate::storage::inject_output_write_failure(temp.path().join("data"), 1);
-    assert!(matches!(
-        writer
+    assert!(matches!(writer
             .write(&timestamp_only_batch_starting_at_minute_offset(
                 1,
                 DEFAULT_MAX_ROWS_PER_ROW_GROUP
             )?)
-            .await,
-        Err(TableError::Append {
-            source: AppendError::ParquetWrite { .. }
-        })
-    ));
+            .await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::ParquetWrite { .. })));
     assert_eq!(writer.pending_rows(), 0);
     assert!(data_files(temp.path())?.is_empty());
     assert!(coverage_files(temp.path())?.is_empty());
@@ -672,11 +668,14 @@ async fn abort_removes_pending_output_and_reports_cleanup_failures() -> TestResu
         }
         let result = writer.abort().await;
         if cleanup_fails {
-            assert!(
-                matches!(result, Err(TableError::Append { source: AppendError::Cleanup { cleanup_errors } })
-                if matches!(cleanup_errors.as_slice(), [StorageError::OtherIo { path: failed, .. }]
-                    if failed == &path.display().to_string()))
-            );
+            assert!(match result {
+                Err(TableError::Append {
+                    source: boxed_source,
+                }) =>
+                    matches!(*boxed_source, AppendError::Cleanup { cleanup_errors } if matches!(cleanup_errors.as_slice(), [StorageError::OtherIo { path: failed, .. }]
+                    if failed == &path.display().to_string())),
+                _ => false,
+            });
             assert!(path.is_file());
         } else {
             result?;
@@ -702,14 +701,15 @@ async fn rollback_cleanup_failure_preserves_original_error_and_allows_reuse() ->
         .write(&input_batch(vec![1])?)
         .await
         .expect_err("schema and cleanup fail");
-    let TableError::Append {
-        source: AppendError::Rollback {
-            source,
-            cleanup_errors,
-        },
-    } = error
-    else {
+    let TableError::Append { source } = error else {
         panic!("unexpected error: {error}");
+    };
+    let AppendError::Rollback {
+        source,
+        cleanup_errors,
+    } = *source
+    else {
+        panic!("unexpected append error: {source}");
     };
     assert!(matches!(*source, AppendError::ArrowInput { .. }));
     assert!(
@@ -791,11 +791,11 @@ async fn ambiguous_commit_retains_artifacts_and_closes_writer() -> TestResult {
     writer.write(&batch).await?;
     crate::storage::inject_write_new_failure(temp.path().join(layout::commit_rel_path(2)), true);
     let error = writer.commit().await.expect_err("ambiguous publication");
-    let TableError::Append {
-        source: AppendError::CommitAmbiguous { segment_path, .. },
-    } = error
-    else {
+    let TableError::Append { source } = error else {
         panic!("unexpected error: {error}");
+    };
+    let AppendError::CommitAmbiguous { segment_path, .. } = *source else {
+        panic!("unexpected append error: {source}");
     };
     assert!(temp.path().join(&segment_path).is_file());
     let files_before = data_files(temp.path())?;
@@ -803,18 +803,14 @@ async fn ambiguous_commit_retains_artifacts_and_closes_writer() -> TestResult {
     assert_eq!(coverage_before.len(), 2);
     assert_eq!(writer.pending_rows(), 0);
     for _ in 0..2 {
-        assert!(matches!(
-            writer.write(&batch).await,
-            Err(TableError::Append {
-                source: AppendError::WriterClosed
-            })
-        ));
-        assert!(matches!(
-            writer.commit().await,
-            Err(TableError::Append {
-                source: AppendError::WriterClosed
-            })
-        ));
+        assert!(
+            matches!(writer.write(&batch).await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::WriterClosed))
+        );
+        assert!(matches!(writer.commit().await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::WriterClosed)));
     }
     writer.abort().await?;
     assert_eq!(table.state(), &before);
@@ -841,50 +837,43 @@ async fn creation_checks_protocol_options_version_and_schema_before_artifacts() 
         .required_writer_features
         .insert("future_writer".into());
     table.state.version = u64::MAX;
-    assert!(matches!(
-        table.writer_with(invalid_schema.clone(), invalid_options),
-        Err(TableError::Append {
-            source: AppendError::Protocol { .. }
-        })
-    ));
+    assert!(
+        matches!(table.writer_with(invalid_schema.clone(), invalid_options), Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::Protocol { .. }))
+    );
     table
         .state
         .table_meta
         .required_writer_features
         .remove("future_writer");
-    assert!(matches!(
-        table.writer_with(invalid_schema.clone(), invalid_options),
-        Err(TableError::Append {
-            source: AppendError::InvalidMaxRowsPerRowGroup { .. }
-        })
-    ));
-    assert!(matches!(
-        table.writer_with(
+    assert!(
+        matches!(table.writer_with(invalid_schema.clone(), invalid_options), Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::InvalidMaxRowsPerRowGroup { .. }))
+    );
+    assert!(matches!(table.writer_with(
             invalid_schema.clone(),
             AppendWriterOptions {
                 max_rows_per_row_group: 1,
                 ..invalid_options
             }
-        ),
-        Err(TableError::Append {
-            source: AppendError::InvalidMaxBytesPerRowGroup { .. }
-        })
-    ));
-    assert!(matches!(
-        table.writer(invalid_schema.clone()),
-        Err(TableError::Append {
-            source: AppendError::Commit {
+        ), Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::InvalidMaxBytesPerRowGroup { .. })));
+    assert!(
+        matches!(table.writer(invalid_schema.clone()), Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::Commit {
                 source: CommitError::VersionOverflow { .. }
-            }
-        })
-    ));
+            }))
+    );
     table.state.version = 1;
-    assert!(matches!(
-        table.writer(invalid_schema),
-        Err(TableError::Append {
-            source: AppendError::SchemaValidation { .. }
-        })
-    ));
+    assert!(
+        matches!(table.writer(invalid_schema), Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::SchemaValidation { .. }))
+    );
     assert!(!temp.path().join("data").exists());
     assert!(coverage_files(temp.path())?.is_empty());
     assert_eq!(table.current_version().await?, 1);
@@ -909,18 +898,14 @@ async fn cancelling_commit_cleans_artifacts_and_closes_writer() -> TestResult {
     }
     drop(commit);
     pause.release();
-    assert!(matches!(
-        writer.commit().await,
-        Err(TableError::Append {
-            source: AppendError::WriterClosed
-        })
-    ));
-    assert!(matches!(
-        writer.write(&batch).await,
-        Err(TableError::Append {
-            source: AppendError::WriterClosed
-        })
-    ));
+    assert!(matches!(writer.commit().await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::WriterClosed)));
+    assert!(
+        matches!(writer.write(&batch).await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::WriterClosed))
+    );
     writer.abort().await?;
     assert!(data_files(temp.path())?.is_empty());
     assert!(coverage_files(temp.path())?.is_empty());
@@ -1039,18 +1024,14 @@ async fn cancelling_sidecar_or_commit_creation_cleans_artifacts_and_closes_write
             !temp.path().join(layout::commit_rel_path(2)).exists(),
             "{stage:?}"
         );
-        assert!(matches!(
-            writer.write(&batch).await,
-            Err(TableError::Append {
-                source: AppendError::WriterClosed
-            })
-        ));
-        assert!(matches!(
-            writer.commit().await,
-            Err(TableError::Append {
-                source: AppendError::WriterClosed
-            })
-        ));
+        assert!(
+            matches!(writer.write(&batch).await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::WriterClosed))
+        );
+        assert!(matches!(writer.commit().await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::WriterClosed)));
         writer.abort().await?;
         let reopened = TimeSeriesTable::open(location).await?;
         assert_eq!(reopened.state().version, 1, "{stage:?}");
@@ -1098,18 +1079,18 @@ async fn directory_sync_failure_preserves_published_rows_and_closes_writer() -> 
         .commit()
         .await
         .expect_err("post-publication sync failure");
-    assert!(matches!(
-        error,
+    assert!(match error {
         TableError::Append {
-            source: AppendError::CommitAmbiguous { ref source, .. }
-        } if matches!(source.as_ref(), CommitError::PublicationUncertain { .. })
-    ));
-    assert!(matches!(
-        writer.write(&batch).await,
-        Err(TableError::Append {
-            source: AppendError::WriterClosed
-        })
-    ));
+            source: boxed_source,
+        } =>
+            matches!(*boxed_source, AppendError::CommitAmbiguous { ref source, .. } if matches!(source.as_ref(), CommitError::PublicationUncertain { .. })),
+        _ => false,
+    });
+    assert!(
+        matches!(writer.write(&batch).await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::WriterClosed))
+    );
     writer.abort().await?;
     assert_eq!(table.state(), &before);
     let mut reopened = TimeSeriesTable::open(location).await?;
@@ -1141,15 +1122,15 @@ async fn current_publication_and_rollback_failure_preserve_finished_segment() ->
         .commit()
         .await
         .expect_err("CURRENT publication and commit rollback fail");
-    let TableError::Append {
-        source:
-            AppendError::CommitAmbiguous {
-                segment_path,
-                source,
-            },
-    } = error
-    else {
+    let TableError::Append { source } = error else {
         panic!("unexpected error: {error}");
+    };
+    let AppendError::CommitAmbiguous {
+        segment_path,
+        source,
+    } = *source
+    else {
+        panic!("unexpected append error: {source}");
     };
     assert!(matches!(*source, CommitError::AmbiguousOutcome { .. }));
     let batches =
@@ -1162,18 +1143,14 @@ async fn current_publication_and_rollback_failure_preserve_finished_segment() ->
     );
     assert!(commit_path.is_file());
     assert_eq!(coverage_files(temp.path())?.len(), 2);
-    assert!(matches!(
-        writer.commit().await,
-        Err(TableError::Append {
-            source: AppendError::WriterClosed
-        })
-    ));
-    assert!(matches!(
-        writer.write(&batch).await,
-        Err(TableError::Append {
-            source: AppendError::WriterClosed
-        })
-    ));
+    assert!(matches!(writer.commit().await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::WriterClosed)));
+    assert!(
+        matches!(writer.write(&batch).await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::WriterClosed))
+    );
     writer.abort().await?;
     assert_eq!(table.state(), &before);
     assert_eq!(TimeSeriesTable::open(location).await?.state(), &before);
@@ -1201,14 +1178,15 @@ async fn conflict_reports_all_failed_cleanup_paths_and_leaves_writer_reusable() 
         .commit()
         .await
         .expect_err("conflict and all cleanup attempts fail");
-    let TableError::Append {
-        source: AppendError::Rollback {
-            source,
-            cleanup_errors,
-        },
-    } = error
-    else {
+    let TableError::Append { source } = error else {
         panic!("unexpected error: {error}");
+    };
+    let AppendError::Rollback {
+        source,
+        cleanup_errors,
+    } = *source
+    else {
+        panic!("unexpected append error: {source}");
     };
     assert!(matches!(
         *source,

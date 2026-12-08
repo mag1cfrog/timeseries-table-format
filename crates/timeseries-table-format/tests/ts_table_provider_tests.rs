@@ -1255,12 +1255,11 @@ async fn append_public_sources_round_trip_exact_rows() -> TestResult {
     let location = TableLocation::local(tmp.path());
     let mut table = TimeSeriesTable::create(location.clone(), make_table_meta(false)?).await?;
 
-    assert!(matches!(
-        table.append(Vec::<RecordBatch>::new()).await,
-        Err(TableError::Append {
-            source: AppendError::EmptyInput
-        })
-    ));
+    assert!(
+        matches!(table.append(Vec::<RecordBatch>::new()).await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::EmptyInput))
+    );
     assert_eq!(table.state().version, 1);
     assert!(table.state().segments.is_empty());
 
@@ -1528,22 +1527,22 @@ async fn append_rejects_hostile_arrow_types_without_artifacts() -> TestResult {
             .await
             .expect_err("hostile schema must be rejected");
         assert!(
-            matches!(
-                &error,
+            match &error {
                 TableError::Append {
-                    source: AppendError::SchemaValidation {
+                    source: boxed_source,
+                } => matches!(boxed_source.as_ref(), AppendError::SchemaValidation {
                         source,
                         ..
-                    }
-                } if matches!(
+                    } if matches!(
                     source.as_ref(),
                     SchemaCompatibilityError::IncomingTypeMismatch {
                         column,
                         incoming_type,
                         ..
                     } if column == "price" && incoming_type == &hostile_type
-                )
-            ),
+                )),
+                _ => false,
+            },
             "unexpected {case} error: {error}"
         );
         assert_eq!(table.state().version, 1, "{case}");
@@ -1591,12 +1590,9 @@ async fn append_rejects_adversarial_source_boundaries_without_artifacts() -> Tes
         let reader = RecordBatchIterator::new(batches, Arc::clone(&schema));
 
         assert!(
-            matches!(
-                table.append(reader).await,
-                Err(TableError::Append {
-                    source: AppendError::ArrowInput { .. }
-                })
-            ),
+            matches!(table.append(reader).await, Err(TableError::Append {
+                    source: boxed_source
+                }) if matches!(*boxed_source, AppendError::ArrowInput { .. })),
             "{case}"
         );
         assert_eq!(table.state().version, 1, "{case}");

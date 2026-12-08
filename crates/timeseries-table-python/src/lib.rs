@@ -1863,29 +1863,26 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         entity_columns: &[String],
         error: timeseries_table_format::table::TableError,
     ) -> PyErr {
-        if matches!(
-            error,
-            timeseries_table_format::table::TableError::Vacuum {
-                source: CoreVacuumError::FutureCutoff { .. }
-            }
-        ) {
-            let message = error.to_string();
-            return py_error_with_table_root(
-                py,
-                table_root,
-                message.clone(),
-                PyValueError::new_err(message),
-            );
-        }
         let partial = match &error {
-            timeseries_table_format::table::TableError::Vacuum {
-                source:
+            timeseries_table_format::table::TableError::Vacuum { source } => {
+                match source.as_ref() {
+                    CoreVacuumError::FutureCutoff { .. } => {
+                        let message = error.to_string();
+                        return py_error_with_table_root(
+                            py,
+                            table_root,
+                            message.clone(),
+                            PyValueError::new_err(message),
+                        );
+                    }
                     CoreVacuumError::Delete {
                         path,
                         partial_report,
                         ..
-                    },
-            } => Some((path.clone(), partial_report.as_ref().clone())),
+                    } => Some((path.clone(), partial_report.as_ref().clone())),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         let Some((path, partial_report)) = partial else {
@@ -2482,7 +2479,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 map_error(
                     py,
                     TableError::UpdateRows {
-                        source: UpdateRowsError::from(source),
+                        source: Box::new(UpdateRowsError::from(source)),
                     },
                 )
             })?;
@@ -2548,7 +2545,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 map_error(
                     py,
                     TableError::AddColumns {
-                        source: source.into(),
+                        source: Box::new(source.into()),
                     },
                 )
             })?;
@@ -2559,7 +2556,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 map_error(
                     py,
                     TableError::AddColumns {
-                        source: AddColumnsError::from(SchemaEvolutionError::from(source)),
+                        source: Box::new(AddColumnsError::from(SchemaEvolutionError::from(source))),
                     },
                 )
             })?;

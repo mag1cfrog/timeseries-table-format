@@ -28,8 +28,8 @@ pub enum OpenTableError {
     #[snafu(context(false), display("Table open transaction-log error: {source}"))]
     Commit {
         /// Complete transaction-log failure.
-        #[snafu(source, backtrace)]
-        source: CommitError,
+        #[snafu(source(from(CommitError, Box::new)), backtrace)]
+        source: Box<CommitError>,
     },
 }
 
@@ -96,6 +96,11 @@ mod tests {
     };
     use tempfile::TempDir;
 
+    #[test]
+    fn open_error_leaves_room_for_callers_to_add_context() {
+        assert!(size_of::<OpenTableError>() <= 96);
+    }
+
     #[tokio::test]
     async fn open_round_trips_a_created_table() -> TestResult {
         let tmp = TempDir::new()?;
@@ -135,12 +140,9 @@ mod tests {
             .await
             .expect_err("empty table must fail");
 
-        assert!(matches!(
-            error,
-            TableError::Open {
-                source: OpenTableError::EmptyTable
-            }
-        ));
+        assert!(
+            matches!(error, TableError::Open { source } if matches!(source.as_ref(), OpenTableError::EmptyTable))
+        );
         assert_debug_span(
             &capture,
             "table.open",
@@ -164,20 +166,23 @@ mod tests {
                 .commit_with_expected_version(0, vec![LogAction::UpdateTableMeta(meta)])
                 .await?;
 
+            let error = TimeSeriesTable::open(location)
+                .await
+                .expect_err("unsupported protocol must fail");
+            let TableError::Open { source } = error else {
+                panic!("expected a commit error, got {error}");
+            };
+            let OpenTableError::Commit { source } = *source else {
+                panic!("unexpected open error: {source:?}");
+            };
             assert!(matches!(
-                TimeSeriesTable::open(location)
-                    .await
-                    .expect_err("unsupported protocol must fail"),
-                TableError::Open {
-                    source: OpenTableError::Commit {
-                        source: CommitError::Protocol {
-                            source: TableProtocolError::UnsupportedVersion {
-                                expected: TABLE_PROTOCOL_VERSION,
-                                found: actual,
-                            },
-                            ..
-                        }
-                    }
+                *source,
+                CommitError::Protocol {
+                    source: TableProtocolError::UnsupportedVersion {
+                        expected: TABLE_PROTOCOL_VERSION,
+                        found: actual,
+                    },
+                    ..
                 } if actual == u64::from(found)
             ));
         }
@@ -190,16 +195,11 @@ mod tests {
             .commit_with_expected_version(0, vec![LogAction::UpdateTableMeta(meta)])
             .await?;
 
-        assert!(matches!(
-            TimeSeriesTable::open(location)
-                .await
-                .expect_err("generic table must fail"),
-            TableError::Open {
-                source: OpenTableError::NotTimeSeries {
-                    kind: TableKind::Generic
-                }
-            }
-        ));
+        assert!(matches!(TimeSeriesTable::open(location)
+        .await
+        .expect_err("generic table must fail"), TableError::Open { source } if matches!(source.as_ref(), OpenTableError::NotTimeSeries {
+            kind: TableKind::Generic
+        })));
         Ok(())
     }
 
@@ -231,17 +231,20 @@ mod tests {
             .commit_with_expected_version(0, vec![LogAction::UpdateTableMeta(reader_meta)])
             .await?;
 
+        let error = TimeSeriesTable::open(reader_location)
+            .await
+            .expect_err("unknown reader feature must reject open");
+        let TableError::Open { source } = error else {
+            panic!("expected a commit error, got {error}");
+        };
+        let OpenTableError::Commit { source } = *source else {
+            panic!("unexpected open error: {source:?}");
+        };
         assert!(matches!(
-            TimeSeriesTable::open(reader_location)
-                .await
-                .expect_err("unknown reader feature must reject open"),
-            TableError::Open {
-                source: OpenTableError::Commit {
-                    source: CommitError::Protocol {
-                        source: TableProtocolError::UnsupportedReaderFeatures { features },
-                        ..
-                    }
-                }
+            *source,
+            CommitError::Protocol {
+                source: TableProtocolError::UnsupportedReaderFeatures { features },
+                ..
             } if features == ["future_reader"]
         ));
         Ok(())

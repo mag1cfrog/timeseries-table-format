@@ -630,7 +630,7 @@ impl TransactionLogStore {
                 span.record("outcome", "ambiguous");
                 return Err(CommitError::PublicationUncertain {
                     commit_path: commit_rel.display().to_string(),
-                    source: publish_error,
+                    source: Box::new(publish_error),
                 });
             }
             let error = self

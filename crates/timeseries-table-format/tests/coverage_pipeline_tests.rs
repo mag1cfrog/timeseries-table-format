@@ -121,12 +121,9 @@ async fn coverage_pipeline_survives_create_open_and_append() -> TestResult {
         .append(open_parquet_batches(tmp.path().join(rel_overlap))?)
         .await
         .expect_err("overlapping append should fail");
-    assert!(matches!(
-        err,
-        TableError::Append {
-            source: AppendError::PersistedIndexIntervalOverlap { .. }
-        }
-    ));
+    assert!(matches!(err, TableError::Append {
+            source: boxed_source
+        } if matches!(*boxed_source, AppendError::PersistedIndexIntervalOverlap { .. })));
 
     assert_pipeline_coverage(&reopened).await?;
     Ok(())
