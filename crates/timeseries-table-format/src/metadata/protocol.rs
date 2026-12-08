@@ -18,13 +18,19 @@ pub(crate) const SCHEMA_ADD_COLUMNS_FEATURE: &str = "schema_add_columns";
 pub(crate) const SCHEMA_METADATA_FEATURE: &str = "schema_metadata";
 pub(crate) const SUBSECOND_TIME_GRANULARITY_FEATURE: &str = "subsecond_time_granularity";
 pub(crate) const DELETION_VECTORS_FEATURE: &str = "deletion_vectors";
+pub(crate) const SORTED_ENTITY_SEGMENTS_FEATURE: &str = "sorted_entity_segments";
 const SUPPORTED_READER_FEATURES: &[&str] = &[
     DELETION_VECTORS_FEATURE,
     SCHEMA_ADD_COLUMNS_FEATURE,
     SCHEMA_METADATA_FEATURE,
+    SORTED_ENTITY_SEGMENTS_FEATURE,
     SUBSECOND_TIME_GRANULARITY_FEATURE,
 ];
-const SUPPORTED_WRITER_FEATURES: &[&str] = &[SCHEMA_METADATA_FEATURE, DELETION_VECTORS_FEATURE];
+const SUPPORTED_WRITER_FEATURES: &[&str] = &[
+    SCHEMA_METADATA_FEATURE,
+    DELETION_VECTORS_FEATURE,
+    SORTED_ENTITY_SEGMENTS_FEATURE,
+];
 
 #[cfg(test)]
 tokio::task_local! {
@@ -90,6 +96,11 @@ pub enum TableProtocolError {
     /// A segment with deleted rows requires both reader and writer support.
     #[snafu(display("deletion vectors require reader and writer feature deletion_vectors"))]
     MissingDeletionVectorFeatures,
+    /// A sorted multi-entity segment requires reader and writer support.
+    #[snafu(display(
+        "sorted entity segments require reader and writer feature sorted_entity_segments"
+    ))]
+    MissingSortedEntitySegmentFeatures,
     /// A sub-second unit in the index metadata requires a reader that understands it.
     #[snafu(display("sub-second index unit requires reader feature subsecond_time_granularity"))]
     MissingSubsecondTimeGranularityFeature,
@@ -171,6 +182,21 @@ impl TableMeta {
     /// Returns the features a client must support to write the table.
     pub fn required_writer_features(&self) -> &BTreeSet<String> {
         &self.required_writer_features
+    }
+
+    pub(crate) fn declares_sorted_entity_segments(&self) -> bool {
+        self.required_reader_features
+            .contains(SORTED_ENTITY_SEGMENTS_FEATURE)
+            && self
+                .required_writer_features
+                .contains(SORTED_ENTITY_SEGMENTS_FEATURE)
+    }
+
+    pub(crate) fn enable_sorted_entity_segments(&mut self) {
+        self.required_reader_features
+            .insert(SORTED_ENTITY_SEGMENTS_FEATURE.into());
+        self.required_writer_features
+            .insert(SORTED_ENTITY_SEGMENTS_FEATURE.into());
     }
 
     pub(crate) fn ensure_read_compatible(&self) -> Result<(), TableProtocolError> {

@@ -14,8 +14,8 @@ use std::{
 };
 
 use arrow::array::{
-    ArrayRef, Float64Builder, Int64Array, StringArray, StringBuilder, TimestampMillisecondArray,
-    TimestampMillisecondBuilder, UInt64Array,
+    ArrayRef, Float64Array, Float64Builder, Int64Array, StringArray, StringBuilder,
+    TimestampMillisecondArray, TimestampMillisecondBuilder, UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -962,12 +962,19 @@ fn cli_compact_history_and_query_use_the_exact_table_path()
 }
 
 #[test]
-fn cli_optimize_help_exposes_only_the_table_argument() -> StdResult<(), Box<dyn std::error::Error>>
-{
+fn cli_optimize_help_documents_sorted_entities() -> StdResult<(), Box<dyn std::error::Error>> {
     let output = run_cli(&["optimize", "--help"])?;
     assert_cli_success(&output);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("--table <TABLE>"));
+    assert!(stdout.contains("--sorted-entities"));
+    assert!(
+        stdout
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("enables the sorted segment protocol")
+    );
     assert!(!stdout.contains("--timing"));
     assert!(!stdout.contains("--output"));
     assert!(!stdout.contains("--strategy"));
@@ -1048,6 +1055,87 @@ fn cli_optimize_rewrites_mixed_segments_and_reports_repeated_no_op()
          rows_written: 0\n\
          no_op: true\n"
     );
+    assert_eq!(open_table_blocking(&table_root)?.state().version, 3);
+    Ok(())
+}
+
+#[test]
+fn cli_optimize_sorted_entities_packs_and_reopens() -> StdResult<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let table_root = tmp.path().join("table");
+    create_table_via_cli(&table_root, "1m", &["symbol"])?;
+    let root = table_root.to_string_lossy();
+    let source = tmp.path().join("mixed.parquet");
+    write_parquet_rows(
+        &source,
+        &[
+            (60_000, "B", 4.0),
+            (60_000, "A", 2.0),
+            (0, "B", 3.0),
+            (0, "A", 1.0),
+        ],
+    )?;
+    assert_cli_success(&run_cli(&[
+        "append",
+        "--table",
+        &root,
+        "--parquet",
+        &source.to_string_lossy(),
+    ])?);
+
+    let output = run_cli(&["optimize", "--table", &root, "--sorted-entities"])?;
+    assert_cli_success(&output);
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains("replacement_segments_written: 1\n"));
+    assert!(stdout.contains("distinct_identities_materialized: 2\n"));
+    assert!(stdout.contains("rows_written: 4\n"));
+
+    let table = open_table_blocking(&table_root)?;
+    let state = table.state();
+    assert_eq!(state.version, 3);
+    assert_eq!(state.segments.len(), 1);
+    assert!(
+        state
+            .table_meta
+            .required_reader_features()
+            .contains("sorted_entity_segments")
+    );
+    let segment = state.segments.values().next().unwrap();
+    assert!(matches!(
+        segment.entity_layout,
+        SegmentEntityLayout::Sorted { .. }
+    ));
+    let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(
+        table_root.join(&segment.path),
+    )?)?;
+    let schema = reader.schema().clone();
+    let batch =
+        arrow::compute::concat_batches(&schema, &reader.build()?.collect::<Result<Vec<_>, _>>()?)?;
+    let times = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampMillisecondArray>()
+        .unwrap();
+    let entities = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let prices = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert_eq!(times.values().as_ref(), &[0, 60_000, 0, 60_000]);
+    assert_eq!(
+        entities.iter().collect::<Vec<_>>(),
+        [Some("A"), Some("A"), Some("B"), Some("B")]
+    );
+    assert_eq!(prices.values().as_ref(), &[1.0, 2.0, 3.0, 4.0]);
+
+    let retry = run_cli(&["optimize", "--table", &root])?;
+    assert_cli_success(&retry);
+    assert!(String::from_utf8(retry.stdout)?.contains("no_op: true\n"));
     assert_eq!(open_table_blocking(&table_root)?.state().version, 3);
     Ok(())
 }

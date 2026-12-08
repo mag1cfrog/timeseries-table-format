@@ -75,6 +75,14 @@ open a snapshot that requires it. A client with reader support alone can read
 but cannot write. Optimize can rewrite the surviving rows into fresh segments.
 The feature requirements still apply after the rewrite.
 
+## Sorted entity segments
+
+The first optimization that writes a shared, entity-sorted file adds
+`sorted_entity_segments` to both required feature sets in the same protocol-7 commit.
+The log records inclusive bounds for the complete entity key. Coverage still uses one
+bitmap per identity. Clients need reader support to open a snapshot that requires this feature
+and writer support to modify it. Later commits retain the feature requirements.
+
 ## Nullable-column addition
 
 The `schema_add_columns` **reader feature** permits adding nullable top-level fields to an

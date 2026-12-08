@@ -135,7 +135,9 @@ async fn stage_groups<'a>(
         let identity = match &first.entity_layout {
             SegmentEntityLayout::Single(identity) => Some(identity),
             SegmentEntityLayout::NotApplicable => None,
-            SegmentEntityLayout::Mixed => return Err(invalid("cannot compact a mixed segment")),
+            SegmentEntityLayout::Mixed | SegmentEntityLayout::Sorted { .. } => {
+                return Err(invalid("cannot compact a multi-entity segment"));
+            }
         };
         if group.inputs.len() < 2 {
             return Err(invalid("a merge needs at least two inputs"));

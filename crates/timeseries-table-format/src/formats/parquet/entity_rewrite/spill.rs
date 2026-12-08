@@ -1,6 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
+    io,
     ops::Range,
     path::Path,
 };
@@ -9,15 +10,16 @@ use arrow::{
     compute::concat_batches,
     ipc::{reader::StreamReader, writer::StreamWriter},
 };
+use parquet::arrow::ArrowWriter;
 
 use super::{
-    ArrowError, Backtrace, BufferedMixedRows, ENTITY_REWRITE_DATA_DIR, EntityCoverage,
-    EntityIdentity, EntityRewriteError, IndexSpec, OutputSink, RecordBatch, RewriteBatches,
-    RewriteFileGuards, SchemaRef, StreamExt, TableLocation, Uuid, buffer_rewrite_batches,
-    entity_arrays, entity_data_path, entity_identity_at, invalid_input, open_new_rewrite_output,
-    sort, stream, take_rewrite_rows, write_rewrite_batches,
+    AppendWriterOptions, ArrowError, Backtrace, BufferedMixedRows, ENTITY_REWRITE_DATA_DIR,
+    EntityCoverage, EntityIdentity, EntityRewriteError, IndexSpec, OutputSink, RecordBatch,
+    RewriteBatches, RewriteFileGuards, RewriteParquetFile, SchemaRef, StreamExt, TableLocation,
+    Uuid, buffer_rewrite_batches, entity_arrays, entity_identity_at, invalid_input,
+    open_new_rewrite_output, sort, stream, take_rewrite_rows, write_rewrite_batches,
 };
-use crate::storage::open_regular_file;
+use crate::storage::{layout::SORTED_ENTITY_REWRITE_DATA_DIR, open_regular_file};
 
 const MAX_PARTITION_WRITERS: usize = 8;
 
@@ -30,9 +32,16 @@ pub(super) struct EntityOutputs<'a> {
     pub(super) created_paths: &'a mut RewriteFileGuards,
     pub(super) identities: usize,
     pub(super) target_bytes: usize,
+    pub(super) pack_entities: bool,
+    pub(super) dedicated_entities: HashSet<&'a EntityIdentity>,
+    pub(super) open_pack: Option<(Range<usize>, RewriteParquetFile)>,
 }
 
-pub(super) type EntityFiles = Vec<Vec<(String, u64)>>;
+pub(super) struct WrittenEntityFile {
+    pub(super) entities: Range<usize>,
+    pub(super) path: String,
+    pub(super) rows: u64,
+}
 
 struct Bucket {
     ranks: Range<usize>,
@@ -40,13 +49,26 @@ struct Bucket {
 }
 
 impl EntityOutputs<'_> {
+    fn can_pack(&self, identity: &EntityIdentity) -> bool {
+        self.pack_entities && !self.dedicated_entities.contains(identity)
+    }
+
+    fn attempt_file_path(&self, ordinal: usize, extension: &str) -> String {
+        let directory = if self.pack_entities {
+            SORTED_ENTITY_REWRITE_DATA_DIR
+        } else {
+            ENTITY_REWRITE_DATA_DIR
+        };
+        format!("{directory}/{}/{ordinal:010}.{extension}", self.attempt_id)
+    }
+
     pub(super) async fn stage(
         mut self,
         prefix: Vec<RecordBatch>,
         input: RewriteBatches<'_>,
         coverage: &EntityCoverage,
         cache_bytes: usize,
-    ) -> Result<EntityFiles, EntityRewriteError> {
+    ) -> Result<Vec<WrittenEntityFile>, EntityRewriteError> {
         let hasher = BuildHasherDefault::<DefaultHasher>::default();
         let mut identities: Vec<_> = coverage
             .iter()
@@ -54,13 +76,16 @@ impl EntityOutputs<'_> {
             .enumerate()
             .collect();
         // Split hash-ordered identities by rank. Even equal hashes cannot prevent progress.
-        identities.sort_by_cached_key(|&(ordinal, identity)| (hasher.hash_one(identity), ordinal));
+        if !self.pack_entities {
+            identities
+                .sort_by_cached_key(|&(ordinal, identity)| (hasher.hash_one(identity), ordinal));
+        }
         let ranks = identities
             .iter()
             .enumerate()
             .map(|(rank, &(_, key))| (key, rank))
             .collect();
-        let mut written = vec![Vec::new(); identities.len()];
+        let mut written = Vec::new();
         let mut pending = Vec::new();
         self.partition(
             with_prefix(prefix, input),
@@ -86,14 +111,21 @@ impl EntityOutputs<'_> {
                     self.index,
                 )?;
                 for &(ordinal, key) in keys {
-                    written[ordinal] = self.write_buffered(ordinal, key, &buffered).await?;
+                    self.write_buffered(ordinal, key, &buffered, &mut written)
+                        .await?;
                 }
                 drop(input);
             } else if range.len() == 1 {
-                let ordinal = identities[range.start].0;
-                written[ordinal] = self
-                    .sort_entity(ordinal, guard, with_prefix(prefix, input), cache_bytes)
-                    .await?;
+                let (ordinal, identity) = identities[range.start];
+                self.sort_entity(
+                    ordinal,
+                    guard,
+                    with_prefix(prefix, input),
+                    cache_bytes,
+                    self.can_pack(identity),
+                    &mut written,
+                )
+                .await?;
                 continue;
             } else {
                 self.partition(with_prefix(prefix, input), &ranks, range, &mut pending)
@@ -102,6 +134,7 @@ impl EntityOutputs<'_> {
             self.remove_ipc(guard)?;
         }
 
+        self.finish_pack(&mut written).await?;
         self.created_paths
             .retain(|(path, _)| !path.ends_with(".ipc"));
         Ok(written)
@@ -113,7 +146,9 @@ impl EntityOutputs<'_> {
         bucket_guard: usize,
         mut input: RewriteBatches<'_>,
         cache_bytes: usize,
-    ) -> Result<Vec<(String, u64)>, EntityRewriteError> {
+        can_pack: bool,
+        written: &mut Vec<WrittenEntityFile>,
+    ) -> Result<(), EntityRewriteError> {
         let mut runs = Vec::new();
         loop {
             // Leave room for coalescing the buffered batches and taking the sorted rows.
@@ -154,20 +189,34 @@ impl EntityOutputs<'_> {
             runs = next;
         }
 
-        let output = match runs.as_slice() {
-            [left, right] => self.merge_ipc(*left, *right).await?,
-            [only] => self.open_bucket(*only).await?,
-            _ => return Err(invalid_input("oversized entity has no rows to sort")),
+        let encoded_size = if can_pack {
+            let output = self.open_sorted_runs(&runs).await?;
+            Some(self.standalone_size(output).await?)
+        } else {
+            None
         };
-        let files = self.write_entity(ordinal, output).await?;
+        let output = self.open_sorted_runs(&runs).await?;
+        self.write_sorted_entity(ordinal, output, encoded_size, written)
+            .await?;
         for run in runs {
             self.remove_ipc(run)?;
         }
-        Ok(files)
+        Ok(())
+    }
+
+    async fn open_sorted_runs(
+        &mut self,
+        runs: &[usize],
+    ) -> Result<RewriteBatches<'static>, EntityRewriteError> {
+        match runs {
+            [left, right] => self.merge_ipc(*left, *right).await,
+            [only] => self.open_bucket(*only).await,
+            _ => Err(invalid_input("oversized entity has no rows to sort")),
+        }
     }
 
     async fn merge_ipc(
-        &self,
+        &mut self,
         left: usize,
         right: usize,
     ) -> Result<RewriteBatches<'static>, EntityRewriteError> {
@@ -251,6 +300,7 @@ impl EntityOutputs<'_> {
             }
         }
 
+        let pending_start = pending.len();
         for (bucket, writer) in writers.into_iter().enumerate() {
             let start = range.start + bucket * bucket_width;
             let end = start + bucket_width.min(range.end - start);
@@ -262,11 +312,14 @@ impl EntityOutputs<'_> {
                 guard,
             });
         }
+        if self.pack_entities {
+            pending[pending_start..].reverse();
+        }
         Ok(())
     }
 
     async fn finish_ipc(
-        &self,
+        &mut self,
         guard: usize,
         writer: StreamWriter<OutputSink>,
     ) -> Result<(), EntityRewriteError> {
@@ -283,10 +336,7 @@ impl EntityOutputs<'_> {
         batch: &RecordBatch,
     ) -> Result<(usize, StreamWriter<OutputSink>), EntityRewriteError> {
         let guard = self.created_paths.len();
-        let path = format!(
-            "{ENTITY_REWRITE_DATA_DIR}/{}/{guard:010}.ipc",
-            self.attempt_id
-        );
+        let path = self.attempt_file_path(guard, "ipc");
         let (sink, file_guard) =
             open_new_rewrite_output(self.location.as_ref(), Path::new(&path), guard == 0)
                 .await
@@ -298,7 +348,7 @@ impl EntityOutputs<'_> {
     }
 
     async fn open_bucket(
-        &self,
+        &mut self,
         guard: usize,
     ) -> Result<RewriteBatches<'static>, EntityRewriteError> {
         let path = self.created_paths[guard].0.clone();
@@ -323,20 +373,124 @@ impl EntityOutputs<'_> {
         ordinal: usize,
         identity: &EntityIdentity,
         buffered: &BufferedMixedRows<'_>,
-    ) -> Result<Vec<(String, u64)>, EntityRewriteError> {
-        let input =
-            buffered.sorted_entity_batches(identity, &self.index.column, self.source_path)?;
-        self.write_entity(ordinal, input).await
+        written: &mut Vec<WrittenEntityFile>,
+    ) -> Result<(), EntityRewriteError> {
+        let batch = buffered.sorted_entity_batch(identity, &self.index.column, self.source_path)?;
+        let encoded_size = if self.can_pack(identity) {
+            Some(
+                self.standalone_size(sort::sliced_batches(batch.clone()))
+                    .await?,
+            )
+        } else {
+            None
+        };
+        self.write_sorted_entity(ordinal, sort::sliced_batches(batch), encoded_size, written)
+            .await
+    }
+
+    async fn standalone_size(
+        &mut self,
+        mut input: RewriteBatches<'_>,
+    ) -> Result<usize, EntityRewriteError> {
+        // Measure the entity with the final writer settings without creating a temporary Parquet file.
+        let properties = AppendWriterOptions::default().writer_properties();
+        let error = |source| RewriteParquetFile::parquet_error(self.source_path, source);
+        let mut writer = ArrowWriter::try_new(io::sink(), self.schema.clone(), Some(properties))
+            .map_err(error)?;
+        while let Some(batch) = input.next().await {
+            writer.write(&batch?).map_err(error)?;
+            if writer.bytes_written() > self.target_bytes {
+                return Ok(writer.bytes_written());
+            }
+        }
+        writer.finish().map_err(error)?;
+        Ok(writer.bytes_written())
+    }
+
+    async fn write_sorted_entity(
+        &mut self,
+        ordinal: usize,
+        input: RewriteBatches<'_>,
+        encoded_size: Option<usize>,
+        written: &mut Vec<WrittenEntityFile>,
+    ) -> Result<(), EntityRewriteError> {
+        if let Some(size) = encoded_size.filter(|&size| size <= self.target_bytes) {
+            self.write_pack(ordinal, input, size, written).await?;
+        } else {
+            self.finish_pack(written).await?;
+            written.extend(self.write_entity(ordinal, input).await?);
+        }
+        Ok(())
+    }
+
+    async fn write_pack(
+        &mut self,
+        ordinal: usize,
+        mut input: RewriteBatches<'_>,
+        encoded_size: usize,
+        written: &mut Vec<WrittenEntityFile>,
+    ) -> Result<(), EntityRewriteError> {
+        if let Some((_, file)) = &mut self.open_pack
+            && file.reached_target(self.target_bytes - encoded_size)?
+        {
+            self.finish_pack(written).await?;
+        }
+        while let Some(batch) = input.next().await {
+            let (entities, file) = match &mut self.open_pack {
+                Some(pack) => pack,
+                None => {
+                    let path = self.attempt_file_path(self.created_paths.len(), "parquet");
+                    let file = RewriteParquetFile::open(
+                        self.location,
+                        &path,
+                        self.created_paths,
+                        self.schema.clone(),
+                        AppendWriterOptions::default().writer_properties(),
+                    )
+                    .await?;
+                    self.open_pack.insert((ordinal..ordinal, file))
+                }
+            };
+            entities.end = ordinal + 1;
+            file.write(&batch?)?;
+        }
+        if let Some((_, file)) = &mut self.open_pack
+            && file.reached_target(self.target_bytes)?
+        {
+            self.finish_pack(written).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn finish_pack(
+        &mut self,
+        written: &mut Vec<WrittenEntityFile>,
+    ) -> Result<(), EntityRewriteError> {
+        if let Some((entities, file)) = self.open_pack.take() {
+            let (path, rows) = file.finish().await?;
+            written.push(WrittenEntityFile {
+                entities,
+                path,
+                rows,
+            });
+        }
+        Ok(())
     }
 
     pub(super) async fn write_entity(
         &mut self,
-        mut ordinal: usize,
+        ordinal: usize,
         mut input: RewriteBatches<'_>,
-    ) -> Result<Vec<(String, u64)>, EntityRewriteError> {
+    ) -> Result<Vec<WrittenEntityFile>, EntityRewriteError> {
         let mut files = Vec::new();
+        let mut file_ordinal = ordinal;
         while let Some(batch) = input.next().await {
-            let path = entity_data_path(self.attempt_id, ordinal);
+            let output_ordinal = if self.pack_entities {
+                self.created_paths.len()
+            } else {
+                file_ordinal
+            };
+            let path = self.attempt_file_path(output_ordinal, "parquet");
             let mut batches = stream::iter([batch]).chain(&mut input).boxed();
             let rows = write_rewrite_batches(
                 self.location,
@@ -347,8 +501,12 @@ impl EntityOutputs<'_> {
                 Some(self.target_bytes),
             )
             .await?;
-            files.push((path, rows));
-            ordinal = ordinal
+            files.push(WrittenEntityFile {
+                entities: ordinal..ordinal + 1,
+                path,
+                rows,
+            });
+            file_ordinal = file_ordinal
                 .checked_add(self.identities)
                 .ok_or_else(|| super::invalid_output("output file ordinal overflow"))?;
         }

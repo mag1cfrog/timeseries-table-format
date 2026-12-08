@@ -1,5 +1,6 @@
 use super::*;
 use crate::coverage::EntityValue;
+use crate::metadata::protocol::{SORTED_ENTITY_SEGMENTS_FEATURE, TEST_READER_FEATURES};
 use crate::transaction_log::{
     TableState,
     checkpoint::{decode_checkpoint, encode_checkpoint, validate_checkpoint_state},
@@ -11,6 +12,132 @@ fn checkpoint_bytes(state: &TableState) -> bytes::Bytes {
     let mut bytes = Vec::new();
     encode_checkpoint(state, &mut bytes).unwrap();
     bytes.into()
+}
+
+#[tokio::test]
+async fn sorted_entity_segment_opens_from_log_and_checkpoint() -> TestResult {
+    use std::sync::Arc;
+
+    use arrow::{
+        array::{Float64Array, StringArray, TimestampMicrosecondArray},
+        record_batch::RecordBatch,
+    };
+    use futures::TryStreamExt;
+
+    let (_tmp, store) = create_test_log_store();
+    let mut meta = sample_table_meta();
+    let mut table = crate::TimeSeriesTable::create(store.location().clone(), meta.clone()).await?;
+    let start = utc_datetime(2025, 1, 1, 0, 0, 0);
+    let end = start + chrono::Duration::hours(1);
+    let earlier = start.timestamp_micros();
+    let later = (start + chrono::Duration::minutes(1)).timestamp_micros();
+    // The second identity restarts at the earlier timestamp.
+    let batch = RecordBatch::try_new(
+        meta.arrow_schema_ref()?,
+        vec![
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                earlier, later, earlier, later,
+            ])),
+            Arc::new(StringArray::from(vec!["A", "A", "B", "B"])),
+            Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 4.0])),
+        ],
+    )?;
+    table.append(batch.clone()).await?;
+    let mut segment = table.state().segments.values().next().unwrap().clone();
+    segment.entity_layout = SegmentEntityLayout::Sorted {
+        entity_min: Box::new(EntityIdentity::try_new(vec!["A".into()])?),
+        entity_max: Box::new(EntityIdentity::try_new(vec!["B".into()])?),
+    };
+    meta.required_reader_features
+        .insert(SORTED_ENTITY_SEGMENTS_FEATURE.into());
+    meta.required_writer_features
+        .insert(SORTED_ENTITY_SEGMENTS_FEATURE.into());
+    let version = store
+        .commit_with_expected_version(
+            2,
+            vec![
+                LogAction::RemoveSegment {
+                    path: segment.path.clone(),
+                },
+                LogAction::AddSegment(segment.clone()),
+                LogAction::UpdateTableMeta(meta),
+            ],
+        )
+        .await?;
+    let state = store.rebuild_table_state().await?;
+    assert_eq!(state.segments.get(&segment.path), Some(&segment));
+    assert!(matches!(
+        TEST_READER_FEATURES.scope(&[], store.rebuild_table_state()).await,
+        Err(CommitError::Protocol {
+            source: TableProtocolError::UnsupportedReaderFeatures { features }, ..
+        }) if features == [SORTED_ENTITY_SEGMENTS_FEATURE]
+    ));
+
+    let mut missing_feature = state.clone();
+    missing_feature.table_meta.required_writer_features.clear();
+    assert!(validate_checkpoint_state(&missing_feature).is_err());
+    let bytes = checkpoint_bytes(&state);
+    assert_eq!(decode_checkpoint(bytes.clone(), version)?, state);
+    assert!(
+        TEST_READER_FEATURES
+            .scope(&[], async { decode_checkpoint(bytes, version) })
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported table reader features")
+    );
+    store.publish_checkpoint(state.clone()).await?;
+    let reopened = crate::TimeSeriesTable::open(store.location().clone()).await?;
+    assert_eq!(reopened.state(), &state);
+    reopened.ensure_write_compatible()?;
+    let rows: Vec<_> = reopened.scan_range(start, end).await?.try_collect().await?;
+    assert_eq!(
+        arrow::compute::concat_batches(&batch.schema(), &rows)?,
+        batch
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sorted_entity_segment_rejects_missing_features_and_invalid_bounds() -> TestResult {
+    let a = EntityIdentity::try_new(vec!["A".into()])?;
+    let b = EntityIdentity::try_new(vec!["B".into()])?;
+    let wrong_type = EntityIdentity::try_new(vec![7i64.into()])?;
+    for (reader, writer, min, max, error) in [
+        (false, true, &a, &b, "require reader and writer feature"),
+        (true, false, &a, &b, "require reader and writer feature"),
+        (true, true, &b, &a, "entity layout"),
+        (true, true, &a, &a, "entity layout"),
+        (true, true, &a, &wrong_type, "invalid entity identity"),
+    ] {
+        let (_tmp, store) = create_test_log_store();
+        let mut meta = sample_table_meta();
+        if reader {
+            meta.required_reader_features
+                .insert(SORTED_ENTITY_SEGMENTS_FEATURE.into());
+        }
+        if writer {
+            meta.required_writer_features
+                .insert(SORTED_ENTITY_SEGMENTS_FEATURE.into());
+        }
+        let mut segment = sample_segment("sorted", 1);
+        segment.entity_layout = SegmentEntityLayout::Sorted {
+            entity_min: Box::new(min.clone()),
+            entity_max: Box::new(max.clone()),
+        };
+        store
+            .commit_with_expected_version(
+                0,
+                vec![
+                    LogAction::UpdateTableMeta(meta),
+                    LogAction::AddSegment(segment),
+                ],
+            )
+            .await?;
+        let actual = store.rebuild_table_state().await.unwrap_err().to_string();
+        assert!(actual.to_lowercase().contains(error), "{actual}");
+    }
+    Ok(())
 }
 
 #[tokio::test]

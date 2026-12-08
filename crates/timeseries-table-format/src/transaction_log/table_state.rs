@@ -163,6 +163,7 @@ impl TransactionLogStore {
             );
             let mut has_deletion_vector = false;
             let mut commit_has_subsecond_coverage = false;
+            let mut has_sorted_entity_segment = false;
             for action in commit.actions {
                 match action {
                     LogAction::AddSegment(meta) => {
@@ -183,6 +184,8 @@ impl TransactionLogStore {
                                 backtrace: snafu::Backtrace::capture(),
                             });
                         }
+                        has_sorted_entity_segment |=
+                            matches!(meta.entity_layout, SegmentEntityLayout::Sorted { .. });
                         persisted_segment_layouts
                             .push((meta.path.clone(), meta.entity_layout.clone()));
                         segments.insert(meta.path.clone(), meta);
@@ -227,6 +230,13 @@ impl TransactionLogStore {
                 })
             {
                 return Err(TableProtocolError::MissingDeletionVectorFeatures.into());
+            }
+            if has_sorted_entity_segment
+                && !table_meta
+                    .as_ref()
+                    .is_some_and(TableMeta::declares_sorted_entity_segments)
+            {
+                return Err(TableProtocolError::MissingSortedEntitySegmentFeatures.into());
             }
             // The feature declaration can follow the coverage pointer in the same commit.
             if commit_has_subsecond_coverage
@@ -297,16 +307,27 @@ impl TableState {
                         backtrace: snafu::Backtrace::capture(),
                     });
                 };
+                let validate_identity = |identity| {
+                    ensure_entity_identity_matches_schema(schema, index, identity).map_err(
+                        |source| CommitError::SegmentEntityIdentitySchema {
+                            path: path.to_owned(),
+                            source: Box::new(source),
+                        },
+                    )
+                };
                 match (layout, entity_column_count) {
                     (SegmentEntityLayout::NotApplicable, 0) | (SegmentEntityLayout::Mixed, 1..) => {
                     }
-                    (SegmentEntityLayout::Single(identity), 1..) => {
-                        ensure_entity_identity_matches_schema(schema, index, identity).map_err(
-                            |source| CommitError::SegmentEntityIdentitySchema {
-                                path: path.to_owned(),
-                                source: Box::new(source),
-                            },
-                        )?;
+                    (SegmentEntityLayout::Single(identity), 1..) => validate_identity(identity)?,
+                    (
+                        SegmentEntityLayout::Sorted {
+                            entity_min,
+                            entity_max,
+                        },
+                        1..,
+                    ) if entity_min < entity_max => {
+                        validate_identity(entity_min)?;
+                        validate_identity(entity_max)?;
                     }
                     _ => {
                         return Err(CommitError::InvalidSegmentEntityLayout {
