@@ -77,19 +77,6 @@ impl CoverageRecoveryError for CoverageQueryError {
     }
 }
 
-fn ensure_entity_coverage_identity_schema(
-    coverage: &EntityCoverage,
-    table: &TimeSeriesTable,
-) -> Result<(), CoverageSidecarError> {
-    let schema =
-        require_table_schema(&table.state().table_meta).map_err(CoverageSidecarError::from)?;
-    for (identity, _) in coverage.iter() {
-        ensure_entity_identity_matches_schema(schema, table.index_spec(), identity)
-            .map_err(CoverageSidecarError::from)?;
-    }
-    Ok(())
-}
-
 impl TimeSeriesTable {
     fn ensure_global_coverage_query(&self) -> Result<(), CoverageQueryError> {
         if self.index_spec().entity_columns.is_empty() {

@@ -43,14 +43,43 @@ pub(crate) enum EntityArray<'a> {
     UInt64(&'a UInt64Array),
 }
 
+// Keep the variant order aligned with EntityValue for lexicographic key lookups.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum EntityValueRef<'a> {
+    Utf8(&'a str),
+    Int32(i32),
+    Int64(i64),
+    UInt64(u64),
+}
+
+impl<'a> From<&'a EntityValue> for EntityValueRef<'a> {
+    fn from(value: &'a EntityValue) -> Self {
+        match value {
+            EntityValue::Utf8(value) => Self::Utf8(value),
+            EntityValue::Int32(value) => Self::Int32(*value),
+            EntityValue::Int64(value) => Self::Int64(*value),
+            EntityValue::UInt64(value) => Self::UInt64(*value),
+        }
+    }
+}
+
 impl EntityArray<'_> {
-    fn value(&self, row: usize) -> EntityValue {
+    pub(crate) fn value_ref(&self, row: usize) -> EntityValueRef<'_> {
         match self {
-            Self::Utf8(array) => EntityValue::Utf8(array.value(row).to_string()),
-            Self::LargeUtf8(array) => EntityValue::Utf8(array.value(row).to_string()),
-            Self::Int32(array) => EntityValue::Int32(array.value(row)),
-            Self::Int64(array) => EntityValue::Int64(array.value(row)),
-            Self::UInt64(array) => EntityValue::UInt64(array.value(row)),
+            Self::Utf8(array) => EntityValueRef::Utf8(array.value(row)),
+            Self::LargeUtf8(array) => EntityValueRef::Utf8(array.value(row)),
+            Self::Int32(array) => EntityValueRef::Int32(array.value(row)),
+            Self::Int64(array) => EntityValueRef::Int64(array.value(row)),
+            Self::UInt64(array) => EntityValueRef::UInt64(array.value(row)),
+        }
+    }
+
+    fn value(&self, row: usize) -> EntityValue {
+        match self.value_ref(row) {
+            EntityValueRef::Utf8(value) => EntityValue::Utf8(value.to_owned()),
+            EntityValueRef::Int32(value) => EntityValue::Int32(value),
+            EntityValueRef::Int64(value) => EntityValue::Int64(value),
+            EntityValueRef::UInt64(value) => EntityValue::UInt64(value),
         }
     }
 }
