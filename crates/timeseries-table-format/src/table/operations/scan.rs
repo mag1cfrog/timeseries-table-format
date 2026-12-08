@@ -1,6 +1,6 @@
 //! Range scan implementation for `TimeSeriesTable`.
 //!
-//! This module wires the public `scan_range` entry point to the underlying
+//! This module wires the public `scan_range` and `scan_entities` entry points to the underlying
 //! segment metadata and Parquet readers:
 //! - Pick candidate segments whose ordered `index_min`/`index_max` intersects the requested
 //!   half-open range `[start, end)`.
@@ -16,13 +16,13 @@
 //! For nullable-column evolution, the schema is captured with the
 //! selected segments. Each file gets one validated name mapping, applied after
 //! filtering, with typed nulls for absent nullable payload fields.
-use std::{path::Path, pin::Pin, sync::Arc};
+use std::{collections::BTreeSet, path::Path, pin::Pin, sync::Arc};
 
-use arrow::array::{Datum, Scalar};
 use arrow::array::{
-    Int64Array, RecordBatch, TimestampMicrosecondArray, TimestampMillisecondArray,
+    BooleanBuilder, Int64Array, RecordBatch, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
 };
+use arrow::array::{Datum, Scalar};
 use arrow::compute::filter_record_batch;
 use arrow::compute::kernels::{boolean as boolean_kernels, cmp as cmp_kernels};
 use arrow::datatypes::{DataType, Field, TimeUnit};
@@ -35,12 +35,20 @@ use parquet::{
 use snafu::{Backtrace, IntoError, prelude::*};
 
 use crate::batch_schema::{BatchSchemaAlignment, MissingColumnPolicy};
-use crate::formats::parquet::deletion_vector::with_visible_rows;
+use crate::coverage::EntityIdentity;
+use crate::formats::parquet::{
+    SegmentCoverageError,
+    deletion_vector::with_visible_rows,
+    entity_coverage::{entity_arrays, entity_identity_at},
+};
 use crate::metadata::{
     index::{IndexSpec, IndexValue, IndexValueError, validate_index_range},
     logical_schema::LogicalSchema,
-    schema_compat::{SchemaCompatibilityError, require_table_schema, validate_file_metadata},
-    segments::SegmentMeta,
+    schema_compat::{
+        SchemaCompatibilityError, ensure_entity_identity_matches_schema, require_table_schema,
+        validate_file_metadata,
+    },
+    segments::{SegmentEntityLayout, SegmentMeta},
 };
 use crate::storage::{self, TableLocation};
 use crate::table::error::ScanSnafu;
@@ -57,6 +65,20 @@ type SegmentScanStream =
 #[snafu(visibility(pub(crate)))]
 #[non_exhaustive]
 pub enum ScanError {
+    /// Entity scans require a table configured with entity columns.
+    #[snafu(display("Cannot scan entities in a table without entity columns"))]
+    NoEntityColumns,
+
+    /// A segment's entity columns could not be read as complete identities.
+    #[snafu(display("Cannot filter segment {path} by entity: {source}"))]
+    EntityFilter {
+        /// Table-relative segment path.
+        path: String,
+        /// Failure to read an entity column or build an identity.
+        #[snafu(source(from(SegmentCoverageError, Box::new)))]
+        source: Box<SegmentCoverageError>,
+    },
+
     /// Failed to load the row selection for a masked segment.
     #[snafu(context(false), display("Scan deletion vector: {source}"))]
     DeletionVector {
@@ -125,7 +147,7 @@ pub enum ScanError {
     Arrow {
         /// Table-relative segment path.
         path: String,
-        /// Configured ordered-index column.
+        /// Column or logical field involved in the operation.
         column: String,
         /// Arrow operation that failed.
         operation: &'static str,
@@ -186,14 +208,52 @@ fn segments_for_range(
     state: &TableState,
     start: &IndexValue,
     end: &IndexValue,
+    entities: Option<&BTreeSet<EntityIdentity>>,
 ) -> Result<Vec<SegmentMeta>, IndexValueError> {
     let mut candidates = Vec::new();
+    if entities.is_some_and(BTreeSet::is_empty) {
+        return Ok(candidates);
+    }
     for segment in state.segments_sorted_by_index()? {
-        if !segment.index_max.compare(start)?.is_lt() && segment.index_min.compare(end)?.is_lt() {
+        if !segment.index_max.compare(start)?.is_lt()
+            && segment.index_min.compare(end)?.is_lt()
+            && entities.is_none_or(|entities| match &segment.entity_layout {
+                SegmentEntityLayout::Single(identity) => entities.contains(identity),
+                SegmentEntityLayout::Sorted {
+                    entity_min,
+                    entity_max,
+                } => entities
+                    .range::<EntityIdentity, _>(entity_min.as_ref()..)
+                    .next()
+                    .is_some_and(|identity| identity <= entity_max.as_ref()),
+                SegmentEntityLayout::Mixed | SegmentEntityLayout::NotApplicable => true,
+            })
+        {
             candidates.push(segment.clone());
         }
     }
     Ok(candidates)
+}
+
+fn filter_entity_batch(
+    batch: RecordBatch,
+    entities: &BTreeSet<EntityIdentity>,
+    entity_columns: &[String],
+    path: &str,
+) -> Result<Option<RecordBatch>, ScanError> {
+    let arrays = entity_arrays(&batch, path, entity_columns).context(EntityFilterSnafu { path })?;
+    let mut mask = BooleanBuilder::with_capacity(batch.num_rows());
+    for row in 0..batch.num_rows() {
+        let identity =
+            entity_identity_at(&arrays, row, path).context(EntityFilterSnafu { path })?;
+        mask.append_value(entities.contains(&identity));
+    }
+    let filtered = filter_record_batch(&batch, &mask.finish()).context(ArrowSnafu {
+        path,
+        column: "entity key",
+        operation: "filtering a record batch",
+    })?;
+    Ok((filtered.num_rows() > 0).then_some(filtered))
 }
 
 /// Filter one batch with native scalar comparisons. Arrow broadcasts each
@@ -501,6 +561,7 @@ where
 struct ScanState {
     candidates: std::vec::IntoIter<SegmentMeta>,
     current: Option<SegmentScanStream>,
+    entities: Option<Arc<BTreeSet<EntityIdentity>>>,
     location: TableLocation,
     index: IndexSpec,
     start: IndexValue,
@@ -513,20 +574,45 @@ impl TimeSeriesTable {
         &self,
         start: IndexValue,
         end: IndexValue,
+        entities: Option<&[EntityIdentity]>,
     ) -> Result<
         impl futures::Stream<Item = Result<RecordBatch, ScanError>> + Send + 'static + use<>,
         ScanError,
     > {
         validate_index_range(&self.index.kind, &start, &end).context(InvalidRangeSnafu)?;
 
+        let entities = if let Some(entities) = entities {
+            ensure!(!self.index.entity_columns.is_empty(), NoEntityColumnsSnafu);
+            // Before the first append an empty table can have no canonical schema.
+            if !entities.is_empty()
+                && (self.state.table_meta.logical_schema().is_some()
+                    || !self.state.segments.is_empty())
+            {
+                let schema = require_table_schema(&self.state.table_meta).context(SchemaSnafu {
+                    path: None::<String>,
+                })?;
+                for identity in entities {
+                    ensure_entity_identity_matches_schema(schema, &self.index, identity).context(
+                        SchemaSnafu {
+                            path: None::<String>,
+                        },
+                    )?;
+                }
+            }
+            Some(Arc::new(entities.iter().cloned().collect()))
+        } else {
+            None
+        };
+
         // Pick candidate segments and sort them by index_min, index_max, and path.
-        let candidates =
-            segments_for_range(&self.state, &start, &end).context(InvalidSegmentBoundsSnafu)?;
+        let candidates = segments_for_range(&self.state, &start, &end, entities.as_deref())
+            .context(InvalidSegmentBoundsSnafu)?;
 
         let policy = MissingColumnPolicy::from_table_requirements(&self.state.table_meta);
         let state = ScanState {
             candidates: candidates.into_iter(),
             current: None,
+            entities,
             location: self.location().clone(),
             index: self.index.clone(),
             start,
@@ -568,19 +654,37 @@ impl TimeSeriesTable {
                 let Some(segment) = state.candidates.next() else {
                     return Ok(None);
                 };
+                let stream = open_segment_scan(
+                    &state.location,
+                    &segment,
+                    &state.index,
+                    state.start.clone(),
+                    state.end.clone(),
+                    state
+                        .canonical_schema
+                        .as_ref()
+                        .map(|(schema, policy)| (schema, *policy)),
+                )
+                .await?;
                 state.current = Some(
-                    open_segment_scan(
-                        &state.location,
-                        &segment,
-                        &state.index,
-                        state.start.clone(),
-                        state.end.clone(),
-                        state
-                            .canonical_schema
-                            .as_ref()
-                            .map(|(schema, policy)| (schema, *policy)),
-                    )
-                    .await?,
+                    if let Some(entities) = &state.entities
+                        && !matches!(segment.entity_layout, SegmentEntityLayout::Single(_))
+                    {
+                        let entities = Arc::clone(entities);
+                        let columns = state.index.entity_columns.clone();
+                        let path = segment.path;
+                        Box::pin(stream.try_filter_map(move |batch| {
+                            let filtered = filter_entity_batch(batch, &entities, &columns, &path);
+                            async {
+                                if matches!(filtered, Ok(None)) {
+                                    tokio::task::yield_now().await;
+                                }
+                                filtered
+                            }
+                        }))
+                    } else {
+                        stream
+                    },
                 );
             }
         });
@@ -601,10 +705,48 @@ impl TimeSeriesTable {
         S: Into<IndexValue>,
         E: Into<IndexValue>,
     {
+        self.scan_with_entity_filter(start, end, None).await
+    }
+
+    /// Scan the visible rows for the requested entity identities in `[start, end)`.
+    /// Supply each identity's components in the table's configured entity-column order.
+    /// Repeated identities are read once, and an empty list returns an empty stream.
+    /// Batches and rows have no ordering guarantee.
+    ///
+    /// # Errors
+    /// Returns an error if the table has no entity columns, an identity does not match
+    /// the table schema, the range is invalid, or the snapshot has expired. File and
+    /// decoding errors are reported by the returned stream.
+    pub async fn scan_entities<S, E>(
+        &self,
+        entities: &[EntityIdentity],
+        start: S,
+        end: E,
+    ) -> Result<TimeSeriesScan, TableError>
+    where
+        S: Into<IndexValue>,
+        E: Into<IndexValue>,
+    {
+        self.scan_with_entity_filter(start, end, Some(entities))
+            .await
+    }
+
+    async fn scan_with_entity_filter<S, E>(
+        &self,
+        start: S,
+        end: E,
+        entities: Option<&[EntityIdentity]>,
+    ) -> Result<TimeSeriesScan, TableError>
+    where
+        S: Into<IndexValue>,
+        E: Into<IndexValue>,
+    {
         self.ensure_snapshot_retained().await?;
         let start = start.into();
         let end = end.into();
-        let stream = self.build_scan_stream(start, end).context(ScanSnafu)?;
+        let stream = self
+            .build_scan_stream(start, end, entities)
+            .context(ScanSnafu)?;
         Ok(Box::pin(
             stream.map_err(|source| ScanSnafu.into_error(source)),
         ))
@@ -624,7 +766,7 @@ mod tests {
         table::TableMeta,
     };
 
-    use arrow::array::ArrayRef;
+    use arrow::array::{ArrayRef, Int32Array, StringArray};
     use arrow::datatypes::{Schema, TimeUnit as ArrowTimeUnit};
 
     use chrono::{TimeZone, Utc};
@@ -909,7 +1051,7 @@ mod tests {
             .table_meta
             .required_reader_features
             .insert("schema_add_columns".into());
-        let stream = table.build_scan_stream(1i64.into(), 3i64.into())?;
+        let stream = table.build_scan_stream(1i64.into(), 3i64.into(), None)?;
         table.state_mut().segments.clear();
         table.state_mut().table_meta.logical_schema = None;
         futures::pin_mut!(stream);
@@ -1029,7 +1171,7 @@ mod tests {
                 .segments
                 .insert(path.into(), indexed_segment(path, 0i64.into(), 1i64.into()));
         }
-        let stream = table.build_scan_stream(0i64.into(), 2i64.into())?;
+        let stream = table.build_scan_stream(0i64.into(), 2i64.into(), None)?;
         // Planning must succeed even though neither file exists yet.
         write_index_parquet(
             &temp.path().join("a-invalid.parquet"),
@@ -1097,7 +1239,7 @@ mod tests {
             indexed_segment("same-a", 1i64.into(), 9i64.into()),
             indexed_segment("at-end", 10i64.into(), 20i64.into()),
         ]);
-        let signed_paths = segments_for_range(&signed, &0i64.into(), &10i64.into())?
+        let signed_paths = segments_for_range(&signed, &0i64.into(), &10i64.into(), None)?
             .into_iter()
             .map(|segment| segment.path)
             .collect::<Vec<_>>();
@@ -1110,7 +1252,7 @@ mod tests {
             indexed_segment("inside", (start + 1).into(), (u64::MAX - 1).into()),
             indexed_segment("at-end", u64::MAX.into(), u64::MAX.into()),
         ]);
-        let unsigned_paths = segments_for_range(&unsigned, &start.into(), &u64::MAX.into())?
+        let unsigned_paths = segments_for_range(&unsigned, &start.into(), &u64::MAX.into(), None)?
             .into_iter()
             .map(|segment| segment.path)
             .collect::<Vec<_>>();
@@ -1123,13 +1265,13 @@ mod tests {
         let inverted =
             state_with_segments(vec![indexed_segment("inverted", 2i64.into(), 1i64.into())]);
         assert!(matches!(
-            segments_for_range(&inverted, &0i64.into(), &3i64.into()),
+            segments_for_range(&inverted, &0i64.into(), &3i64.into(), None),
             Err(IndexValueError::InvalidBounds { .. })
         ));
 
         let signed = state_with_segments(vec![indexed_segment("signed", 0i64.into(), 1i64.into())]);
         assert!(matches!(
-            segments_for_range(&signed, &0u64.into(), &2u64.into()),
+            segments_for_range(&signed, &0u64.into(), &2u64.into(), None),
             Err(IndexValueError::DomainMismatch { .. })
         ));
     }
@@ -2452,6 +2594,147 @@ mod tests {
         let rows = collect_scan_rows(&table, start, end).await?;
 
         assert_eq!(rows, Vec::new());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_entities_filters_visible_composite_keys_and_skips_unrelated_files() -> TestResult
+    {
+        let batch =
+            |ticks: Vec<i64>, symbols: Vec<&str>, adjustments: Vec<i32>, values: Vec<i64>| {
+                RecordBatch::try_from_iter([
+                    ("tick", Arc::new(Int64Array::from(ticks)) as ArrayRef),
+                    ("symbol", Arc::new(StringArray::from(symbols))),
+                    ("adjustment", Arc::new(Int32Array::from(adjustments))),
+                    ("value", Arc::new(Int64Array::from(values))),
+                ])
+            };
+        let identity = |symbol: &str, adjustment: i32| {
+            EntityIdentity::try_new(vec![symbol.into(), adjustment.into()])
+        };
+        for sorted in [false, true] {
+            let tmp = TempDir::new()?;
+            let initial = batch(
+                vec![1, 2, 2, 3, 2],
+                vec!["A", "A", "B", "A", "A"],
+                vec![1, 2, 1, 1, 3],
+                vec![10, 20, 30, 40, 50],
+            )?;
+            let meta = TableMeta::new_time_series_with_schema(
+                IndexSpec {
+                    column: "tick".into(),
+                    kind: IndexKind::Int64 {
+                        index_granularity: NonZeroU64::MIN,
+                    },
+                    entity_columns: vec!["symbol".into(), "adjustment".into()],
+                },
+                LogicalSchema::try_from_arrow_schema(initial.schema().as_ref())?,
+            );
+            let mut table = TimeSeriesTable::create(TableLocation::local(tmp.path()), meta).await?;
+            table.append(initial).await?;
+            if sorted {
+                table.optimize_sorted().await?;
+                table
+                    .append(batch(vec![2, 2], vec!["Z", "Z"], vec![1, 2], vec![60, 70])?)
+                    .await?;
+                table.optimize().await?;
+            }
+            table
+                .append_keep_new(batch(vec![1], vec!["A"], vec![1], vec![11])?)
+                .await?;
+            table
+                .append(batch(vec![2], vec!["C"], vec![1], vec![80])?)
+                .await?;
+
+            let c = identity("C", 1)?;
+            let z = identity("Z", 1)?;
+            let mut skipped = 0;
+            for segment in table.state().segments.values() {
+                let unrelated = match &segment.entity_layout {
+                    SegmentEntityLayout::Single(key) => key == &c,
+                    SegmentEntityLayout::Sorted { entity_min, .. } => entity_min.as_ref() == &z,
+                    _ => false,
+                };
+                if unrelated {
+                    std::fs::remove_file(tmp.path().join(&segment.path))?;
+                    skipped += 1;
+                }
+            }
+            assert_eq!(skipped, if sorted { 2 } else { 1 });
+
+            let requested = [identity("A", 1)?, identity("A", 2)?, identity("A", 1)?];
+            let mut stream = table.scan_entities(&requested, 1i64, 3i64).await?;
+            let mut values = Vec::new();
+            while let Some(batch) = stream.try_next().await? {
+                let field = batch.column_by_name("value").unwrap();
+                values.extend(
+                    field
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .iter()
+                        .flatten(),
+                );
+            }
+            values.sort_unstable();
+            assert_eq!(values, [11, 20]);
+            assert!(
+                table
+                    .scan_entities(&[], 1i64, 3i64)
+                    .await?
+                    .next()
+                    .await
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_entities_rejects_keys_incompatible_with_the_table() -> TestResult {
+        let tmp = TempDir::new()?;
+        let table = TimeSeriesTable::create(
+            TableLocation::local(tmp.path().join("entities")),
+            make_int32_entity_table_meta(),
+        )
+        .await?;
+        let start = Utc.timestamp_millis_opt(0).single().unwrap();
+        let end = Utc.timestamp_millis_opt(60_000).single().unwrap();
+        let wrong_type = EntityIdentity::try_new(vec!["device".into()])?;
+        assert!(matches!(
+            table.scan_entities(&[wrong_type], start, end).await,
+            Err(TableError::Scan { source: ScanError::Schema { source, .. } })
+                if matches!(source.as_ref(), SchemaCompatibilityError::EntityIdentityTypeMismatch { .. })
+        ));
+
+        let empty = TimeSeriesTable::create(
+            TableLocation::local(tmp.path().join("empty")),
+            TableMeta::new_time_series(table.index_spec().clone()),
+        )
+        .await?;
+        let key = EntityIdentity::try_new(vec![1i32.into()])?;
+        assert!(
+            empty
+                .scan_entities(std::slice::from_ref(&key), start, end)
+                .await?
+                .next()
+                .await
+                .is_none()
+        );
+
+        let table = TimeSeriesTable::create(
+            TableLocation::local(tmp.path().join("global")),
+            integer_table_meta(IndexKind::Int64 {
+                index_granularity: NonZeroU64::MIN,
+            }),
+        )
+        .await?;
+        assert!(matches!(
+            table.scan_entities(&[key], 0i64, 1i64).await,
+            Err(TableError::Scan {
+                source: ScanError::NoEntityColumns
+            })
+        ));
         Ok(())
     }
 
