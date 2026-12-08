@@ -22,12 +22,9 @@ async fn publication_pins_one_version_and_allows_concurrent_commits() -> TestRes
         decode_checkpoint(File::open(&checkpoint)?, 1)?,
         *table.state()
     );
-    assert!(matches!(
-        table.write_checkpoint().await,
-        Err(TableError::Checkpoint {
-            source: CheckpointError::InProgress
-        })
-    ));
+    assert!(
+        matches!(table.write_checkpoint().await, Err(TableError::Checkpoint { source }) if matches!(source.as_ref(), CheckpointError::InProgress))
+    );
     store
         .commit_with_expected_version(1, vec![LogAction::AddSegment(sample_segment("new", 2))])
         .await?;
@@ -120,14 +117,11 @@ async fn rejects_mismatched_or_missing_published_files_and_invalid_pointers() ->
     let latest = tmp.path().join(layout::latest_checkpoint_rel_path());
     let path = tmp.path().join(layout::checkpoint_rel_path(1));
     fs::remove_file(&path)?;
-    assert!(matches!(
-        table.write_checkpoint().await,
-        Err(TableError::Checkpoint {
-            source: CheckpointError::Storage {
-                source: StorageError::NotFound { .. }
-            }
-        })
-    ));
+    assert!(
+        matches!(table.write_checkpoint().await, Err(TableError::Checkpoint { source }) if matches!(source.as_ref(), CheckpointError::Storage {
+            source: StorageError::NotFound { .. }
+        }))
+    );
     assert!(!path.exists());
 
     fs::remove_file(&latest)?;
@@ -135,23 +129,17 @@ async fn rejects_mismatched_or_missing_published_files_and_invalid_pointers() ->
     let segment = sample_segment("other", 1);
     other.segments.insert(segment.path.clone(), segment);
     encode_checkpoint(&other, File::create_new(&path)?)?;
-    assert!(matches!(
-        table.write_checkpoint().await,
-        Err(TableError::Checkpoint {
-            source: CheckpointError::StateMismatch { version: 1 }
-        })
-    ));
+    assert!(
+        matches!(table.write_checkpoint().await, Err(TableError::Checkpoint { source }) if matches!(source.as_ref(), CheckpointError::StateMismatch { version: 1 }))
+    );
     assert_eq!(decode_checkpoint(File::open(&path)?, 1)?, other);
     assert!(!latest.exists());
 
     for contents in ["", "0", "2", "broken"] {
         fs::write(&latest, contents)?;
-        assert!(matches!(
-            table.write_checkpoint().await,
-            Err(TableError::Checkpoint {
-                source: CheckpointError::InvalidLatest { .. }
-            })
-        ));
+        assert!(
+            matches!(table.write_checkpoint().await, Err(TableError::Checkpoint { source }) if matches!(source.as_ref(), CheckpointError::InvalidLatest { .. }))
+        );
         assert_eq!(fs::read_to_string(&latest)?, contents);
     }
     Ok(())
@@ -168,24 +156,18 @@ async fn checkpoint_requires_writer_support_and_all_log_actions() -> TestResult 
         .unwrap()
         .push(serde_json::json!({"FutureAction":{}}));
     fs::write(&path, serde_json::to_vec(&commit)?)?;
-    assert!(matches!(
-        table.write_checkpoint().await,
-        Err(TableError::Checkpoint {
-            source: CheckpointError::UnknownAction { version: 1 }
-        })
-    ));
+    assert!(
+        matches!(table.write_checkpoint().await, Err(TableError::Checkpoint { source }) if matches!(source.as_ref(), CheckpointError::UnknownAction { version: 1 }))
+    );
     commit["actions"].as_array_mut().unwrap().pop();
     commit["actions"][0]["UpdateTableMeta"]["required_writer_features"] =
         serde_json::json!(["future_writer"]);
     fs::write(&path, serde_json::to_vec(&commit)?)?;
-    assert!(matches!(
-        table.write_checkpoint().await,
-        Err(TableError::Checkpoint {
-            source: CheckpointError::Log {
-                source: CommitError::Protocol { .. }
-            }
-        })
-    ));
+    assert!(
+        matches!(table.write_checkpoint().await, Err(TableError::Checkpoint { source }) if matches!(source.as_ref(), CheckpointError::Log {
+            source: CommitError::Protocol { .. }
+        }))
+    );
     assert!(!tmp.path().join(layout::checkpoint_rel_dir()).exists());
     Ok(())
 }
@@ -200,12 +182,9 @@ async fn failed_parquet_write_preserves_the_previous_latest() -> TestResult {
         .await?;
     let next = tmp.path().join(layout::checkpoint_rel_path(2));
     storage::inject_output_finish_failure(next.clone());
-    assert!(matches!(
-        table.write_checkpoint().await,
-        Err(TableError::Checkpoint {
-            source: CheckpointError::Storage { .. }
-        })
-    ));
+    assert!(
+        matches!(table.write_checkpoint().await, Err(TableError::Checkpoint { source }) if matches!(source.as_ref(), CheckpointError::Storage { .. }))
+    );
     assert!(!next.exists());
     assert!(
         storage::temporary_files_in(&tmp.path().join(layout::checkpoint_rel_dir()))?.is_empty()
@@ -232,12 +211,9 @@ async fn checkpoint_requires_a_durable_current_before_publishing() -> TestResult
     ));
     assert_eq!(store.load_current_version().await?, 2);
     storage::inject_parent_sync_failure(current);
-    assert!(matches!(
-        table.write_checkpoint().await,
-        Err(TableError::Checkpoint {
-            source: CheckpointError::Storage { .. }
-        })
-    ));
+    assert!(
+        matches!(table.write_checkpoint().await, Err(TableError::Checkpoint { source }) if matches!(source.as_ref(), CheckpointError::Storage { .. }))
+    );
     assert!(!tmp.path().join(layout::checkpoint_rel_path(2)).exists());
     assert_eq!(
         fs::read_to_string(tmp.path().join(layout::latest_checkpoint_rel_path()))?,
@@ -263,14 +239,11 @@ async fn create_rejects_a_restored_checkpoint_before_writing_commit_one() -> Tes
     new_index.column = "new_timestamp".into();
     let new_meta = TableMeta::new_time_series(new_index);
     let result = TimeSeriesTable::create(new_log.location().clone(), new_meta).await;
-    assert!(matches!(
-        result,
-        Err(TableError::Create {
-            source: crate::CreateTableError::Commit {
-                source: CommitError::ExistingCheckpointPointer
-            }
-        })
-    ));
+    assert!(
+        matches!(result, Err(TableError::Create { source }) if matches!(source.as_ref(), crate::CreateTableError::Commit {
+            source: CommitError::ExistingCheckpointPointer
+        }))
+    );
     assert!(!restored.path().join(layout::commit_rel_path(1)).exists());
     assert!(!restored.path().join(layout::current_rel_path()).exists());
     assert_eq!(
@@ -336,12 +309,9 @@ async fn cancelled_encoder_keeps_its_lock_while_commits_proceed() -> TestResult 
         .await?;
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    assert!(matches!(
-        table.write_checkpoint().await,
-        Err(TableError::Checkpoint {
-            source: CheckpointError::InProgress
-        })
-    ));
+    assert!(
+        matches!(table.write_checkpoint().await, Err(TableError::Checkpoint { source }) if matches!(source.as_ref(), CheckpointError::InProgress))
+    );
     release.send(())?;
     let location = store.location().as_ref();
     let lock_path = layout::checkpoint_lock_rel_path();

@@ -202,7 +202,7 @@ mod tests {
         let error = CliError::OpenTable {
             table: "table".to_string(),
             source: Box::new(TableError::Open {
-                source: OpenTableError::EmptyTable,
+                source: Box::new(OpenTableError::EmptyTable),
             }),
         };
         let message = error.to_string();

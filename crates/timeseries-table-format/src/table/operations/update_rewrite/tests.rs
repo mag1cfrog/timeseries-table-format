@@ -882,23 +882,18 @@ async fn public_updates_use_exact_timestamp_keys_inside_one_coverage_bucket() ->
         ],
     )?;
     let version = table.state().version;
-    assert!(matches!(
-        table
-            .update_rows(
-                RecordBatchIterator::new([Ok(missing)], data.schema()),
-                vec!["nested".into()],
-                version
-            )
-            .await,
-        Err(crate::TableError::UpdateRows {
-            source: crate::UpdateRowsError::Preparation {
-                source: PrepareError::Key {
-                    kind: super::super::update_prepare::KeyViolation::UnmatchedSource,
-                    ..
-                }
-            }
-        })
-    ));
+    assert!(matches!(table
+    .update_rows(
+        RecordBatchIterator::new([Ok(missing)], data.schema()),
+        vec!["nested".into()],
+        version
+    )
+    .await, Err(crate::TableError::UpdateRows { source }) if matches!(source.as_ref(), crate::UpdateRowsError::Preparation {
+        source: PrepareError::Key {
+            kind: super::super::update_prepare::KeyViolation::UnmatchedSource,
+            ..
+        }
+    })));
     Ok(())
 }
 

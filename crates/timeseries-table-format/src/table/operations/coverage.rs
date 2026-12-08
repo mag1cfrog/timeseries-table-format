@@ -1993,15 +1993,11 @@ mod tests {
                 .unwrap_err(),
         ] {
             assert!(
-                matches!(
-                    error,
-                    TableError::StateAccess {
-                        source: TableStateAccessError::SnapshotExpired {
-                            version: 2,
-                            oldest: 3
-                        }
-                    }
-                ),
+                matches!(&error, TableError::StateAccess { source }
+                if matches!(**source, TableStateAccessError::SnapshotExpired {
+                        version: 2,
+                        oldest: 3
+                    })),
                 "{error:?}"
             );
         }

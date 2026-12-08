@@ -140,12 +140,9 @@ mod tests {
             .await
             .expect_err("empty table must fail");
 
-        assert!(matches!(
-            error,
-            TableError::Open {
-                source: OpenTableError::EmptyTable
-            }
-        ));
+        assert!(
+            matches!(error, TableError::Open { source } if matches!(source.as_ref(), OpenTableError::EmptyTable))
+        );
         assert_debug_span(
             &capture,
             "table.open",
@@ -172,11 +169,11 @@ mod tests {
             let error = TimeSeriesTable::open(location)
                 .await
                 .expect_err("unsupported protocol must fail");
-            let TableError::Open {
-                source: OpenTableError::Commit { source },
-            } = error
-            else {
+            let TableError::Open { source } = error else {
                 panic!("expected a commit error, got {error}");
+            };
+            let OpenTableError::Commit { source } = *source else {
+                panic!("unexpected open error: {source:?}");
             };
             assert!(matches!(
                 *source,
@@ -198,16 +195,11 @@ mod tests {
             .commit_with_expected_version(0, vec![LogAction::UpdateTableMeta(meta)])
             .await?;
 
-        assert!(matches!(
-            TimeSeriesTable::open(location)
-                .await
-                .expect_err("generic table must fail"),
-            TableError::Open {
-                source: OpenTableError::NotTimeSeries {
-                    kind: TableKind::Generic
-                }
-            }
-        ));
+        assert!(matches!(TimeSeriesTable::open(location)
+        .await
+        .expect_err("generic table must fail"), TableError::Open { source } if matches!(source.as_ref(), OpenTableError::NotTimeSeries {
+            kind: TableKind::Generic
+        })));
         Ok(())
     }
 
@@ -242,11 +234,11 @@ mod tests {
         let error = TimeSeriesTable::open(reader_location)
             .await
             .expect_err("unknown reader feature must reject open");
-        let TableError::Open {
-            source: OpenTableError::Commit { source },
-        } = error
-        else {
+        let TableError::Open { source } = error else {
             panic!("expected a commit error, got {error}");
+        };
+        let OpenTableError::Commit { source } = *source else {
+            panic!("unexpected open error: {source:?}");
         };
         assert!(matches!(
             *source,

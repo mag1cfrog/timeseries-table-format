@@ -59,16 +59,13 @@ async fn open_and_refresh_replay_only_commits_after_the_checkpoint() -> TestResu
     assert_eq!(*stale.state(), expected);
 
     fs::remove_file(tmp.path().join(layout::commit_rel_path(3)))?;
-    assert!(matches!(
-        stale.load_latest_state().await,
-        Err(crate::TableError::StateAccess {
-            source: crate::TableStateAccessError::Commit {
-                source: CommitError::Storage {
-                    source: StorageError::NotFound { .. }
-                }
+    assert!(
+        matches!(stale.load_latest_state().await, Err(crate::TableError::StateAccess { source }) if matches!(source.as_ref(), crate::TableStateAccessError::Commit {
+            source: CommitError::Storage {
+                source: StorageError::NotFound { .. }
             }
-        })
-    ));
+        }))
+    );
     Ok(())
 }
 

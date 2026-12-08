@@ -447,12 +447,7 @@ async fn invalid_requests_publish_nothing_and_preserve_the_handle() -> TestResul
     ];
     for request in invalid {
         assert!(
-            matches!(
-                table.add_columns(request.clone()).await,
-                Err(TableError::AddColumns {
-                    source: AddColumnsError::Schema { .. }
-                })
-            ),
+            matches!(table.add_columns(request.clone()).await, Err(TableError::AddColumns { source }) if matches!(source.as_ref(), AddColumnsError::Schema { .. })),
             "accepted {request:?}"
         );
         assert_eq!(table.state(), &before);
@@ -474,12 +469,9 @@ async fn invalid_requests_publish_nothing_and_preserve_the_handle() -> TestResul
                 .insert("unknown".into());
         }
         // Compatibility is checked even before invalid request validation.
-        assert!(matches!(
-            table.add_columns(vec![]).await,
-            Err(TableError::AddColumns {
-                source: AddColumnsError::Protocol { .. }
-            })
-        ));
+        assert!(
+            matches!(table.add_columns(vec![]).await, Err(TableError::AddColumns { source }) if matches!(source.as_ref(), AddColumnsError::Protocol { .. }))
+        );
         assert_eq!(files(temp.path())?, objects);
         table.state = before.clone();
     }
@@ -511,14 +503,14 @@ async fn nested_additions_reopen_or_fail_before_publication() -> TestResult {
             );
         } else {
             assert!(
-                matches!(
-                    &result,
+                match &result {
                     Err(TableError::AddColumns {
-                        source: AddColumnsError::Commit {
+                        source: boxed_source,
+                    }) => matches!(boxed_source.as_ref(), AddColumnsError::Commit {
                             source: CommitError::CommitSerialization { version: 2, source, .. }
-                        }
-                    }) if source.is_syntax()
-                ),
+                        } if source.is_syntax()),
+                    _ => false,
+                },
                 "depth {depth}: expected a JSON limit error before publication, got {result:?}"
             );
             assert_eq!(table.state(), &before);
@@ -551,14 +543,9 @@ async fn addition_rejects_unreadable_existing_schema_before_publication() -> Tes
         let before = table.state().clone();
         let objects = files(temp.path())?;
         assert!(
-            matches!(
-                table
+            matches!(table
                     .add_columns(vec![field("score", LogicalDataType::Int64)])
-                    .await,
-                Err(TableError::AddColumns {
-                    source: AddColumnsError::Schema { .. }
-                })
-            ),
+                    .await, Err(TableError::AddColumns { source }) if matches!(source.as_ref(), AddColumnsError::Schema { .. })),
             "an unusable canonical schema must not be activated"
         );
         assert_eq!(table.state(), &before);
@@ -588,9 +575,16 @@ async fn schemaless_tables_require_initial_adoption_and_names_are_exact() -> Tes
     let mut meta = table_meta();
     meta.logical_schema = None;
     let mut table = TimeSeriesTable::create(TableLocation::local(temp.path()), meta).await?;
-    assert!(
-        matches!(table.add_columns(vec![field("x", LogicalDataType::Int64)]).await, Err(TableError::AddColumns { source: AddColumnsError::Schema { source } }) if matches!(*source, SchemaEvolutionError::MissingSchema))
-    );
+    assert!(match table
+        .add_columns(vec![field("x", LogicalDataType::Int64)])
+        .await
+    {
+        Err(TableError::AddColumns {
+            source: boxed_source,
+        }) =>
+            matches!(*boxed_source, AddColumnsError::Schema { source } if matches!(*source, SchemaEvolutionError::MissingSchema)),
+        _ => false,
+    });
     table.append(batch(0, None)).await?;
     assert!(
         table
@@ -787,16 +781,11 @@ async fn stale_add_add_append_and_optimize_conflict_without_lost_updates() -> Te
             }
         }
         let objects = files(temp.path())?;
-        assert!(matches!(
-            table
-                .add_columns(vec![field("loser", LogicalDataType::Bool)])
-                .await,
-            Err(TableError::AddColumns {
-                source: AddColumnsError::Commit {
-                    source: CommitError::Conflict { .. }
-                }
-            })
-        ));
+        assert!(matches!(table
+        .add_columns(vec![field("loser", LogicalDataType::Bool)])
+        .await, Err(TableError::AddColumns { source }) if matches!(source.as_ref(), AddColumnsError::Commit {
+            source: CommitError::Conflict { .. }
+        })));
         assert_eq!(table.state(), &before);
         assert_eq!(files(temp.path())?, objects);
         assert_eq!(table.load_latest_state().await?, *concurrent.state());
@@ -849,18 +838,24 @@ async fn commit_lock_races_preserve_the_winning_commit() -> TestResult {
         };
         // Assert the typed commit wrapper rather than relying on messages.
         let commit = match &error {
-            TableError::AddColumns {
-                source: AddColumnsError::Commit { source },
-            } => source,
+            TableError::AddColumns { source } => {
+                let AddColumnsError::Commit { source } = source.as_ref() else {
+                    panic!("unexpected failure: {error:?}");
+                };
+                source
+            }
             TableError::Append { source } => {
                 let crate::table::AppendError::Commit { source } = source.as_ref() else {
                     panic!("unexpected failure: {error:?}");
                 };
                 source
             }
-            TableError::Optimize {
-                source: crate::table::OptimizeError::Commit { source },
-            } => source,
+            TableError::Optimize { source } => {
+                let crate::table::OptimizeError::Commit { source } = source.as_ref() else {
+                    panic!("unexpected failure: {error:?}");
+                };
+                source
+            }
             other => panic!("unexpected failure: {other:?}"),
         };
         assert!(matches!(commit, CommitError::CommitInProgress { .. }));
@@ -899,11 +894,11 @@ async fn commit_failures_and_ambiguity_preserve_handle_and_existing_objects() ->
             .add_columns(vec![field("score", LogicalDataType::Int64)])
             .await
             .unwrap_err();
-        let TableError::AddColumns {
-            source: AddColumnsError::Commit { source },
-        } = error
-        else {
+        let TableError::AddColumns { source } = error else {
             panic!("unexpected error: {error:?}")
+        };
+        let AddColumnsError::Commit { source } = *source else {
+            panic!("unexpected addcolumns error: {source:?}");
         };
         assert_eq!(
             matches!(source, CommitError::AmbiguousOutcome { .. }),
@@ -935,16 +930,11 @@ async fn published_directory_sync_failure_keeps_new_schema_readable() -> TestRes
     table.append(batch(0, None)).await?;
     let before = table.state().clone();
     storage::inject_parent_sync_failure(temp.path().join(layout::current_rel_path()));
-    assert!(matches!(
-        table
-            .add_columns(vec![field("score", LogicalDataType::Int64)])
-            .await,
-        Err(TableError::AddColumns {
-            source: AddColumnsError::Commit {
-                source: CommitError::PublicationUncertain { .. }
-            }
-        })
-    ));
+    assert!(matches!(table
+    .add_columns(vec![field("score", LogicalDataType::Int64)])
+    .await, Err(TableError::AddColumns { source }) if matches!(source.as_ref(), AddColumnsError::Commit {
+        source: CommitError::PublicationUncertain { .. }
+    })));
     assert_eq!(table.state(), &before);
     let reopened = TimeSeriesTable::open(location).await?;
     assert_eq!(reopened.state().version, before.version + 1);
@@ -974,16 +964,11 @@ async fn version_overflow_is_typed_and_creates_nothing() -> TestResult {
     )?;
     let before = table.state().clone();
     let objects = files(temp.path())?;
-    assert!(matches!(
-        table
-            .add_columns(vec![field("score", LogicalDataType::Int64)])
-            .await,
-        Err(TableError::AddColumns {
-            source: AddColumnsError::Commit {
-                source: CommitError::VersionOverflow { .. }
-            }
-        })
-    ));
+    assert!(matches!(table
+    .add_columns(vec![field("score", LogicalDataType::Int64)])
+    .await, Err(TableError::AddColumns { source }) if matches!(source.as_ref(), AddColumnsError::Commit {
+        source: CommitError::VersionOverflow { .. }
+    })));
     assert_eq!(table.state(), &before);
     assert_eq!(files(temp.path())?, objects);
     Ok(())
@@ -1009,11 +994,11 @@ async fn current_rename_failure_reports_rollback_or_ambiguity() -> TestResult {
         }
         pause.release();
         let error = addition.await.unwrap_err();
-        let TableError::AddColumns {
-            source: AddColumnsError::Commit { source },
-        } = error
-        else {
+        let TableError::AddColumns { source } = error else {
             panic!("unexpected error: {error:?}")
+        };
+        let AddColumnsError::Commit { source } = *source else {
+            panic!("unexpected addcolumns error: {source:?}");
         };
         assert_eq!(
             matches!(source, CommitError::AmbiguousOutcome { .. }),
@@ -1132,12 +1117,13 @@ async fn replay_rejects_undeclared_and_non_additive_transitions() -> TestResult 
             )
             .await?;
         assert!(
-            matches!(
-                TimeSeriesTable::open(location).await,
+            match TimeSeriesTable::open(location).await {
                 Err(TableError::Open {
-                    source: crate::table::OpenTableError::Commit { source }
-                }) if matches!(source.as_ref(), CommitError::SchemaEvolution { .. })
-            ),
+                    source: boxed_source,
+                }) =>
+                    matches!(*boxed_source, crate::table::OpenTableError::Commit { source } if matches!(source.as_ref(), CommitError::SchemaEvolution { .. })),
+                _ => false,
+            },
             "accepted invalid intermediate transition: {change}"
         );
     }
@@ -1188,15 +1174,15 @@ fn additions_preserve_existing_requirements_and_typed_error_sources() -> TestRes
     assert_eq!(next.required_writer_features, meta.required_writer_features);
     assert_eq!(next.protocol_version(), 7);
     let error = TableError::AddColumns {
-        source: AddColumnsError::from(
+        source: Box::new(AddColumnsError::from(
             meta.with_added_columns(vec![field("value", LogicalDataType::Int64)])
                 .unwrap_err(),
-        ),
+        )),
     };
     let operation = error
         .source()
         .unwrap()
-        .downcast_ref::<AddColumnsError>()
+        .downcast_ref::<Box<AddColumnsError>>()
         .unwrap();
     let schema = operation
         .source()
@@ -1247,21 +1233,33 @@ async fn older_reader_capabilities_reject_evolved_open_refresh_and_payload_befor
         .await?;
     TEST_READER_FEATURES
         .scope(&[], async {
-            assert!(matches!(TimeSeriesTable::open(location.clone()).await,
-            Err(TableError::Open { source: crate::table::OpenTableError::Commit { source } })
-                if matches!(source.as_ref(), CommitError::Protocol {
-                    source: TableProtocolError::UnsupportedReaderFeatures { features }, ..
-                } if features == &["schema_add_columns"])));
+            let error = TimeSeriesTable::open(location.clone()).await.unwrap_err();
+            let TableError::Open { source } = error else {
+                panic!("expected an open error: {error:?}");
+            };
+            let crate::table::OpenTableError::Commit { source } = *source else {
+                panic!("expected a commit error: {source:?}");
+            };
             assert!(matches!(
-                old.refresh().await,
-                Err(TableError::StateAccess {
-                    source: crate::table::TableStateAccessError::Commit {
-                        source: CommitError::Protocol {
-                            source: TableProtocolError::UnsupportedReaderFeatures { .. },
-                            ..
-                        }
+                source.as_ref(),
+                CommitError::Protocol {
+                    source: TableProtocolError::UnsupportedReaderFeatures { features },
+                    ..
+                } if features == &["schema_add_columns"]
+            ));
+
+            let error = old.refresh().await.unwrap_err();
+            let TableError::StateAccess { source } = error else {
+                panic!("expected a state access error: {error:?}");
+            };
+            assert!(matches!(
+                source.as_ref(),
+                crate::table::TableStateAccessError::Commit {
+                    source: CommitError::Protocol {
+                        source: TableProtocolError::UnsupportedReaderFeatures { .. },
+                        ..
                     }
-                })
+                }
             ));
             assert_eq!(old.state(), &before);
             let path = temp

@@ -1454,53 +1454,41 @@ mod tests {
             Ok(_) => panic!("reversed range must fail"),
         };
         for error in [equal, reversed] {
-            assert!(matches!(
-                error,
-                TableError::Scan {
-                    source: ScanError::InvalidRange {
-                        source: IndexValueError::InvalidRange { .. },
-                        ..
-                    }
-                }
-            ));
+            assert!(
+                matches!(error, TableError::Scan { source } if matches!(source.as_ref(), ScanError::InvalidRange {
+                    source: IndexValueError::InvalidRange { .. },
+                    ..
+                }))
+            );
         }
 
-        assert!(matches!(
-            table.scan_range(0i64, 1u64).await,
-            Err(TableError::Scan {
-                source: ScanError::InvalidRange {
-                    source: IndexValueError::KindMismatch {
-                        expected: "int64",
-                        actual: "uint64"
-                    },
-                    ..
-                }
-            })
-        ));
+        assert!(
+            matches!(table.scan_range(0i64, 1u64).await, Err(TableError::Scan { source }) if matches!(source.as_ref(), ScanError::InvalidRange {
+                source: IndexValueError::KindMismatch {
+                    expected: "int64",
+                    actual: "uint64"
+                },
+                ..
+            }))
+        );
         let start = Utc.timestamp_opt(0, 0).single().unwrap();
         let end = Utc.timestamp_opt(1, 0).single().unwrap();
-        assert!(matches!(
-            table.scan_range(start, end).await,
-            Err(TableError::Scan {
-                source: ScanError::InvalidRange {
-                    source: IndexValueError::KindMismatch {
-                        expected: "int64",
-                        actual: "timestamp"
-                    },
-                    ..
-                }
-            })
-        ));
+        assert!(
+            matches!(table.scan_range(start, end).await, Err(TableError::Scan { source }) if matches!(source.as_ref(), ScanError::InvalidRange {
+                source: IndexValueError::KindMismatch {
+                    expected: "int64",
+                    actual: "timestamp"
+                },
+                ..
+            }))
+        );
 
-        assert!(matches!(
-            table.scan_range(0i64, 3i64).await,
-            Err(TableError::Scan {
-                source: ScanError::InvalidSegmentBounds {
-                    source: IndexValueError::InvalidBounds { .. },
-                    ..
-                }
-            })
-        ));
+        assert!(
+            matches!(table.scan_range(0i64, 3i64).await, Err(TableError::Scan { source }) if matches!(source.as_ref(), ScanError::InvalidSegmentBounds {
+                source: IndexValueError::InvalidBounds { .. },
+                ..
+            }))
+        );
         Ok(())
     }
 
@@ -1514,15 +1502,12 @@ mod tests {
             TimeSeriesTable::create(TableLocation::local(tmp.path()), integer_table_meta(kind))
                 .await?;
 
-        assert!(matches!(
-            table.scan_range(2u64, 1u64).await,
-            Err(TableError::Scan {
-                source: ScanError::InvalidRange {
-                    source: IndexValueError::InvalidRange { .. },
-                    ..
-                }
-            })
-        ));
+        assert!(
+            matches!(table.scan_range(2u64, 1u64).await, Err(TableError::Scan { source }) if matches!(source.as_ref(), ScanError::InvalidRange {
+                source: IndexValueError::InvalidRange { .. },
+                ..
+            }))
+        );
         Ok(())
     }
 
@@ -1671,12 +1656,9 @@ mod tests {
         assert!(empty.next().await.is_none());
 
         let mut failed = table.scan_range(0i64, 10i64).await?;
-        assert!(matches!(
-            failed.next().await,
-            Some(Err(TableError::Scan {
-                source: ScanError::IndexColumnTypeMismatch { .. }
-            }))
-        ));
+        assert!(matches!(failed.next().await, Some(Err(TableError::Scan {
+                source: boxed_source
+            })) if matches!(*boxed_source, ScanError::IndexColumnTypeMismatch { .. })));
         assert!(failed.next().await.is_none());
         Ok(())
     }
@@ -1706,18 +1688,18 @@ mod tests {
             .await
             .expect("segment error")
             .expect_err("decoded type must match registered index");
-        assert!(matches!(
-            error,
+        assert!(match error {
             TableError::Scan {
-                source: ScanError::IndexColumnTypeMismatch {
+                source: boxed_source,
+            } => matches!(*boxed_source, ScanError::IndexColumnTypeMismatch {
                     path,
                     column,
                     expected: "int64",
                     datatype,
                     ..
-                }
-            } if path == rel && column == "ts" && *datatype == DataType::UInt64
-        ));
+                } if path == rel && column == "ts" && *datatype == DataType::UInt64),
+            _ => false,
+        });
         assert!(stream.next().await.is_none());
         Ok(())
     }
@@ -2094,12 +2076,9 @@ mod tests {
             .expect("timestamp conversion error")
             .expect_err("overflow during bound conversion must fail");
 
-        assert!(matches!(
-            &error,
-            TableError::Scan {
-                source: ScanError::TimeConversionOverflow { .. }
-            }
-        ));
+        assert!(
+            matches!(&error, TableError::Scan { source } if matches!(source.as_ref(), ScanError::TimeConversionOverflow { .. }))
+        );
         assert!(error.to_string().contains(rel));
         assert!(ErrorCompat::backtrace(&error).is_some());
         assert!(stream.next().await.is_none());
@@ -2232,7 +2211,8 @@ mod tests {
         };
         let scan_source = error
             .source()
-            .and_then(|source| source.downcast_ref::<ScanError>())
+            .and_then(|source| source.downcast_ref::<Box<ScanError>>())
+            .map(Box::as_ref)
             .expect("scan source");
         assert!(matches!(
             scan_source.source(),
@@ -2520,12 +2500,9 @@ mod tests {
         let mut stream = table.scan_range(start, end).await?;
         let err = stream.next().await.expect("expected error from scan");
 
-        assert!(matches!(
-            err,
-            Err(TableError::Scan {
-                source: ScanError::MissingIndexColumn { .. }
-            })
-        ));
+        assert!(
+            matches!(err, Err(TableError::Scan { source }) if matches!(source.as_ref(), ScanError::MissingIndexColumn { .. }))
+        );
         assert!(stream.next().await.is_none());
         Ok(())
     }
@@ -2561,12 +2538,9 @@ mod tests {
         let mut stream = table.scan_range(start, end).await?;
         let err = stream.next().await.expect("expected error from scan");
 
-        assert!(matches!(
-            err,
-            Err(TableError::Scan {
-                source: ScanError::IndexColumnTypeMismatch { .. }
-            })
-        ));
+        assert!(
+            matches!(err, Err(TableError::Scan { source }) if matches!(source.as_ref(), ScanError::IndexColumnTypeMismatch { .. }))
+        );
         Ok(())
     }
 
@@ -2935,11 +2909,13 @@ mod tests {
         let start = Utc.timestamp_millis_opt(0).single().unwrap();
         let end = Utc.timestamp_millis_opt(60_000).single().unwrap();
         let wrong_type = EntityIdentity::try_new(vec!["device".into()])?;
-        assert!(matches!(
-            table.scan_entities(&[wrong_type], start, end).await,
-            Err(TableError::Scan { source: ScanError::Schema { source, .. } })
-                if matches!(source.as_ref(), SchemaCompatibilityError::EntityIdentityTypeMismatch { .. })
-        ));
+        assert!(match table.scan_entities(&[wrong_type], start, end).await {
+            Err(TableError::Scan {
+                source: boxed_source,
+            }) =>
+                matches!(*boxed_source, ScanError::Schema { source, .. } if matches!(source.as_ref(), SchemaCompatibilityError::EntityIdentityTypeMismatch { .. })),
+            _ => false,
+        });
 
         let empty = TimeSeriesTable::create(
             TableLocation::local(tmp.path().join("empty")),
@@ -2956,13 +2932,17 @@ mod tests {
                 .is_none()
         );
         let wrong_arity = EntityIdentity::try_new(vec![1i32.into(), 2i32.into()])?;
-        assert!(matches!(
-            empty.scan_entities(&[wrong_arity], start, end).await,
-            Err(TableError::Scan { source: ScanError::Schema { source, .. } })
-                if matches!(source.as_ref(), SchemaCompatibilityError::EntityIdentityArityMismatch {
-                    expected: 1, actual: 2,
-                })
-        ));
+        assert!(
+            match empty.scan_entities(&[wrong_arity], start, end).await {
+                Err(TableError::Scan {
+                    source: boxed_source,
+                }) =>
+                    matches!(*boxed_source, ScanError::Schema { source, .. } if matches!(source.as_ref(), SchemaCompatibilityError::EntityIdentityArityMismatch {
+                        expected: 1, actual: 2,
+                    })),
+                _ => false,
+            }
+        );
 
         let table = TimeSeriesTable::create(
             TableLocation::local(tmp.path().join("global")),
@@ -2971,12 +2951,9 @@ mod tests {
             }),
         )
         .await?;
-        assert!(matches!(
-            table.scan_entities(&[key], 0i64, 1i64).await,
-            Err(TableError::Scan {
-                source: ScanError::NoEntityColumns
-            })
-        ));
+        assert!(
+            matches!(table.scan_entities(&[key], 0i64, 1i64).await, Err(TableError::Scan { source }) if matches!(source.as_ref(), ScanError::NoEntityColumns))
+        );
         Ok(())
     }
 
@@ -3014,7 +2991,8 @@ mod tests {
 
         let scan_source = error
             .source()
-            .and_then(|source| source.downcast_ref::<ScanError>())
+            .and_then(|source| source.downcast_ref::<Box<ScanError>>())
+            .map(Box::as_ref)
             .expect("scan source");
         let storage_source = scan_source
             .source()
@@ -3057,7 +3035,8 @@ mod tests {
             .expect_err("invalid storage path must fail");
         let scan_source = error
             .source()
-            .and_then(|source| source.downcast_ref::<ScanError>())
+            .and_then(|source| source.downcast_ref::<Box<ScanError>>())
+            .map(Box::as_ref)
             .expect("scan source");
         let storage_source = scan_source
             .source()
@@ -3124,12 +3103,9 @@ mod tests {
             .expect("first item should be error")
             .expect_err("corrupt segment should fail");
 
-        assert!(matches!(
-            err,
-            TableError::Scan {
-                source: ScanError::Parquet { .. }
-            }
-        ));
+        assert!(
+            matches!(&err, TableError::Scan { source } if matches!(**source, ScanError::Parquet { .. }))
+        );
         assert!(err.to_string().contains(&committed_path));
         Ok(())
     }

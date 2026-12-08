@@ -290,36 +290,24 @@ async fn preflight_never_inspects_reader_and_non_send_reader_is_supported() -> T
             .await
             .unwrap_err();
         assert_eq!(calls.get(), 0);
-        match (case, error) {
-            (
-                0,
-                TableError::UpdateRows {
-                    source: UpdateRowsError::ZeroVersion,
-                },
-            )
-            | (
-                1,
-                TableError::UpdateRows {
-                    source: UpdateRowsError::SnapshotMismatch { .. },
-                },
-            )
-            | (
-                2,
-                TableError::UpdateRows {
-                    source:
+        let TableError::UpdateRows { source } = error else {
+            panic!("wrong preflight diagnostic: {error:?}");
+        };
+        assert!(
+            matches!(
+                (case, source.as_ref()),
+                (0, UpdateRowsError::ZeroVersion)
+                    | (1, UpdateRowsError::SnapshotMismatch { .. })
+                    | (
+                        2,
                         UpdateRowsError::Commit {
-                            source: CommitError::Conflict { .. },
-                        },
-                },
-            )
-            | (
-                3,
-                TableError::UpdateRows {
-                    source: UpdateRowsError::Protocol { .. },
-                },
-            ) => {}
-            (_, other) => panic!("wrong preflight diagnostic: {other:?}"),
-        }
+                            source: CommitError::Conflict { .. }
+                        }
+                    )
+                    | (3, UpdateRowsError::Protocol { .. })
+            ),
+            "wrong preflight diagnostic: {source:?}"
+        );
         std::fs::write(&current, version.to_string())?;
         table.state.table_meta.required_writer_features.clear();
     }
@@ -363,16 +351,11 @@ async fn empty_and_late_failures_are_fully_validated_without_publication() -> Te
             ],
             empty.schema(),
         );
-        assert!(matches!(
-            table
-                .update_rows(input, vec!["value".into()], state.version)
-                .await,
-            Err(TableError::UpdateRows {
-                source: UpdateRowsError::Preparation {
-                    source: PrepareError::Reader { .. }
-                }
-            })
-        ));
+        assert!(matches!(table
+        .update_rows(input, vec!["value".into()], state.version)
+        .await, Err(TableError::UpdateRows { source }) if matches!(source.as_ref(), UpdateRowsError::Preparation {
+            source: PrepareError::Reader { .. }
+        })));
     }
     for (bad, kind) in [
         (
@@ -390,27 +373,26 @@ async fn empty_and_late_failures_are_fully_validated_without_publication() -> Te
             .update_rows(input, vec!["value".into()], state.version)
             .await
             .unwrap_err();
-        match error {
-            TableError::UpdateRows {
-                source:
-                    UpdateRowsError::Preparation {
-                        source:
-                            PrepareError::Key {
-                                kind: found,
-                                example_key,
-                                ..
-                            },
-                    },
-            } => {
-                assert_eq!(found, kind);
-                assert_eq!(
-                    example_key.components()[0],
-                    ("entity".into(), Some(UpdateKeyValue::Utf8("A".into())))
-                );
-                assert_eq!(example_key.components().len(), 2);
-            }
-            other => panic!("unexpected key diagnostic {other:?}"),
-        }
+        let TableError::UpdateRows { source } = error else {
+            panic!("unexpected key diagnostic: {error:?}");
+        };
+        let UpdateRowsError::Preparation {
+            source:
+                PrepareError::Key {
+                    kind: found,
+                    example_key,
+                    ..
+                },
+        } = *source
+        else {
+            panic!("unexpected key diagnostic: {source:?}");
+        };
+        assert_eq!(found, kind);
+        assert_eq!(
+            example_key.components()[0],
+            ("entity".into(), Some(UpdateKeyValue::Utf8("A".into())))
+        );
+        assert_eq!(example_key.components().len(), 2);
     }
     assert_eq!(files(dir.path())?, before);
     assert_eq!(table.state, state);
@@ -424,16 +406,11 @@ async fn empty_and_late_failures_are_fully_validated_without_publication() -> Te
             std::fs::write(current, (state.version + 1).to_string()).unwrap()
         })),
     };
-    assert!(matches!(
-        table
-            .update_rows(input, vec!["value".into()], state.version)
-            .await,
-        Err(TableError::UpdateRows {
-            source: UpdateRowsError::Commit {
-                source: CommitError::Conflict { .. }
-            }
-        })
-    ));
+    assert!(matches!(table
+    .update_rows(input, vec!["value".into()], state.version)
+    .await, Err(TableError::UpdateRows { source }) if matches!(source.as_ref(), UpdateRowsError::Commit {
+        source: CommitError::Conflict { .. }
+    })));
     assert_eq!(table.state, state);
     Ok(())
 }
@@ -523,11 +500,11 @@ async fn commit_failures_clean_replacements_but_ambiguity_preserves_them() -> Te
             )
             .await
             .unwrap_err();
-        let TableError::UpdateRows {
-            source: UpdateRowsError::Commit { source },
-        } = error
-        else {
+        let TableError::UpdateRows { source } = error else {
             panic!("wrong failure: {error:?}")
+        };
+        let UpdateRowsError::Commit { source } = *source else {
+            panic!("unexpected updaterows error: {source:?}");
         };
         assert_eq!(
             matches!(source, CommitError::AmbiguousOutcome { .. }),
@@ -561,20 +538,15 @@ async fn published_directory_sync_failure_keeps_replacements_readable() -> TestR
     let mut expected = values(&table, "value").await?;
     expected.insert((0, "A".into()), Some(90));
     storage::inject_parent_sync_failure(dir.path().join(layout::current_rel_path()));
-    assert!(matches!(
-        table
-            .update_rows(
-                reader(batch(&[(0, "A", Some(90))])),
-                vec!["value".into()],
-                state.version
-            )
-            .await,
-        Err(TableError::UpdateRows {
-            source: UpdateRowsError::Commit {
-                source: CommitError::PublicationUncertain { .. }
-            }
-        })
-    ));
+    assert!(matches!(table
+    .update_rows(
+        reader(batch(&[(0, "A", Some(90))])),
+        vec!["value".into()],
+        state.version
+    )
+    .await, Err(TableError::UpdateRows { source }) if matches!(source.as_ref(), UpdateRowsError::Commit {
+        source: CommitError::PublicationUncertain { .. }
+    })));
     assert_eq!(table.state, state);
     let reopened = TimeSeriesTable::open(table.location().clone()).await?;
     assert_eq!(reopened.state().version, state.version + 1);
@@ -604,14 +576,11 @@ async fn commit_lock_race_reports_busy_and_cleans_loser() -> TestResult {
         )
         .await
         .unwrap_err();
-    assert!(matches!(
-        error,
-        TableError::UpdateRows {
-            source: UpdateRowsError::Commit {
-                source: CommitError::CommitInProgress { .. }
-            }
-        }
-    ));
+    assert!(
+        matches!(error, TableError::UpdateRows { source } if matches!(source.as_ref(), UpdateRowsError::Commit {
+            source: CommitError::CommitInProgress { .. }
+        }))
+    );
     assert_eq!(loser.state, state);
     assert_eq!(files(dir.path())?, before);
     pause.release();
@@ -670,9 +639,15 @@ async fn every_intervening_mutation_conflicts_and_cleans_the_update_attempt() ->
             }
         }
         let error = future.await.unwrap_err();
-        assert!(
-            matches!(error,TableError::UpdateRows{source:UpdateRowsError::Commit{source:CommitError::Conflict{expected,found,..}}} if expected==state.version && found==concurrent.state.version)
-        );
+        let TableError::UpdateRows { source } = error else {
+            panic!("expected an update error: {error:?}");
+        };
+        assert!(matches!(
+            source.as_ref(),
+            UpdateRowsError::Commit {
+                source: CommitError::Conflict { expected, found, .. }
+            } if *expected == state.version && *found == concurrent.state.version
+        ));
         assert_eq!(table.state, state);
         assert_eq!(
             TimeSeriesTable::open(table.location().clone())
@@ -731,26 +706,25 @@ async fn primary_commit_failure_retains_typed_cleanup_failure() -> TestResult {
     storage::inject_atomic_write_failure(current.clone());
     pause.release();
     let error = future.await.unwrap_err();
-    match error {
-        TableError::UpdateRows {
-            source: UpdateRowsError::CleanupAfterFailure { source, cleanup },
-        } => {
-            assert!(matches!(
-                *source,
-                UpdateRowsError::Commit {
-                    source: CommitError::Storage { .. }
-                }
-            ));
-            let RewriteError::Cleanup { cleanup_errors } = *cleanup else {
-                panic!("wrong cleanup: {cleanup:?}")
-            };
-            assert_eq!(cleanup_errors.len(), 1);
-            assert!(
-                matches!(&cleanup_errors[0],storage::StorageError::OtherIo{path,..} if Path::new(path)==output)
-            );
+    let TableError::UpdateRows { source } = error else {
+        panic!("lost cleanup diagnostic: {error:?}");
+    };
+    let UpdateRowsError::CleanupAfterFailure { source, cleanup } = *source else {
+        panic!("lost cleanup diagnostic: {source:?}");
+    };
+    assert!(matches!(
+        *source,
+        UpdateRowsError::Commit {
+            source: CommitError::Storage { .. }
         }
-        other => panic!("lost cleanup diagnostic: {other:?}"),
-    }
+    ));
+    let RewriteError::Cleanup { cleanup_errors } = *cleanup else {
+        panic!("wrong cleanup: {cleanup:?}")
+    };
+    assert_eq!(cleanup_errors.len(), 1);
+    assert!(
+        matches!(&cleanup_errors[0], storage::StorageError::OtherIo { path, .. } if Path::new(path) == output)
+    );
     assert_eq!(table.state, state);
     Ok(())
 }
@@ -803,14 +777,11 @@ async fn version_overflow_cleans_staging_and_empty_max_version_is_a_no_op() -> T
         )
         .await
         .unwrap_err();
-    assert!(matches!(
-        error,
-        TableError::UpdateRows {
-            source: UpdateRowsError::Commit {
-                source: CommitError::VersionOverflow { .. }
-            }
-        }
-    ));
+    assert!(
+        matches!(error, TableError::UpdateRows { source } if matches!(source.as_ref(), UpdateRowsError::Commit {
+            source: CommitError::VersionOverflow { .. }
+        }))
+    );
     assert_eq!(files(dir.path())?, before);
     assert!(
         table
@@ -906,9 +877,15 @@ async fn vacuum_reclaiming_an_open_update_source_reports_the_winning_version() -
 
     let (result, _) = tokio::join!(update, barrier.wait());
     assert!(
-        matches!(result, Err(TableError::UpdateRows {
-        source: UpdateRowsError::Commit { source: CommitError::Conflict { expected, found: actual, .. } }
-    }) if expected == base && actual == found),
+        matches!(
+            &result,
+            Err(TableError::UpdateRows { source }) if matches!(
+                **source,
+                UpdateRowsError::Commit {
+                    source: CommitError::Conflict { expected, found: actual, .. }
+                } if expected == base && actual == found
+            )
+        ),
         "expected a version conflict, got {result:?}"
     );
     assert_eq!(updater.state.version, base);
