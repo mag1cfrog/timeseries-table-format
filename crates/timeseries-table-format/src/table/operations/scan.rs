@@ -34,6 +34,7 @@ use parquet::{
 };
 use snafu::{Backtrace, IntoError, prelude::*};
 
+use super::coverage::CoverageSource;
 use crate::batch_schema::{BatchSchemaAlignment, MissingColumnPolicy};
 use crate::coverage::EntityIdentity;
 use crate::formats::parquet::{
@@ -566,7 +567,8 @@ struct ScanState {
     index: IndexSpec,
     start: IndexValue,
     end: IndexValue,
-    canonical_schema: Option<(LogicalSchema, MissingColumnPolicy)>,
+    canonical_schema: Option<LogicalSchema>,
+    alignment_policy: Option<MissingColumnPolicy>,
 }
 
 impl TimeSeriesTable {
@@ -609,6 +611,20 @@ impl TimeSeriesTable {
             .context(InvalidSegmentBoundsSnafu)?;
 
         let policy = MissingColumnPolicy::from_table_requirements(&self.state.table_meta);
+        let canonical_schema = self.state.table_meta.logical_schema();
+        let align_schema = policy == MissingColumnPolicy::FillNullableWithNull
+            || canonical_schema.is_some_and(LogicalSchema::has_metadata);
+        let canonical_schema = if align_schema {
+            Some(
+                require_table_schema(&self.state.table_meta).context(SchemaSnafu {
+                    path: None::<String>,
+                })?,
+            )
+        } else if entities.is_some() {
+            canonical_schema
+        } else {
+            None
+        };
         let state = ScanState {
             candidates: candidates.into_iter(),
             current: None,
@@ -617,25 +633,8 @@ impl TimeSeriesTable {
             index: self.index.clone(),
             start,
             end,
-            canonical_schema: if policy == MissingColumnPolicy::FillNullableWithNull
-                || self
-                    .state
-                    .table_meta
-                    .logical_schema()
-                    .is_some_and(|schema| schema.has_metadata())
-            {
-                Some((
-                    require_table_schema(&self.state.table_meta)
-                        .map_err(|source| ScanError::Schema {
-                            path: None,
-                            source: Box::new(source),
-                        })?
-                        .clone(),
-                    policy,
-                ))
-            } else {
-                None
-            },
+            canonical_schema: canonical_schema.cloned(),
+            alignment_policy: align_schema.then_some(policy),
         };
 
         // Process one lazily opened segment stream at a time. `try_unfold`
@@ -654,16 +653,32 @@ impl TimeSeriesTable {
                 let Some(segment) = state.candidates.next() else {
                     return Ok(None);
                 };
+                // Without verified coverage, let the batch filter decide which rows match.
+                if matches!(segment.entity_layout, SegmentEntityLayout::Mixed)
+                    && let Some(entities) = &state.entities
+                    && let Some(path) = &segment.coverage_path
+                    && let Ok(Some(coverage)) = CoverageSource::Segment(&segment)
+                        .read_verified_entity_coverage(
+                            &state.location,
+                            Path::new(path),
+                            &state.index,
+                            state.canonical_schema.as_ref(),
+                        )
+                        .await
+                    && segment.entity_layout.matches_entity_coverage(&coverage)
+                    && entities
+                        .iter()
+                        .all(|identity| coverage.get(identity).is_none())
+                {
+                    continue;
+                }
                 let stream = open_segment_scan(
                     &state.location,
                     &segment,
                     &state.index,
                     state.start.clone(),
                     state.end.clone(),
-                    state
-                        .canonical_schema
-                        .as_ref()
-                        .map(|(schema, policy)| (schema, *policy)),
+                    state.canonical_schema.as_ref().zip(state.alignment_policy),
                 )
                 .await?;
                 state.current = Some(
@@ -712,6 +727,7 @@ impl TimeSeriesTable {
     /// Supply each identity's components in the table's configured entity-column order.
     /// Repeated identities are read once, and an empty list returns an empty stream.
     /// Batches and rows have no ordering guarantee.
+    /// Mixed segments with verified coverage can be skipped before opening their Parquet files.
     ///
     /// # Errors
     /// Returns an error if the table has no entity columns, an identity does not match
@@ -2686,6 +2702,75 @@ mod tests {
                     .await
                     .is_none()
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_entities_prunes_mixed_files_only_using_verified_sidecars() -> TestResult {
+        let tmp = TempDir::new()?;
+        let mut table =
+            TimeSeriesTable::create(TableLocation::local(tmp.path()), make_basic_table_meta())
+                .await?;
+        for (path, symbols) in [
+            ("data/ab.parquet", ["A", "B"]),
+            ("data/cd.parquet", ["C", "D"]),
+        ] {
+            let rows = symbols.map(|symbol| TestRow {
+                ts_millis: 1_000,
+                symbol,
+                price: 1.0,
+            });
+            write_test_parquet(&tmp.path().join(path), true, false, &rows)?;
+            append_parquet_fixture(&mut table, path).await?;
+        }
+
+        let wanted = EntityIdentity::try_new(vec!["A".into()])?;
+        let mut matching_path = None;
+        let mut other_coverage = None;
+        for segment in table.state().segments.values() {
+            assert_eq!(segment.entity_layout, SegmentEntityLayout::Mixed);
+            let path = tmp.path().join(segment.coverage_path.as_ref().unwrap());
+            let coverage = crate::coverage::io::read_entity_coverage_sidecar(
+                table.location(),
+                Path::new(segment.coverage_path.as_ref().unwrap()),
+            )
+            .await?;
+            if coverage.get(&wanted).is_some() {
+                matching_path = Some(path);
+            } else {
+                other_coverage = Some(std::fs::read(&path)?);
+                std::fs::remove_file(tmp.path().join(&segment.path))?;
+            }
+        }
+        let matching_path = matching_path.unwrap();
+        let start = Utc.timestamp_millis_opt(0).single().unwrap();
+        let end = Utc.timestamp_millis_opt(60_000).single().unwrap();
+        for replacement in [
+            Some(std::fs::read(&matching_path)?),
+            None,
+            Some(b"not a coverage bitmap".to_vec()),
+            other_coverage,
+        ] {
+            match replacement {
+                Some(bytes) => std::fs::write(&matching_path, bytes)?,
+                None => std::fs::remove_file(&matching_path)?,
+            }
+            let mut stream = table
+                .scan_entities(std::slice::from_ref(&wanted), start, end)
+                .await?;
+            let batch = stream.try_next().await?.unwrap();
+            assert_eq!(batch.num_rows(), 1);
+            let symbols = batch.column_by_name("symbol").unwrap();
+            assert_eq!(
+                symbols
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .value(0),
+                "A"
+            );
+            assert!(stream.try_next().await?.is_none());
         }
         Ok(())
     }

@@ -2,7 +2,6 @@
 
 use std::path::Path;
 
-use super::ensure_entity_coverage_identity_schema;
 use crate::{
     coverage::{
         Coverage, EntityCoverage,
@@ -14,8 +13,13 @@ use crate::{
         serde::{coverage_from_bytes, entity_coverage_from_bytes},
     },
     formats::parquet::{compute_selected_entity_coverage, compute_selected_global_coverage},
-    metadata::{index::IndexSpec, segments::SegmentMeta},
-    storage::read_all_bytes,
+    metadata::{
+        index::IndexSpec,
+        logical_schema::LogicalSchema,
+        schema_compat::{SchemaCompatibilityError, ensure_entity_identity_matches_schema},
+        segments::SegmentMeta,
+    },
+    storage::{TableLocation, read_all_bytes},
     table::TimeSeriesTable,
 };
 
@@ -75,6 +79,37 @@ impl<'a> CoverageSource<'a> {
         }
         Ok(())
     }
+
+    // Legacy pointers have no content ID. Leave recovery up to the caller so a scan can
+    // fall back to filtering its normal batch stream instead of reading the Parquet file twice.
+    pub(in crate::table::operations) async fn read_verified_entity_coverage(
+        self,
+        location: &TableLocation,
+        path: &Path,
+        index: &IndexSpec,
+        schema: Option<&LogicalSchema>,
+    ) -> Result<Option<EntityCoverage>, CoverageSidecarError> {
+        let Some(digest) = self.content_digest(path) else {
+            return Ok(None);
+        };
+        let bytes = read_all_bytes(location.as_ref(), path).await?;
+        let coverage = entity_coverage_from_bytes(&bytes)?;
+        ensure_entity_coverage_identity_schema(&coverage, index, schema)?;
+        self.verify_digest(path, digest, index, &bytes)?;
+        Ok(Some(coverage))
+    }
+}
+
+fn ensure_entity_coverage_identity_schema(
+    coverage: &EntityCoverage,
+    index: &IndexSpec,
+    schema: Option<&LogicalSchema>,
+) -> Result<(), CoverageSidecarError> {
+    let schema = schema.ok_or(SchemaCompatibilityError::MissingTableSchema)?;
+    for (identity, _) in coverage.iter() {
+        ensure_entity_identity_matches_schema(schema, index, identity)?;
+    }
+    Ok(())
 }
 
 impl TimeSeriesTable {
@@ -105,23 +140,23 @@ impl TimeSeriesTable {
         path: &Path,
         source: CoverageSource<'_>,
     ) -> Result<EntityCoverage, CoverageSidecarError> {
-        let Some(digest) = source.content_digest(path) else {
-            let segment = source.segment_for_legacy_recovery(path)?;
-            let selection = segment.visible_row_selection(self.location()).await?;
-            let coverage = compute_selected_entity_coverage(
-                self.location(),
-                Path::new(&segment.path),
-                self.index_spec(),
-                selection,
-            )
-            .await?;
-            ensure_entity_coverage_identity_schema(&coverage, self)?;
+        let schema = self.state().table_meta.logical_schema();
+        if let Some(coverage) = source
+            .read_verified_entity_coverage(self.location(), path, self.index_spec(), schema)
+            .await?
+        {
             return Ok(coverage);
-        };
-        let bytes = read_all_bytes(self.location().as_ref(), path).await?;
-        let coverage = entity_coverage_from_bytes(&bytes)?;
-        ensure_entity_coverage_identity_schema(&coverage, self)?;
-        source.verify_digest(path, digest, self.index_spec(), &bytes)?;
+        }
+        let segment = source.segment_for_legacy_recovery(path)?;
+        let selection = segment.visible_row_selection(self.location()).await?;
+        let coverage = compute_selected_entity_coverage(
+            self.location(),
+            Path::new(&segment.path),
+            self.index_spec(),
+            selection,
+        )
+        .await?;
+        ensure_entity_coverage_identity_schema(&coverage, self.index_spec(), schema)?;
         Ok(coverage)
     }
 }
