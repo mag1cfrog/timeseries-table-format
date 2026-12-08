@@ -620,11 +620,9 @@ mod tests {
 
         let attached = Python::try_attach(|py| {
             let storage = TableError::Open {
-                source: OpenTableError::Commit {
-                    source: CommitError::Storage {
-                        source: invalid_location_error(),
-                    },
-                },
+                source: OpenTableError::from(CommitError::Storage {
+                    source: invalid_location_error(),
+                }),
             };
             assert!(table_error_to_py(py, storage, &[]).is_instance_of::<StorageError>(py));
 

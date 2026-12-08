@@ -1132,10 +1132,8 @@ async fn replay_rejects_undeclared_and_non_additive_transitions() -> TestResult 
             matches!(
                 TimeSeriesTable::open(location).await,
                 Err(TableError::Open {
-                    source: crate::table::OpenTableError::Commit {
-                        source: CommitError::SchemaEvolution { .. }
-                    }
-                })
+                    source: crate::table::OpenTableError::Commit { source }
+                }) if matches!(source.as_ref(), CommitError::SchemaEvolution { .. })
             ),
             "accepted invalid intermediate transition: {change}"
         );
@@ -1244,17 +1242,42 @@ async fn older_reader_capabilities_reject_evolved_open_refresh_and_payload_befor
     table
         .add_columns(vec![field("score", LogicalDataType::Int64)])
         .await?;
-    TEST_READER_FEATURES.scope(&[], async {
-        assert!(matches!(TimeSeriesTable::open(location.clone()).await, Err(TableError::Open { source: crate::table::OpenTableError::Commit { source: CommitError::Protocol { source: TableProtocolError::UnsupportedReaderFeatures { features }, .. } } }) if features == ["schema_add_columns"]));
-        assert!(matches!(old.refresh().await, Err(TableError::StateAccess { source: crate::table::TableStateAccessError::Commit { source: CommitError::Protocol { source: TableProtocolError::UnsupportedReaderFeatures { .. }, .. } } })));
-        assert_eq!(old.state(), &before);
-        let path = temp.path().join(layout::commit_rel_path(table.state().version));
-        let mut commit: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        commit["actions"][0]["UpdateTableMeta"]["logical_schema"] = serde_json::json!({"future_payload": true});
-        std::fs::write(path, serde_json::to_vec(&commit)?)?;
-        assert!(matches!(table.log.load_commit(table.state().version).await, Err(CommitError::Protocol { source: TableProtocolError::UnsupportedReaderFeatures { .. }, .. })));
-        Ok::<_, Box<dyn std::error::Error>>(())
-    }).await?;
+    TEST_READER_FEATURES
+        .scope(&[], async {
+            assert!(matches!(TimeSeriesTable::open(location.clone()).await,
+            Err(TableError::Open { source: crate::table::OpenTableError::Commit { source } })
+                if matches!(source.as_ref(), CommitError::Protocol {
+                    source: TableProtocolError::UnsupportedReaderFeatures { features }, ..
+                } if features == &["schema_add_columns"])));
+            assert!(matches!(
+                old.refresh().await,
+                Err(TableError::StateAccess {
+                    source: crate::table::TableStateAccessError::Commit {
+                        source: CommitError::Protocol {
+                            source: TableProtocolError::UnsupportedReaderFeatures { .. },
+                            ..
+                        }
+                    }
+                })
+            ));
+            assert_eq!(old.state(), &before);
+            let path = temp
+                .path()
+                .join(layout::commit_rel_path(table.state().version));
+            let mut commit: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            commit["actions"][0]["UpdateTableMeta"]["logical_schema"] =
+                serde_json::json!({"future_payload": true});
+            std::fs::write(path, serde_json::to_vec(&commit)?)?;
+            assert!(matches!(
+                table.log.load_commit(table.state().version).await,
+                Err(CommitError::Protocol {
+                    source: TableProtocolError::UnsupportedReaderFeatures { .. },
+                    ..
+                })
+            ));
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await?;
     Ok(())
 }
 

@@ -498,9 +498,10 @@ async fn checkpoint_and_log_check_reader_features_before_decoding_the_schema() -
             .await
             .unwrap_err();
         assert!(
-            matches!(error, TableError::Open { source: OpenTableError::Commit {
-            source: CommitError::Protocol { source: TableProtocolError::UnsupportedReaderFeatures { ref features }, .. }
-        }} if features == &["future_type"]),
+            matches!(&error, TableError::Open { source: OpenTableError::Commit { source } }
+                if matches!(source.as_ref(), CommitError::Protocol {
+                    source: TableProtocolError::UnsupportedReaderFeatures { features }, ..
+                } if features == &["future_type"])),
             "{error}"
         );
     }

@@ -416,13 +416,11 @@ mod tests {
 
     #[test]
     fn open_facade_preserves_commit_source_and_backtrace() {
-        let error = OpenSnafu.into_error(OpenTableError::Commit {
-            source: CommitError::Conflict {
-                expected: 8,
-                found: 9,
-                backtrace: Backtrace::capture(),
-            },
-        });
+        let error = OpenSnafu.into_error(OpenTableError::from(CommitError::Conflict {
+            expected: 8,
+            found: 9,
+            backtrace: Backtrace::capture(),
+        }));
 
         let open = error
             .source()
@@ -430,8 +428,9 @@ mod tests {
             .expect("open source");
         let commit = open
             .source()
-            .and_then(|source| source.downcast_ref::<CommitError>())
-            .expect("commit source");
+            .and_then(|source| source.downcast_ref::<Box<CommitError>>())
+            .expect("commit source")
+            .as_ref();
         let commit_backtrace = ErrorCompat::backtrace(commit).expect("commit backtrace");
 
         assert!(matches!(commit, CommitError::Conflict { .. }));
