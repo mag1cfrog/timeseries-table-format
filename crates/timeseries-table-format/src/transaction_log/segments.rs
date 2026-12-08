@@ -25,8 +25,8 @@ pub enum SegmentError {
         /// Path to the missing file.
         path: String,
         /// Storage failure that identified the missing file.
-        #[snafu(source, backtrace)]
-        source: StorageError,
+        #[snafu(source(from(StorageError, Box::new)), backtrace)]
+        source: Box<StorageError>,
     },
 
     /// Another storage failure occurred while accessing the segment.
@@ -35,8 +35,8 @@ pub enum SegmentError {
         /// Path to the segment that could not be accessed.
         path: String,
         /// Underlying storage failure.
-        #[snafu(source, backtrace)]
-        source: StorageError,
+        #[snafu(source(from(StorageError, Box::new)), backtrace)]
+        source: Box<StorageError>,
     },
 
     /// Pure metadata/decoding/validation error.
@@ -49,7 +49,6 @@ pub enum SegmentError {
 }
 
 /// Convenience alias for results returned by segment access operations.
-#[allow(clippy::result_large_err)]
 pub type SegmentResult<T> = Result<T, SegmentError>;
 
 impl From<StorageError> for SegmentError {
@@ -62,6 +61,7 @@ impl From<StorageError> for SegmentError {
             | StorageError::OtherIo { path, .. }
             | StorageError::CleanupFailed { path, .. } => path.clone(),
         };
+        let source = Box::new(source);
 
         if is_missing {
             Self::MissingFile { path, source }
@@ -144,6 +144,26 @@ mod tests {
     }
 
     #[test]
+    fn segment_error_fits_in_a_downstream_snafu_error() {
+        #[derive(Debug, Snafu)]
+        #[snafu(display("Failed to {what}: {source}"))]
+        struct ReaderError {
+            what: &'static str,
+            source: SegmentError,
+        }
+
+        #[deny(clippy::result_large_err)]
+        fn read(result: SegmentResult<()>) -> Result<(), ReaderError> {
+            result.context(ReaderSnafu {
+                what: "read a segment",
+            })
+        }
+
+        const { assert!(size_of::<ReaderError>() < 128) };
+        read(Ok(())).unwrap();
+    }
+
+    #[test]
     fn missing_segment_preserves_storage_source_and_backtrace() {
         let storage = StorageError::NotFound {
             path: "data/missing.parquet".to_string(),
@@ -155,8 +175,9 @@ mod tests {
         let segment_backtrace = ErrorCompat::backtrace(&error).expect("segment backtrace");
         let storage = error
             .source()
-            .and_then(|source| source.downcast_ref::<StorageError>())
-            .expect("storage source");
+            .and_then(|source| source.downcast_ref::<Box<StorageError>>())
+            .expect("storage source")
+            .as_ref();
         let storage_backtrace = ErrorCompat::backtrace(storage).expect("storage backtrace");
         let backend = storage
             .source()
@@ -182,10 +203,8 @@ mod tests {
 
         assert!(matches!(
             SegmentError::from(storage),
-            SegmentError::Storage {
-                source: StorageError::OtherIo { .. },
-                ..
-            }
+            SegmentError::Storage { source, .. }
+                if matches!(*source, StorageError::OtherIo { .. })
         ));
     }
 }
