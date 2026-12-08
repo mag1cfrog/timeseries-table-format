@@ -175,10 +175,10 @@ mod tests {
     #[test]
     fn table_cli_error_delegates_the_table_backtrace() {
         let table = TableError::Append {
-            source: AppendError::ArrowInput {
+            source: Box::new(AppendError::ArrowInput {
                 source: ArrowError::ComputeError("input failed".to_string()),
                 backtrace: Backtrace::capture(),
-            },
+            }),
         };
         let error = CliError::AppendSegment {
             table: "table".to_string(),

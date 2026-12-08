@@ -334,7 +334,7 @@ impl TableState {
                             path: path.to_owned(),
                             entity_column_count,
                             layout: layout.clone(),
-                            backtrace: snafu::Backtrace::capture(),
+                            backtrace: Box::new(snafu::Backtrace::capture()),
                         });
                     }
                 }

@@ -235,12 +235,11 @@ async fn retry_rejects_overlapping_intervals_even_for_identical_payloads() -> Te
             .append(timestamp_only_batch_with_millis([winning_timestamp])?)
             .await?;
         let sidecars = coverage_files(temp.path())?;
-        assert!(matches!(
-            writer.commit_with_retry(3).await,
-            Err(TableError::Append {
-                source: AppendError::PersistedIndexIntervalOverlap { .. }
-            })
-        ));
+        assert!(
+            matches!(writer.commit_with_retry(3).await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::PersistedIndexIntervalOverlap { .. }))
+        );
         assert_eq!(writer.pending_rows(), 0);
         assert!(writer.commit().await?.is_none());
         writer.abort().await?;
@@ -273,14 +272,13 @@ async fn zero_budget_and_first_schema_adoption_do_not_rebase() -> TestResult {
         winner
             .append(timestamp_only_batch_starting_at_minute_offset(10, 1)?)
             .await?;
-        assert!(matches!(
-            writer.commit_with_retry(max_retries).await,
-            Err(TableError::Append {
-                source: AppendError::Commit {
+        assert!(
+            matches!(writer.commit_with_retry(max_retries).await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::Commit {
                     source: CommitError::Conflict { .. }
-                }
-            })
-        ));
+                }))
+        );
         writer.abort().await?;
         assert_eq!(stale.state(), &before);
         assert_eq!(data_files(temp.path())?.len(), 1);
@@ -474,18 +472,15 @@ async fn a_second_winner_during_retry_respects_the_remaining_budget() -> TestRes
         assert_eq!(writer.pending_rows(), 0);
         writer.abort().await?;
         if budget == 1 {
-            assert!(matches!(
-                result,
-                Err(TableError::Append {
-                    source: AppendError::Commit {
-                        source: CommitError::Conflict {
-                            expected: 2,
-                            found: 3,
-                            ..
-                        }
+            assert!(matches!(result, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::Commit {
+                    source: CommitError::Conflict {
+                        expected: 2,
+                        found: 3,
+                        ..
                     }
-                })
-            ));
+                })));
             assert_eq!(stale.state(), &before);
             assert!(!path.exists());
             assert_eq!(coverage_files(temp.path())?, sidecars);
@@ -546,12 +541,9 @@ async fn cancellation_during_backoff_closes_writer_and_preserves_original_snapsh
     wait_for_retry(publication.as_mut(), &capture, 1).await;
     drop(publication);
     assert!(!path.exists());
-    assert!(matches!(
-        writer.commit().await,
-        Err(TableError::Append {
-            source: AppendError::WriterClosed
-        })
-    ));
+    assert!(matches!(writer.commit().await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::WriterClosed)));
     writer.abort().await?;
     assert_eq!(stale.state(), &before);
     assert_eq!(coverage_files(temp.path())?, sidecars);
@@ -590,18 +582,12 @@ async fn uncertain_publication_is_preserved_and_never_retried() -> TestResult {
         }
         storage::inject_parent_sync_failure(temp.path().join(layout::current_rel_path()));
         let result = publication.await;
-        assert!(matches!(
-            result,
-            Err(TableError::Append {
-                source: AppendError::CommitAmbiguous { .. }
-            })
-        ));
-        assert!(matches!(
-            writer.commit().await,
-            Err(TableError::Append {
-                source: AppendError::WriterClosed
-            })
-        ));
+        assert!(matches!(result, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::CommitAmbiguous { .. })));
+        assert!(matches!(writer.commit().await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::WriterClosed)));
         writer.abort().await?;
         assert_eq!(table.state(), &before);
         assert_eq!(
@@ -659,14 +645,13 @@ async fn retry_does_not_touch_an_active_publishers_unpublished_log() -> TestResu
         let log_bytes = std::fs::read(&log_path)?;
         let sidecars = coverage_files(temp.path())?;
         let capture = TraceCapture::default();
-        assert!(matches!(
-            capture.run(writer.commit_with_retry(3)).await,
-            Err(TableError::Append {
-                source: AppendError::Commit {
+        assert!(
+            matches!(capture.run(writer.commit_with_retry(3)).await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::Commit {
                     source: CommitError::CommitInProgress { .. }
-                }
-            })
-        ));
+                }))
+        );
         writer.abort().await?;
         assert_eq!(stale.state(), &before);
         assert_eq!(std::fs::read(&log_path)?, log_bytes);
@@ -713,14 +698,15 @@ async fn cleanup_failure_stops_retries_and_reports_every_owned_path() -> TestRes
     }
     let capture = TraceCapture::default();
     let result = capture.run(writer.commit_with_retry(3)).await;
-    let Err(TableError::Append {
-        source: AppendError::Rollback {
-            source,
-            cleanup_errors,
-        },
-    }) = result
-    else {
+    let Err(TableError::Append { source }) = result else {
         panic!("expected cleanup failure: {result:?}");
+    };
+    let AppendError::Rollback {
+        source,
+        cleanup_errors,
+    } = *source
+    else {
+        panic!("unexpected append error: {source:?}");
     };
     assert!(matches!(
         *source,
@@ -805,12 +791,9 @@ async fn cancelling_a_retried_publication_keeps_the_original_handle_and_winner()
     }
     drop(publication);
     pause.release();
-    assert!(matches!(
-        writer.commit().await,
-        Err(TableError::Append {
-            source: AppendError::WriterClosed
-        })
-    ));
+    assert!(matches!(writer.commit().await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::WriterClosed)));
     writer.abort().await?;
     assert_eq!(stale.state(), &before);
     assert_eq!(std::fs::read(&winner_path)?, winner_bytes);
@@ -879,14 +862,11 @@ async fn failure_while_loading_the_retry_snapshot_leaves_the_handle_and_winner_u
     std::fs::write(&log_path, b"{")?;
     let result = writer.commit_with_retry(3).await;
     std::fs::write(&log_path, bytes)?;
-    assert!(matches!(
-        result,
-        Err(TableError::Append {
-            source: AppendError::Commit {
-                source: CommitError::CommitDeserialization { version: 2, .. }
-            }
-        })
-    ));
+    assert!(matches!(result, Err(TableError::Append {
+        source: boxed_source
+    }) if matches!(*boxed_source, AppendError::Commit {
+            source: CommitError::CommitDeserialization { version: 2, .. }
+        })));
     assert_eq!(writer.pending_rows(), 0);
     writer.abort().await?;
     assert_eq!(stale.state(), &before);
@@ -993,18 +973,15 @@ async fn append_request_retry_overrides_are_inherited_and_can_disable_rebase() -
         }
         let result = stale.append(request).await;
         if outer.or(inner) == Some(0) {
-            assert!(matches!(
-                result,
-                Err(TableError::Append {
-                    source: AppendError::Commit {
-                        source: CommitError::Conflict {
-                            expected: 1,
-                            found: 2,
-                            ..
-                        }
+            assert!(matches!(result, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::Commit {
+                    source: CommitError::Conflict {
+                        expected: 1,
+                        found: 2,
+                        ..
                     }
-                })
-            ));
+                })));
             assert_eq!(stale.state(), &before);
             assert_eq!(data_files(temp.path())?, files);
             assert_eq!(coverage_files(temp.path())?, sidecars);
@@ -1043,18 +1020,15 @@ async fn default_commit_stops_after_three_retries_without_refreshing_the_handle(
             .await?;
     }
     let sidecars = coverage_files(temp.path())?;
-    assert!(matches!(
-        publication.await,
-        Err(TableError::Append {
-            source: AppendError::Commit {
-                source: CommitError::Conflict {
-                    expected: 4,
-                    found: 5,
-                    ..
-                }
+    assert!(matches!(publication.await, Err(TableError::Append {
+        source: boxed_source
+    }) if matches!(*boxed_source, AppendError::Commit {
+            source: CommitError::Conflict {
+                expected: 4,
+                found: 5,
+                ..
             }
-        })
-    ));
+        })));
     writer.abort().await?;
     assert_eq!(stale.state(), &before);
     assert_eq!(data_files(temp.path())?.len(), 4);

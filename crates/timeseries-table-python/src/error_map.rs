@@ -386,14 +386,14 @@ mod tests {
         init_python();
         let uncertain = || CommitError::PublicationUncertain {
             commit_path: "_timeseries_log/0000000002.json".into(),
-            source: invalid_location_error(),
+            source: Box::new(invalid_location_error()),
         };
         let errors = [
             TableError::Append {
-                source: AppendError::CommitAmbiguous {
+                source: Box::new(AppendError::CommitAmbiguous {
                     segment_path: "data/preserved.parquet".into(),
                     source: Box::new(uncertain()),
-                },
+                }),
             },
             TableError::Optimize {
                 source: OptimizeError::Commit {
@@ -720,33 +720,33 @@ mod tests {
 
         let errors = [
             TableError::Append {
-                source: AppendError::SegmentMetadata {
+                source: Box::new(AppendError::SegmentMetadata {
                     source: Box::new(SegmentError::from(invalid_location_error())),
-                },
+                }),
             },
             TableError::Append {
-                source: AppendError::GeneratedSegmentCoverage {
+                source: Box::new(AppendError::GeneratedSegmentCoverage {
                     source: Box::new(SegmentCoverageError::Storage {
                         path: "data/segment.parquet".to_string(),
                         source: invalid_location_error(),
                     }),
-                },
+                }),
             },
             TableError::Append {
-                source: AppendError::CoverageSidecar {
+                source: Box::new(AppendError::CoverageSidecar {
                     source: Box::new(CoverageSidecarError::Storage {
                         source: invalid_location_error(),
                     }),
-                },
+                }),
             },
             TableError::Append {
-                source: AppendError::ExistingSegmentCoverageSidecarRead {
+                source: Box::new(AppendError::ExistingSegmentCoverageSidecarRead {
                     segment_path: "data/segment.parquet".to_string(),
                     coverage_path: "_coverage/segments/missing.roar".to_string(),
                     source: Box::new(CoverageSidecarError::Storage {
                         source: invalid_location_error(),
                     }),
-                },
+                }),
             },
         ];
 
@@ -771,7 +771,7 @@ mod tests {
         let cleanup_error =
             StorageLocation::parse("").expect_err("empty storage location must fail");
         let error = TableError::Append {
-            source: AppendError::Rollback {
+            source: Box::new(AppendError::Rollback {
                 source: Box::new(AppendError::PersistedIndexIntervalOverlap {
                     segment_path: "data/test.parquet".to_string(),
                     overlap_count: 1,
@@ -780,7 +780,7 @@ mod tests {
                     example_index_interval: Box::new(example_index_interval),
                 }),
                 cleanup_errors: vec![cleanup_error],
-            },
+            }),
         };
 
         Python::attach(|py| {

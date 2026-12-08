@@ -1703,12 +1703,11 @@ mod tests {
         let incoming = time_series_batch(vec![0, 60_000], vec!["A", "B"], vec![1.0, 2.0])?;
         let (reader, observations) =
             InstrumentedReader::new(incoming.schema(), vec![Ok(incoming.clone())]);
-        assert!(matches!(
-            table.append(reader).await,
-            Err(TableError::Append {
-                source: AppendError::SchemaValidation { .. }
-            })
-        ));
+        assert!(
+            matches!(table.append(reader).await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::SchemaValidation { .. }))
+        );
         assert_eq!(observations.next_calls.get(), 0);
         assert!(data_files(temp.path())?.is_empty());
 
@@ -1738,12 +1737,11 @@ mod tests {
         }
 
         let (reader, observations) = InstrumentedReader::new(incoming.schema(), vec![Ok(incoming)]);
-        assert!(matches!(
-            table.append(reader).await,
-            Err(TableError::Append {
-                source: AppendError::Protocol { .. }
-            })
-        ));
+        assert!(
+            matches!(table.append(reader).await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::Protocol { .. }))
+        );
         assert_eq!(observations.next_calls.get(), 0);
         assert_eq!(table.state().version, 1);
         assert!(data_files(temp.path())?.is_empty());
@@ -2071,12 +2069,9 @@ mod tests {
             .await
             .expect_err("incompatible declared schema must fail");
 
-        assert!(matches!(
-            error,
-            TableError::Append {
-                source: AppendError::SchemaValidation { .. }
-            }
-        ));
+        assert!(
+            matches!(&error, TableError::Append { source } if matches!(**source, AppendError::SchemaValidation { .. }))
+        );
         assert!(error.to_string().contains(expected_column));
         assert!(observations.schema_calls.get() > 0);
         assert_eq!(observations.next_calls.get(), 0);
@@ -2104,12 +2099,11 @@ mod tests {
         ]));
         let (reader, observations) = InstrumentedReader::new(schema, Vec::new());
 
-        assert!(matches!(
-            table.append(reader).await,
-            Err(TableError::Append {
-                source: AppendError::ArrowToLogicalSchema { .. }
-            })
-        ));
+        assert!(
+            matches!(table.append(reader).await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::ArrowToLogicalSchema { .. }))
+        );
         assert_eq!(observations.next_calls.get(), 0);
         assert_eq!(table.state().version, 1);
         assert!(!temp.path().join("data").exists());
@@ -2136,15 +2130,15 @@ mod tests {
             .await
             .expect_err("unsupported writer feature must reject append");
 
-        assert!(matches!(
-            error,
+        assert!(match error {
             TableError::Append {
-                source: AppendError::Protocol {
+                source: boxed_source,
+            } => matches!(*boxed_source, AppendError::Protocol {
                     source: TableProtocolError::UnsupportedWriterFeatures { features },
                     ..
-                }
-            } if features == ["future_writer"]
-        ));
+                } if features == ["future_writer"]),
+            _ => false,
+        });
         assert_eq!(observations.schema_calls.get(), 0);
         assert_eq!(observations.next_calls.get(), 0);
         assert_eq!(table.state(), &state_before);
@@ -2200,12 +2194,9 @@ mod tests {
             )?)
             .await
             .expect_err("widened entity and index coverage must still reject overlap");
-        assert!(matches!(
-            overlap,
-            TableError::Append {
-                source: AppendError::PersistedIndexIntervalOverlap { .. }
-            }
-        ));
+        assert!(matches!(overlap, TableError::Append {
+                source: boxed_source
+            } if matches!(*boxed_source, AppendError::PersistedIndexIntervalOverlap { .. })));
         assert_eq!(table.state(), &state_before_overlap);
         assert_eq!(data_files(temp.path())?, data_before_overlap);
         assert_eq!(coverage_files(temp.path())?, coverage_before_overlap);
@@ -2397,12 +2388,9 @@ mod tests {
             .await
             .expect_err("source failure must abort widened append");
 
-        assert!(matches!(
-            error,
-            TableError::Append {
-                source: AppendError::ArrowInput { .. }
-            }
-        ));
+        assert!(matches!(error, TableError::Append {
+                source: boxed_source
+            } if matches!(*boxed_source, AppendError::ArrowInput { .. })));
         assert!(!observations.previous_batch_alive.get());
         assert_eq!(table.state().version, 1);
         assert!(table.state().segments.is_empty());
@@ -2736,14 +2724,13 @@ mod tests {
         let (reader, observations) = InstrumentedReader::new(batch.schema(), vec![Ok(batch)]);
         let metadata = BTreeMap::from([("k".into(), "v".repeat(64 * 1024))]);
         let request = AppendRequest::new(reader).commit_metadata(metadata);
-        assert!(matches!(
-            table.append(request).await,
-            Err(TableError::Append {
-                source: AppendError::Commit {
+        assert!(
+            matches!(table.append(request).await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::Commit {
                     source: CommitError::CommitMetadataTooLarge { .. }
-                }
-            })
-        ));
+                }))
+        );
         assert_eq!(observations.schema_calls.get(), 0);
         assert_eq!(observations.next_calls.get(), 0);
         assert_eq!(table.log.load_current_version().await?, 1);
@@ -2762,14 +2749,13 @@ mod tests {
         let (reader, observations) = InstrumentedReader::new(batch.schema(), vec![Ok(batch)]);
         let request = AppendRequest::new(AppendRequest::new(reader).max_rows_per_row_group(0));
 
-        assert!(matches!(
-            table.append(request).await,
-            Err(TableError::Append {
-                source: AppendError::InvalidMaxRowsPerRowGroup {
+        assert!(
+            matches!(table.append(request).await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::InvalidMaxRowsPerRowGroup {
                     max_rows_per_row_group: 0
-                }
-            })
-        ));
+                }))
+        );
         assert_eq!(observations.schema_calls.get(), 0);
         assert_eq!(observations.next_calls.get(), 0);
         assert_eq!(table.state().version, 1);
@@ -2789,16 +2775,13 @@ mod tests {
         let batch = time_series_batch(vec![0], vec!["A"], vec![1.0])?;
         let (reader, observations) = InstrumentedReader::new(batch.schema(), vec![Ok(batch)]);
 
-        assert!(matches!(
-            table
-                .append(AppendRequest::new(reader).max_bytes_per_row_group(0))
-                .await,
-            Err(TableError::Append {
-                source: AppendError::InvalidMaxBytesPerRowGroup {
-                    max_bytes_per_row_group: 0
-                }
-            })
-        ));
+        assert!(matches!(table
+            .append(AppendRequest::new(reader).max_bytes_per_row_group(0))
+            .await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::InvalidMaxBytesPerRowGroup {
+                max_bytes_per_row_group: 0
+            })));
         assert_eq!(observations.schema_calls.get(), 0);
         assert_eq!(observations.next_calls.get(), 0);
         assert_eq!(table.state().version, 1);
@@ -2867,16 +2850,13 @@ mod tests {
         let batch = time_series_batch(vec![0], vec!["A"], vec![1.0])?;
         let (reader, observations) = InstrumentedReader::new(batch.schema(), vec![Ok(batch)]);
 
-        assert!(matches!(
-            table
-                .append(AppendRequest::new(reader).max_rows_per_row_group(0))
-                .await,
-            Err(TableError::Append {
-                source: AppendError::InvalidMaxRowsPerRowGroup {
-                    max_rows_per_row_group: 0
-                }
-            })
-        ));
+        assert!(matches!(table
+            .append(AppendRequest::new(reader).max_rows_per_row_group(0))
+            .await, Err(TableError::Append {
+            source: boxed_source
+        }) if matches!(*boxed_source, AppendError::InvalidMaxRowsPerRowGroup {
+                max_rows_per_row_group: 0
+            })));
         assert_eq!(observations.schema_calls.get(), 0);
         assert_eq!(observations.next_calls.get(), 0);
         assert_eq!(table.state().version, 1);
@@ -2902,17 +2882,14 @@ mod tests {
             .await
             .expect_err("version overflow must fail");
 
-        assert!(matches!(
-            error,
-            TableError::Append {
-                source: AppendError::Commit {
-                    source: CommitError::VersionOverflow {
-                        current_version: u64::MAX,
-                        ..
-                    }
+        assert!(matches!(error, TableError::Append {
+            source: boxed_source
+        } if matches!(*boxed_source, AppendError::Commit {
+                source: CommitError::VersionOverflow {
+                    current_version: u64::MAX,
+                    ..
                 }
-            }
-        ));
+            })));
         assert_eq!(observations.schema_calls.get(), 0);
         assert_eq!(observations.next_calls.get(), 0);
         assert_eq!(table.state().version, u64::MAX);
@@ -3229,12 +3206,9 @@ mod tests {
             .run(table.append(reader))
             .await
             .expect_err("source failure must fail append");
-        assert!(matches!(
-            error,
-            TableError::Append {
-                source: AppendError::ArrowInput { .. }
-            }
-        ));
+        assert!(matches!(error, TableError::Append {
+                source: boxed_source
+            } if matches!(*boxed_source, AppendError::ArrowInput { .. })));
 
         let events = capture.events();
         for event in &events {
@@ -3295,12 +3269,9 @@ mod tests {
             .run(table.append(timestamp_only_batch(1)?))
             .await
             .expect_err("writer finalization must fail");
-        assert!(matches!(
-            error,
-            TableError::Append {
-                source: AppendError::Storage { .. }
-            }
-        ));
+        assert!(matches!(error, TableError::Append {
+                source: boxed_source
+            } if matches!(*boxed_source, AppendError::Storage { .. })));
 
         let failures = capture
             .events()
@@ -3428,19 +3399,15 @@ mod tests {
         let zero = time_series_batch(Vec::new(), Vec::new(), Vec::new())?;
         let schema = zero.schema();
 
-        assert!(matches!(
-            table.append(vec![zero.clone(), zero]).await,
-            Err(TableError::Append {
-                source: AppendError::EmptyInput
-            })
-        ));
+        assert!(
+            matches!(table.append(vec![zero.clone(), zero]).await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::EmptyInput))
+        );
         let empty = RecordBatchIterator::new(Vec::<Result<RecordBatch, ArrowError>>::new(), schema);
-        assert!(matches!(
-            table.append(empty).await,
-            Err(TableError::Append {
-                source: AppendError::EmptyInput
-            })
-        ));
+        assert!(matches!(table.append(empty).await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::EmptyInput)));
         assert_eq!(table.state().version, 1);
         assert!(table.state().segments.is_empty());
         assert!(!temp.path().join("data").exists());
@@ -3487,12 +3454,9 @@ mod tests {
             };
             let error = result.expect_err("later batch must fail the append");
             assert!(
-                matches!(
-                    error,
-                    TableError::Append {
-                        source: AppendError::ArrowInput { .. }
-                    }
-                ),
+                matches!(error, TableError::Append {
+                        source: boxed_source
+                    } if matches!(*boxed_source, AppendError::ArrowInput { .. })),
                 "configured={configured}, source_error={source_error}"
             );
             assert_eq!(
@@ -3552,22 +3516,14 @@ mod tests {
             };
             if matches!(stage, Stage::Finish) {
                 assert!(
-                    matches!(
-                        error,
-                        TableError::Append {
-                            source: AppendError::Storage { .. }
-                        }
-                    ),
+                    matches!(error, TableError::Append {
+                            source: boxed_source
+                        } if matches!(*boxed_source, AppendError::Storage { .. })),
                     "{stage:?}"
                 );
             } else {
                 assert!(
-                    matches!(
-                        error,
-                        TableError::Append {
-                            source: AppendError::ParquetWrite { .. }
-                        }
-                    ),
+                    matches!(&error, TableError::Append { source } if matches!(**source, AppendError::ParquetWrite { .. })),
                     "{stage:?}: {error}"
                 );
             }
@@ -3679,14 +3635,11 @@ mod tests {
             .append(time_series_batch(vec![120_000], vec!["A"], vec![2.0])?)
             .await
             .expect_err("second simultaneous writer must lose commit 2");
-        assert!(matches!(
-            loser_error,
-            TableError::Append {
-                source: AppendError::Commit {
-                    source: CommitError::CommitInProgress { .. },
-                }
-            }
-        ));
+        assert!(matches!(loser_error, TableError::Append {
+            source: boxed_source
+        } if matches!(*boxed_source, AppendError::Commit {
+                source: CommitError::CommitInProgress { .. },
+            })));
         assert_eq!(loser.state(), &loser_state_before);
 
         let data_after = data_files(temp.path())?;
@@ -3765,15 +3718,15 @@ mod tests {
             .run(table.append(timestamp_only_batch(1)?))
             .await
             .expect_err("writer and cleanup failures must fail append");
-        let TableError::Append {
-            source:
-                AppendError::Rollback {
-                    source,
-                    cleanup_errors,
-                },
-        } = error
-        else {
+        let TableError::Append { source } = error else {
             panic!("unexpected error: {error}");
+        };
+        let AppendError::Rollback {
+            source,
+            cleanup_errors,
+        } = *source
+        else {
+            panic!("unexpected append error: {source}");
         };
         assert!(matches!(*source, AppendError::ParquetWrite { .. }));
         assert_eq!(cleanup_errors.len(), 1);
@@ -3833,17 +3786,17 @@ mod tests {
                 .await
                 .expect_err("sidecar write and its first cleanup must fail");
 
-            assert!(matches!(
-                error,
+            assert!(match error {
                 TableError::Append {
-                    source: AppendError::CoverageSidecar { source }
-                } if matches!(
+                    source: boxed_source,
+                } => matches!(*boxed_source, AppendError::CoverageSidecar { source } if matches!(
                     source.as_ref(),
                     CoverageSidecarError::Storage {
                         source: StorageError::CleanupFailed { .. }
                     }
-                )
-            ));
+                )),
+                _ => false,
+            });
             assert_eq!(table.state().version, 1, "{sidecar_dir}");
             assert!(table.state().segments.is_empty(), "{sidecar_dir}");
             assert!(data_files(temp.path())?.is_empty(), "{sidecar_dir}");
@@ -3889,18 +3842,15 @@ mod tests {
             .await
             .expect_err("stale streaming append must conflict");
 
-        assert!(matches!(
-            &error,
-            TableError::Append {
-                source: AppendError::Commit {
-                    source: CommitError::Conflict {
-                        expected: 1,
-                        found: 2,
-                        ..
-                    }
+        assert!(matches!(&error, TableError::Append {
+            source: boxed_source
+        } if matches!(boxed_source.as_ref(), AppendError::Commit {
+                source: CommitError::Conflict {
+                    expected: 1,
+                    found: 2,
+                    ..
                 }
-            }
-        ));
+            })));
         assert_eq!(loser.state(), &loser_state_before);
         assert_eq!(data_files(temp.path())?, data_before);
         assert_eq!(coverage_files(temp.path())?, coverage_before);
@@ -3944,15 +3894,15 @@ mod tests {
             )
             .await
             .expect_err("failed commit cleanup must be ambiguous");
-        let TableError::Append {
-            source:
-                AppendError::CommitAmbiguous {
-                    segment_path,
-                    source,
-                },
-        } = error
-        else {
+        let TableError::Append { source } = error else {
             panic!("unexpected error: {error}");
+        };
+        let AppendError::CommitAmbiguous {
+            segment_path,
+            source,
+        } = *source
+        else {
+            panic!("unexpected append error: {source}");
         };
 
         assert!(matches!(
@@ -4054,15 +4004,15 @@ mod tests {
             .expect_err("conflict cleanup failures must be reported");
         let message = error.to_string();
 
-        let (source, cleanup_errors) = match &error {
-            TableError::Append {
-                source:
-                    AppendError::Rollback {
-                        source,
-                        cleanup_errors,
-                    },
-            } => (source, cleanup_errors),
-            other => panic!("unexpected error: {other:?}"),
+        let TableError::Append { source } = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        let AppendError::Rollback {
+            source,
+            cleanup_errors,
+        } = source.as_ref()
+        else {
+            panic!("unexpected error: {error:?}");
         };
         assert!(matches!(
             source.as_ref(),
@@ -4122,12 +4072,11 @@ mod tests {
             TimeSeriesTable::create(TableLocation::local(temp.path()), make_basic_table_meta())
                 .await?;
 
-        assert!(matches!(
-            table.append(input_batch(vec![1])?).await,
-            Err(TableError::Append {
-                source: AppendError::SchemaValidation { .. }
-            })
-        ));
+        assert!(
+            matches!(table.append(input_batch(vec![1])?).await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::SchemaValidation { .. }))
+        );
         assert_eq!(table.state().version, 1);
         assert!(!temp.path().join("data").exists());
         Ok(())
@@ -4142,14 +4091,11 @@ mod tests {
         let batch = time_series_batch(vec![0], vec!["A"], vec![1.0])?;
         assert_eq!(table.append(batch.clone()).await?.committed_version, 2);
 
-        assert!(matches!(
-            table
+        assert!(matches!(table
                 .append(AppendRequest::new(batch).max_rows_per_row_group(1))
-                .await,
-            Err(TableError::Append {
-                source: AppendError::PersistedIndexIntervalOverlap { .. }
-            })
-        ));
+                .await, Err(TableError::Append {
+                source: boxed_source
+            }) if matches!(*boxed_source, AppendError::PersistedIndexIntervalOverlap { .. })));
         assert_eq!(table.state().version, 2);
         assert_eq!(data_files(temp.path())?.len(), 1);
         Ok(())
@@ -4410,28 +4356,29 @@ mod tests {
             .expect_err("duplicate implicit interval must fail");
 
         let message = error.to_string();
-        match error {
-            TableError::Append {
-                source: AppendError::GeneratedSegmentCoverage { source, .. },
-            } => match *source {
-                SegmentCoverageError::DuplicateIndexInterval {
-                    path: segment_path,
-                    example_identity: None,
-                    example_index_interval,
-                } => {
-                    assert!(segment_path.starts_with("data/"));
-                    assert!(segment_path.ends_with(".parquet"));
-                    assert!(message.contains(&segment_path));
-                    assert!(message.contains("Duplicate ordered-index interval"));
-                    assert!(message.contains("ordered-index interval"));
-                    assert_eq!(
-                        example_index_interval.to_string(),
-                        "[1970-01-01T00:00:00Z, 1970-01-01T00:01:00Z)"
-                    );
-                }
-                other => panic!("expected duplicate interval source, got {other:?}"),
-            },
-            other => panic!("expected duplicate interval error, got {other:?}"),
+        let TableError::Append { source } = error else {
+            panic!("expected append failure, got {error:?}");
+        };
+        let AppendError::GeneratedSegmentCoverage { source } = *source else {
+            panic!("expected coverage error, got {source:?}");
+        };
+        match *source {
+            SegmentCoverageError::DuplicateIndexInterval {
+                path: segment_path,
+                example_identity: None,
+                example_index_interval,
+            } => {
+                assert!(segment_path.starts_with("data/"));
+                assert!(segment_path.ends_with(".parquet"));
+                assert!(message.contains(&segment_path));
+                assert!(message.contains("Duplicate ordered-index interval"));
+                assert!(message.contains("ordered-index interval"));
+                assert_eq!(
+                    example_index_interval.to_string(),
+                    "[1970-01-01T00:00:00Z, 1970-01-01T00:01:00Z)"
+                );
+            }
+            other => panic!("expected duplicate interval source, got {other:?}"),
         }
         assert_eq!(table.state(), &state_before);
         assert_eq!(table.log.load_current_version().await?, 1);
@@ -4472,19 +4419,20 @@ mod tests {
             .await
             .expect_err("duplicate split across input batches and row groups must fail");
 
-        assert!(matches!(
-            error,
+        assert!(match error {
             TableError::Append {
-                source: AppendError::GeneratedSegmentCoverage { source, .. },
-            } if matches!(source.as_ref(),
-                SegmentCoverageError::DuplicateIndexInterval {
-                    example_identity: None,
-                    example_index_interval,
-                    ..
-                } if example_index_interval.to_string()
-                    == "[1970-01-01T00:00:00Z, 1970-01-01T00:01:00Z)"
-            )
-        ));
+                source: boxed_source,
+            } =>
+                matches!(*boxed_source, AppendError::GeneratedSegmentCoverage { source, .. } if matches!(source.as_ref(),
+                    SegmentCoverageError::DuplicateIndexInterval {
+                        example_identity: None,
+                        example_index_interval,
+                        ..
+                    } if example_index_interval.to_string()
+                        == "[1970-01-01T00:00:00Z, 1970-01-01T00:01:00Z)"
+                )),
+            _ => false,
+        });
         assert_eq!(table.state(), &state_before);
         assert!(data_files(temp.path())?.is_empty());
         assert!(coverage_files(temp.path())?.is_empty());
@@ -4532,18 +4480,19 @@ mod tests {
             .await
             .expect_err("matching composite identity must be rejected");
 
-        assert!(matches!(
-            error,
+        assert!(match error {
             TableError::Append {
-                source: AppendError::GeneratedSegmentCoverage { source, .. },
-            } if matches!(source.as_ref(),
-                SegmentCoverageError::DuplicateIndexInterval {
-                    example_identity: Some(example_identity),
-                    ..
-                } if example_identity.components()
-                    == [EntityValue::from("A"), EntityValue::from("Z")]
-            )
-        ));
+                source: boxed_source,
+            } =>
+                matches!(*boxed_source, AppendError::GeneratedSegmentCoverage { source, .. } if matches!(source.as_ref(),
+                    SegmentCoverageError::DuplicateIndexInterval {
+                        example_identity: Some(example_identity),
+                        ..
+                    } if example_identity.components()
+                        == [EntityValue::from("A"), EntityValue::from("Z")]
+                )),
+            _ => false,
+        });
         assert_eq!(table.state(), &state_before);
         Ok(())
     }
@@ -4577,20 +4526,21 @@ mod tests {
             .expect_err("duplicate entity interval must fail");
         let expected_identity = EntityIdentity::try_new(vec!["A".into()])?;
 
-        assert!(matches!(
-            error,
+        assert!(match error {
             TableError::Append {
-                source: AppendError::GeneratedSegmentCoverage { source, .. },
-            } if matches!(source.as_ref(),
-                SegmentCoverageError::DuplicateIndexInterval {
-                    example_identity: Some(example_identity),
-                    example_index_interval,
-                    ..
-                } if example_identity == &expected_identity
-                    && example_index_interval.to_string()
-                        == "[1970-01-01T00:01:00Z, 1970-01-01T00:02:00Z)"
-            )
-        ));
+                source: boxed_source,
+            } =>
+                matches!(*boxed_source, AppendError::GeneratedSegmentCoverage { source, .. } if matches!(source.as_ref(),
+                    SegmentCoverageError::DuplicateIndexInterval {
+                        example_identity: Some(example_identity),
+                        example_index_interval,
+                        ..
+                    } if example_identity == &expected_identity
+                        && example_index_interval.to_string()
+                            == "[1970-01-01T00:01:00Z, 1970-01-01T00:02:00Z)"
+                )),
+            _ => false,
+        });
         assert_eq!(table.state(), &state_before);
         assert_eq!(table.log.load_current_version().await?, 2);
         assert_eq!(data_files(temp.path())?, data_before);
@@ -4726,16 +4676,16 @@ mod tests {
         let overlap_error = append_parquet_fixture(&mut table, overlap_path)
             .await
             .expect_err("negative index interval overlap must fail");
-        assert!(matches!(
-            &overlap_error,
+        assert!(match &overlap_error {
             TableError::Append {
-                source: AppendError::PersistedIndexIntervalOverlap {
+                source: boxed_source,
+            } => matches!(boxed_source.as_ref(), AppendError::PersistedIndexIntervalOverlap {
                     example_identity: None,
                     example_index_interval,
                     ..
-                }
-            } if example_index_interval.to_string() == "[-20, -10)"
-        ));
+                } if example_index_interval.to_string() == "[-20, -10)"),
+            _ => false,
+        });
         assert!(
             overlap_error
                 .to_string()
@@ -4748,14 +4698,11 @@ mod tests {
             DataType::Int64,
             Arc::new(Int64Array::from(vec![100])),
         )?;
-        assert!(matches!(
-            append_parquet_fixture(&mut table, mismatch_path)
+        assert!(matches!(append_parquet_fixture(&mut table, mismatch_path)
                 .await
-                .expect_err("later schema mismatch must fail"),
-            TableError::Append {
-                source: AppendError::SchemaValidation { .. }
-            }
-        ));
+                .expect_err("later schema mismatch must fail"), TableError::Append {
+                source: boxed_source
+            } if matches!(*boxed_source, AppendError::SchemaValidation { .. })));
         assert_eq!(table.state, state_before);
         assert_eq!(coverage_files(tmp.path())?, coverage_before);
         Ok(())
@@ -4831,17 +4778,17 @@ mod tests {
         let overlap_error = append_parquet_fixture(&mut table, overlap_path)
             .await
             .expect_err("large uint64 index interval overlap must fail");
-        assert!(matches!(
-            overlap_error,
+        assert!(match overlap_error {
             TableError::Append {
-                source: AppendError::PersistedIndexIntervalOverlap {
+                source: boxed_source,
+            } => matches!(*boxed_source, AppendError::PersistedIndexIntervalOverlap {
                     example_identity: None,
                     example_index_interval,
                     ..
-                }
-            } if example_index_interval.to_string()
-                == "[18446744073709551610, 18446744073709551615]"
-        ));
+                } if example_index_interval.to_string()
+                == "[18446744073709551610, 18446744073709551615]"),
+            _ => false,
+        });
         assert_eq!(table.state, state_before);
         assert_eq!(coverage_files(tmp.path())?, coverage_before);
         let reopened = TimeSeriesTable::open(location).await?;
@@ -4868,22 +4815,21 @@ mod tests {
             .expect_err("signed data must not append to a uint64 index");
 
         assert!(
-            matches!(
-                error,
-                TableError::Append {
-                    source: AppendError::SchemaValidation {
-                        ref source,
-                        ..
-                    }
-                } if matches!(
-                    source.as_ref(),
-                    crate::metadata::schema_compat::SchemaCompatibilityError::IndexKindMismatch {
-                        expected: "uint64",
-                        actual: LogicalDataType::Int64,
-                        ..
-                    }
-                )
-            ),
+            match &error {
+                TableError::Append { source } =>
+                    matches!(source.as_ref(), AppendError::SchemaValidation {
+                            source,
+                            ..
+                        } if matches!(
+                        source.as_ref(),
+                        crate::metadata::schema_compat::SchemaCompatibilityError::IndexKindMismatch {
+                            expected: "uint64",
+                            actual: LogicalDataType::Int64,
+                            ..
+                        }
+                    )),
+                _ => false,
+            },
             "unexpected error: {error:?}"
         );
         assert_eq!(table.state, state_before);
@@ -5030,16 +4976,16 @@ mod tests {
         let error = append_parquet_fixture(&mut table, overlap_path)
             .await
             .expect_err("same typed identity and index interval must overlap");
-        assert!(matches!(
-            error,
+        assert!(match error {
             TableError::Append {
-                source: AppendError::PersistedIndexIntervalOverlap {
+                source: boxed_source,
+            } => matches!(*boxed_source, AppendError::PersistedIndexIntervalOverlap {
                     overlap_count: 1,
                     example_identity: Some(example_identity),
                     ..
-                }
-            } if example_identity == negative_identity
-        ));
+                } if example_identity == negative_identity),
+            _ => false,
+        });
 
         let snapshot = table
             .load_entity_coverage_with_recovery::<AppendError>()
@@ -5126,17 +5072,17 @@ mod tests {
         let error = append_parquet_fixture(&mut table, overlap_path)
             .await
             .expect_err("matching composite identity and index interval must overlap");
-        assert!(matches!(
-            error,
+        assert!(match error {
             TableError::Append {
-                source: AppendError::PersistedIndexIntervalOverlap {
+                source: boxed_source,
+            } => matches!(*boxed_source, AppendError::PersistedIndexIntervalOverlap {
                     overlap_count: 1,
                     example_identity: Some(example_identity),
                     ..
-                }
-            } if example_identity.components()
-                == [EntityValue::from("A"), EntityValue::from("X")]
-        ));
+                } if example_identity.components()
+                == [EntityValue::from("A"), EntityValue::from("X")]),
+            _ => false,
+        });
         Ok(())
     }
 
@@ -5163,14 +5109,13 @@ mod tests {
             .await
             .expect_err("identity without index coverage must be rejected");
 
-        match error {
-            TableError::Append {
-                source: AppendError::EntityWithoutIndexCoverage { identity, .. },
-            } => {
-                assert_eq!(identity.components(), [EntityValue::from("B")]);
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        let TableError::Append { source } = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        let AppendError::EntityWithoutIndexCoverage { identity, .. } = *source else {
+            panic!("unexpected append error: {source:?}");
+        };
+        assert_eq!(identity.components(), [EntityValue::from("B")]);
         assert_eq!(table.state, state_before);
         assert!(coverage_files(tmp.path())?.is_empty());
         Ok(())
@@ -5212,21 +5157,21 @@ mod tests {
             .await
             .expect_err("Boolean entity columns must be rejected");
 
-        assert!(matches!(
-            error,
+        assert!(match error {
             TableError::Append {
-                source: AppendError::SchemaValidation {
+                source: boxed_source,
+            } => matches!(*boxed_source, AppendError::SchemaValidation {
                     ref source,
                     ..
-                }
-            } if matches!(
+                } if matches!(
                 source.as_ref(),
                 crate::metadata::schema_compat::SchemaCompatibilityError::UnsupportedEntityColumnType {
                     column,
                     actual: LogicalDataType::Bool,
                 } if column == "device_id"
-            )
-        ));
+            )),
+            _ => false,
+        });
         assert_eq!(table.state, state_before);
         assert!(coverage_files(tmp.path())?.is_empty());
         assert_eq!(table.log.load_current_version().await?, 1);
@@ -5373,20 +5318,20 @@ mod tests {
             .await
             .expect_err("overlapping append should fail");
 
-        assert!(matches!(
-            err,
+        assert!(match err {
             TableError::Append {
-                source: AppendError::PersistedIndexIntervalOverlap {
+                source: boxed_source,
+            } => matches!(*boxed_source, AppendError::PersistedIndexIntervalOverlap {
                     overlap_count: 3,
                     example_identity: Some(example_identity),
                     example_index_interval_id: 0x8000_0000_0000_0000,
                     example_index_interval,
                     ..
-                }
-            } if example_identity.components() == [EntityValue::from("A")]
+                } if example_identity.components() == [EntityValue::from("A")]
                 && example_index_interval.to_string()
-                    == "[1970-01-01T00:00:00Z, 1970-01-01T00:01:00Z)"
-        ));
+                    == "[1970-01-01T00:00:00Z, 1970-01-01T00:01:00Z)"),
+            _ => false,
+        });
         Ok(())
     }
 
@@ -5609,12 +5554,9 @@ mod tests {
         let err = append_parquet_fixture(&mut table, overlapping)
             .await
             .expect_err("overlap must be rejected");
-        assert!(matches!(
-            err,
-            TableError::Append {
-                source: AppendError::PersistedIndexIntervalOverlap { .. }
-            }
-        ));
+        assert!(matches!(err, TableError::Append {
+                source: boxed_source
+            } if matches!(*boxed_source, AppendError::PersistedIndexIntervalOverlap { .. })));
         assert_eq!(tokio::fs::read(snapshot_abs).await?, b"garbage");
         Ok(())
     }
@@ -5787,21 +5729,18 @@ mod tests {
             .await
             .expect_err("expected conflict due to stale version");
 
-        match err {
-            TableError::Append {
-                source: AppendError::Commit { source },
-            } => {
-                assert!(matches!(
-                    source,
-                    CommitError::Conflict {
-                        expected: 1,
-                        found: 2,
-                        ..
+        assert!(
+            matches!(
+                &err,
+                TableError::Append { source } if matches!(
+                    source.as_ref(),
+                    AppendError::Commit {
+                        source: CommitError::Conflict { expected: 1, found: 2, .. }
                     }
-                ));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+                )
+            ),
+            "unexpected error: {err:?}"
+        );
 
         assert_eq!(loser.state, loser_state_before);
         assert_eq!(loser.log.load_current_version().await?, 2);
@@ -5838,14 +5777,11 @@ mod tests {
             .await
             .expect_err("stale append should conflict");
 
-        assert!(matches!(
-            err,
-            TableError::Append {
-                source: AppendError::Commit {
-                    source: CommitError::Conflict { .. }
-                }
-            }
-        ));
+        assert!(matches!(err, TableError::Append {
+            source: boxed_source
+        } if matches!(*boxed_source, AppendError::Commit {
+                source: CommitError::Conflict { .. }
+            })));
         assert_eq!(coverage_files(tmp.path())?, coverage_before);
         Ok(())
     }
@@ -5873,15 +5809,15 @@ mod tests {
             .expect_err("failed commit cleanup should make the outcome ambiguous");
 
         assert!(
-            matches!(
-                &err,
+            match &err {
                 TableError::Append {
-                    source: AppendError::CommitAmbiguous {
+                    source: boxed_source,
+                } => matches!(boxed_source.as_ref(), AppendError::CommitAmbiguous {
                         source,
                         ..
-                    }
-                } if matches!(source.as_ref(), CommitError::AmbiguousOutcome { .. })
-            ),
+                    } if matches!(source.as_ref(), CommitError::AmbiguousOutcome { .. })),
+                _ => false,
+            },
             "unexpected error: {err:?}"
         );
         assert_eq!(table.state, state_before);
@@ -5993,12 +5929,9 @@ mod tests {
             .await
             .expect_err("append should fail when existing segment lacks coverage");
 
-        assert!(matches!(
-            err,
-            TableError::Append {
-                source: AppendError::ExistingSegmentMissingCoverageMetadata { .. }
-            }
-        ));
+        assert!(matches!(err, TableError::Append {
+                source: boxed_source
+            } if matches!(*boxed_source, AppendError::ExistingSegmentMissingCoverageMetadata { .. })));
         Ok(())
     }
 
@@ -6101,12 +6034,13 @@ mod tests {
         let source = segment.rollback(&table, source, &mut telemetry).await;
         let error = crate::table::error::AppendSnafu.into_error(source);
 
-        assert!(matches!(
-            &error,
+        assert!(match &error {
             TableError::Append {
-                source: AppendError::SegmentMetadata { source, .. }
-            } if matches!(source.as_ref(), SegmentError::Metadata { .. })
-        ));
+                source: boxed_source,
+            } =>
+                matches!(boxed_source.as_ref(), AppendError::SegmentMetadata { source, .. } if matches!(source.as_ref(), SegmentError::Metadata { .. })),
+            _ => false,
+        });
         assert!(error.to_string().contains(segment_path));
         assert!(ErrorCompat::backtrace(&error).is_some());
         assert_eq!(table.state(), &state_before);
@@ -6177,21 +6111,20 @@ mod tests {
                 .await
                 .expect_err("damaged segment sidecar must fail append recovery");
 
-            let sidecar_source = match &error {
-                TableError::Append {
-                    source:
-                        AppendError::ExistingSegmentCoverageSidecarRead {
-                            segment_path: actual_segment_path,
-                            coverage_path: actual_coverage_path,
-                            source,
-                        },
-                } => {
-                    assert_eq!(actual_segment_path, &segment_path);
-                    assert_eq!(actual_coverage_path, &coverage_path);
-                    source.as_ref()
-                }
-                other => panic!("unexpected {damage:?} error: {other:?}"),
+            let TableError::Append { source } = &error else {
+                panic!("unexpected {damage:?} error: {error:?}");
             };
+            let AppendError::ExistingSegmentCoverageSidecarRead {
+                segment_path: actual_segment_path,
+                coverage_path: actual_coverage_path,
+                source,
+            } = source.as_ref()
+            else {
+                panic!("unexpected {damage:?} error: {error:?}");
+            };
+            assert_eq!(actual_segment_path, &segment_path);
+            assert_eq!(actual_coverage_path, &coverage_path);
+            let sidecar_source = source.as_ref();
             match damage {
                 Damage::Missing => assert!(matches!(
                     sidecar_source,

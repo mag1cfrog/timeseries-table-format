@@ -78,8 +78,8 @@ pub enum TableError {
     #[snafu(display("Append failed: {source}"))]
     Append {
         /// Complete append-owned failure.
-        #[snafu(source, backtrace)]
-        source: AppendError,
+        #[snafu(source(from(AppendError, Box::new)), backtrace)]
+        source: Box<AppendError>,
     },
 
     /// A table scan failed during planning or lazy execution.
@@ -141,6 +141,36 @@ mod tests {
     use crate::transaction_log::CommitError;
 
     use super::*;
+
+    #[test]
+    fn table_error_fits_in_a_downstream_snafu_error() {
+        #[derive(Debug, Snafu)]
+        enum DownstreamError {
+            #[snafu(display("Failed to {what}: {source}"))]
+            Table {
+                what: &'static str,
+                source: TableError,
+            },
+            #[snafu(display("Invalid market"))]
+            InvalidMarket,
+        }
+
+        #[deny(clippy::result_large_err)]
+        fn append() -> Result<(), DownstreamError> {
+            Err(AppendSnafu.into_error(AppendError::EmptyInput)).context(TableSnafu {
+                what: "append a batch",
+            })
+        }
+
+        assert!(size_of::<DownstreamError>() < 128);
+        let error = append().unwrap_err();
+        assert!(
+            error
+                .source()
+                .is_some_and(|source| source.is::<TableError>())
+        );
+        assert!(DownstreamError::InvalidMarket.source().is_none());
+    }
 
     #[test]
     fn update_wrappers_preserve_the_originating_backtrace() {
@@ -237,7 +267,7 @@ mod tests {
 
         let append_source = error
             .source()
-            .and_then(|source| source.downcast_ref::<AppendError>())
+            .and_then(|source| source.downcast_ref::<Box<AppendError>>().map(Box::as_ref))
             .expect("append source");
         let arrow_source = append_source
             .source()
@@ -261,7 +291,7 @@ mod tests {
 
         let append_source = error
             .source()
-            .and_then(|source| source.downcast_ref::<AppendError>())
+            .and_then(|source| source.downcast_ref::<Box<AppendError>>().map(Box::as_ref))
             .expect("append source");
         let parquet_source = append_source
             .source()
@@ -296,7 +326,7 @@ mod tests {
 
         let append = error
             .source()
-            .and_then(|source| source.downcast_ref::<AppendError>())
+            .and_then(|source| source.downcast_ref::<Box<AppendError>>().map(Box::as_ref))
             .expect("append source");
         let schema = append
             .source()
@@ -345,7 +375,7 @@ mod tests {
 
         let rollback = error
             .source()
-            .and_then(|source| source.downcast_ref::<AppendError>())
+            .and_then(|source| source.downcast_ref::<Box<AppendError>>().map(Box::as_ref))
             .expect("rollback source");
         let cleanup_errors = match rollback {
             AppendError::Rollback { cleanup_errors, .. } => cleanup_errors,

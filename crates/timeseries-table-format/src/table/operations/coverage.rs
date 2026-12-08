@@ -2121,10 +2121,10 @@ mod tests {
             table.last_fully_covered_window(0u64, 1).await,
             Err(TableError::CoverageQuery {
                 source: CoverageQueryError::IndexIntervalMapping {
-                    source: IndexIntervalMappingError::RangeEndUnderflow { .. },
+                    source,
                     ..
                 }
-            })
+            }) if matches!(*source, IndexIntervalMappingError::RangeEndUnderflow { .. })
         ));
         Ok(())
     }

@@ -271,8 +271,8 @@ pub enum VacuumError {
         /// Canonical table-relative path selected for deletion.
         path: String,
         /// Complete storage failure.
-        #[snafu(source, backtrace)]
-        source: StorageError,
+        #[snafu(source(from(StorageError, Box::new)), backtrace)]
+        source: Box<StorageError>,
         /// Report state after every deletion completed before this failure.
         partial_report: Box<VacuumReport>,
     },
@@ -761,7 +761,7 @@ async fn apply_vacuum_candidates(
     if let Some((path, source)) = delete_failure {
         return Err(VacuumError::Delete {
             path,
-            source,
+            source: Box::new(source),
             partial_report: Box::new(report),
         });
     }

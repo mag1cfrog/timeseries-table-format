@@ -852,9 +852,12 @@ async fn commit_lock_races_preserve_the_winning_commit() -> TestResult {
             TableError::AddColumns {
                 source: AddColumnsError::Commit { source },
             } => source,
-            TableError::Append {
-                source: crate::table::AppendError::Commit { source },
-            } => source,
+            TableError::Append { source } => {
+                let crate::table::AppendError::Commit { source } = source.as_ref() else {
+                    panic!("unexpected failure: {error:?}");
+                };
+                source
+            }
             TableError::Optimize {
                 source: crate::table::OptimizeError::Commit { source },
             } => source,
