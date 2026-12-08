@@ -6,6 +6,28 @@ Rust library, CLI, and Python releases.
 
 ## Unreleased
 
+## 0.12.0
+
+
+### Bug Fixes
+
+- Keep table operation errors below Clippy's size limit ([#481](https://github.com/mag1cfrog/timeseries-table-format/pull/481)) ([28951c1](https://github.com/mag1cfrog/timeseries-table-format/commit/28951c165a2d4b17e71c76c6cc77ab9f41464509))
+
+
+### Features
+
+- Pack small entities into shared sorted segments ([#479](https://github.com/mag1cfrog/timeseries-table-format/pull/479)) ([ce0059a](https://github.com/mag1cfrog/timeseries-table-format/commit/ce0059a62277c65ce9db70dd78c57a4cac4b034a))
+
+- Scan selected entities without DataFusion ([#480](https://github.com/mag1cfrog/timeseries-table-format/pull/480)) ([c85cccf](https://github.com/mag1cfrog/timeseries-table-format/commit/c85cccf8be4b21759b9aa8a2f764e344b043e893))
+
+- Add explicit Unix timestamp scan bounds ([#482](https://github.com/mag1cfrog/timeseries-table-format/pull/482)) ([a2088c0](https://github.com/mag1cfrog/timeseries-table-format/commit/a2088c0fb64ac20f52822cbffdc7e3754f6a2183))
+
+
+### Perf
+
+- Optimize mixed segments in a single rewrite ([#477](https://github.com/mag1cfrog/timeseries-table-format/pull/477)) ([62e561d](https://github.com/mag1cfrog/timeseries-table-format/commit/62e561d3d69909bef1948eb96451afe0b9f2a4d1))
+
+
 ## 0.11.0
 
 
