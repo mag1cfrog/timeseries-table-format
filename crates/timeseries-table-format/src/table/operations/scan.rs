@@ -18,7 +18,7 @@
 //! filtering, with typed nulls for absent nullable payload fields.
 mod row_groups;
 
-use std::{collections::BTreeSet, path::Path, pin::Pin, sync::Arc};
+use std::{path::Path, pin::Pin, sync::Arc};
 
 use arrow::array::{
     BooleanBuilder, Int64Array, RecordBatch, TimestampMicrosecondArray, TimestampMillisecondArray,
@@ -44,7 +44,7 @@ use crate::batch_schema::{BatchSchemaAlignment, MissingColumnPolicy};
 use crate::coverage::EntityIdentity;
 use crate::formats::parquet::{
     SegmentCoverageError,
-    entity_coverage::{entity_arrays, entity_identity_at},
+    entity_coverage::{EntityValueRef, entity_arrays},
 };
 use crate::metadata::{
     index::{IndexSpec, IndexValue, IndexValueError, validate_index_range},
@@ -69,7 +69,7 @@ type SegmentScanStream =
 #[derive(Default)]
 struct SegmentScanOptions<'a> {
     canonical_schema: Option<(&'a LogicalSchema, MissingColumnPolicy)>,
-    entities: Option<Arc<BTreeSet<EntityIdentity>>>,
+    entities: Option<Arc<[EntityIdentity]>>,
 }
 
 /// Errors from planning or lazily executing a table scan.
@@ -220,24 +220,26 @@ fn segments_for_range(
     state: &TableState,
     start: &IndexValue,
     end: &IndexValue,
-    entities: Option<&BTreeSet<EntityIdentity>>,
+    entities: Option<&[EntityIdentity]>,
 ) -> Result<Vec<SegmentMeta>, IndexValueError> {
     let mut candidates = Vec::new();
-    if entities.is_some_and(BTreeSet::is_empty) {
+    if entities.is_some_and(<[EntityIdentity]>::is_empty) {
         return Ok(candidates);
     }
     for segment in state.segments_sorted_by_index()? {
         if !segment.index_max.compare(start)?.is_lt()
             && segment.index_min.compare(end)?.is_lt()
             && entities.is_none_or(|entities| match &segment.entity_layout {
-                SegmentEntityLayout::Single(identity) => entities.contains(identity),
+                SegmentEntityLayout::Single(identity) => entities.binary_search(identity).is_ok(),
                 SegmentEntityLayout::Sorted {
                     entity_min,
                     entity_max,
-                } => entities
-                    .range::<EntityIdentity, _>(entity_min.as_ref()..)
-                    .next()
-                    .is_some_and(|identity| identity <= entity_max.as_ref()),
+                } => {
+                    let first = entities.partition_point(|identity| identity < entity_min.as_ref());
+                    entities
+                        .get(first)
+                        .is_some_and(|identity| identity <= entity_max.as_ref())
+                }
                 SegmentEntityLayout::Mixed | SegmentEntityLayout::NotApplicable => true,
             })
         {
@@ -249,16 +251,18 @@ fn segments_for_range(
 
 fn filter_entity_batch(
     batch: RecordBatch,
-    entities: &BTreeSet<EntityIdentity>,
+    entities: &[EntityIdentity],
     entity_columns: &[String],
     path: &str,
 ) -> Result<Option<RecordBatch>, ScanError> {
     let arrays = entity_arrays(&batch, path, entity_columns).context(EntityFilterSnafu { path })?;
     let mut mask = BooleanBuilder::with_capacity(batch.num_rows());
     for row in 0..batch.num_rows() {
-        let identity =
-            entity_identity_at(&arrays, row, path).context(EntityFilterSnafu { path })?;
-        mask.append_value(entities.contains(&identity));
+        let matching = entities.binary_search_by(|identity| {
+            let requested = identity.components().iter().map(EntityValueRef::from);
+            requested.cmp(arrays.iter().map(|array| array.value_ref(row)))
+        });
+        mask.append_value(matching.is_ok());
     }
     let filtered = filter_record_batch(&batch, &mask.finish()).context(ArrowSnafu {
         path,
@@ -595,7 +599,7 @@ where
 struct ScanState {
     candidates: std::vec::IntoIter<SegmentMeta>,
     current: Option<SegmentScanStream>,
-    entities: Option<Arc<BTreeSet<EntityIdentity>>>,
+    entities: Option<Arc<[EntityIdentity]>>,
     location: TableLocation,
     index: IndexSpec,
     start: IndexValue,
@@ -634,7 +638,10 @@ impl TimeSeriesTable {
                     )?;
                 }
             }
-            Some(Arc::new(entities.iter().cloned().collect()))
+            let mut sorted = entities.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            Some(Arc::from(sorted))
         } else {
             None
         };
@@ -2670,10 +2677,10 @@ mod tests {
             entity_columns: vec!["symbol".into(), "adjustment".into()],
             ..signed_scan_index()
         };
-        let entities = Arc::new(BTreeSet::from([
+        let entities: Arc<[_]> = Arc::from([
             EntityIdentity::try_new(vec!["A".into(), 1i32.into()])?,
             EntityIdentity::try_new(vec!["Z".into(), 3i32.into()])?,
-        ]));
+        ]);
 
         for packed_selection in [false, true] {
             let mut bytes_read = Vec::new();

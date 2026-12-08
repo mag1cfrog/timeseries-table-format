@@ -1,7 +1,5 @@
 //! Conservative row group pruning for native entity scans.
 
-use std::collections::BTreeSet;
-
 use arrow::{
     array::BooleanBufferBuilder,
     datatypes::{DataType, Schema},
@@ -25,7 +23,7 @@ pub(super) fn with_entity_row_group_pruning<T>(
     builder: ArrowReaderBuilder<T>,
     visible: Option<RowSelection>,
     entity_columns: &[String],
-    entities: Option<&BTreeSet<EntityIdentity>>,
+    entities: Option<&[EntityIdentity]>,
 ) -> ParquetResult<ArrowReaderBuilder<T>> {
     let Some(groups) = entities.and_then(|entities| {
         entity_row_selection(
@@ -69,7 +67,7 @@ fn entity_row_selection(
     metadata: &ParquetMetaData,
     schema: &Schema,
     entity_columns: &[String],
-    entities: &BTreeSet<EntityIdentity>,
+    entities: &[EntityIdentity],
 ) -> Option<RowSelection> {
     let file = metadata.file_metadata();
     let column_orders = file.column_orders()?;
