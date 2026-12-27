@@ -330,7 +330,7 @@ pub(crate) async fn open_new_rewrite_output(
 /// the object/key within that backend. For local filesystems this performs a
 /// temp-file write and atomic rename on `finish()`.
 ///
-/// v0.1: only StorageLocation::Local is supported.
+/// Export destinations must be local filesystem paths.
 pub async fn open_output_sink(
     location: &StorageLocation,
     rel_path: &Path,
@@ -343,16 +343,11 @@ pub(crate) async fn open_output_sink_with_lock(
     rel_path: &Path,
     lock: Option<&PublicationLock>,
 ) -> StorageResult<OutputSink> {
-    match location {
-        #[cfg(feature = "s3")]
-        StorageLocation::S3(s3) => Err(s3.read_only()),
-        StorageLocation::Local(_) => {
-            let sink = LocalSink::open(location, rel_path, lock).await?;
-            Ok(OutputSink {
-                inner: OutputSinkInner::Local(sink),
-            })
-        }
-    }
+    location.local_root()?;
+    let sink = LocalSink::open(location, rel_path, lock).await?;
+    Ok(OutputSink {
+        inner: OutputSinkInner::Local(sink),
+    })
 }
 
 /// Fully-qualified output target: backend + relative path/key.
@@ -379,34 +374,25 @@ impl OutputLocation {
         }
 
         let storage = StorageLocation::parse(trimmed)?;
-
-        match &storage {
-            #[cfg(feature = "s3")]
-            StorageLocation::S3(s3) => Err(s3.read_only()),
-            StorageLocation::Local(_) => {
-                let path = PathBuf::from(trimmed);
-                let rel_path = path.file_name().ok_or_else(|| {
-                    OtherIoSnafu {
-                        path: trimmed.to_string(),
-                    }
-                    .into_error(StorageBackendError::from(
-                        std::io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "output location has no file name",
-                        ),
-                    ))
-                })?;
-                let base = path
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-
-                Ok(OutputLocation {
-                    storage: StorageLocation::Local(base.to_path_buf()),
-                    rel_path: PathBuf::from(rel_path),
-                })
+        let path = storage.local_root()?;
+        let rel_path = path.file_name().ok_or_else(|| {
+            OtherIoSnafu {
+                path: trimmed.to_string(),
             }
-        }
+            .into_error(StorageBackendError::from(std::io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "output location has no file name",
+            )))
+        })?;
+        let base = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        Ok(OutputLocation {
+            storage: StorageLocation::Local(base.to_path_buf()),
+            rel_path: PathBuf::from(rel_path),
+        })
     }
 }
 

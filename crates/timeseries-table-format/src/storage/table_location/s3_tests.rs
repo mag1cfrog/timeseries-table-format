@@ -372,3 +372,21 @@ async fn query_plan_keeps_its_own_store_until_it_is_dropped() -> TestResult {
     }
     Ok(())
 }
+
+#[cfg(feature = "cli")]
+#[tokio::test]
+async fn remote_export_rejects_directly_constructed_output_locations() -> TestResult {
+    let store = Arc::new(InMemory::new());
+    let output = storage::OutputLocation {
+        storage: object_table(&store).into(),
+        rel_path: "report.csv".into(),
+    };
+    assert!(output.open_export_sink().await.is_err());
+    assert!(
+        storage::open_output_sink(&output.storage, &output.rel_path)
+            .await
+            .is_err()
+    );
+    assert!(storage::OutputLocation::parse("s3://test-bucket/report.csv").is_err());
+    Ok(())
+}

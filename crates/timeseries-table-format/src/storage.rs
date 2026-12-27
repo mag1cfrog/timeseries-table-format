@@ -197,7 +197,12 @@ impl StorageLocation {
         match self {
             Self::Local(root) => Ok(root),
             #[cfg(feature = "s3")]
-            Self::S3(root) => Err(root.read_only()),
+            Self::S3(root) => Err(OtherIoSnafu { path: &root.uri }.into_error(
+                StorageBackendError::from(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "operation requires a local filesystem path",
+                )),
+            )),
         }
     }
 }
