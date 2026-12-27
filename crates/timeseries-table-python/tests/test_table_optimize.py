@@ -142,7 +142,10 @@ def test_optimize_sorted_writes_shared_files_and_reopens(tmp_path):
     assert reopened.version() == 3
     session = ttf.Session()
     session.register_tstable("series", str(root))
-    assert session.sql("SELECT * FROM series ORDER BY device_id, tick").to_pydict() == expected
+    assert (
+        session.sql("SELECT * FROM series ORDER BY device_id, tick").to_pydict()
+        == expected
+    )
 
     reopened.append(
         pa.table(
@@ -230,3 +233,145 @@ def test_optimize_preserves_failed_source_context(tmp_path):
 
     assert getattr(excinfo.value, "table_root") == str(root)
     assert table.version() == 2
+
+
+def test_sorted_budget_accumulates_small_appends_without_touching_history(tmp_path):
+    table = _create_entity_table(tmp_path)
+
+    def readings(days, keys):
+        return pa.table(
+            {
+                "tick": pa.array(
+                    [day * 10 for day in days for _ in keys], type=pa.uint64()
+                ),
+                "device_id": list(keys) * len(days),
+                "reading": [day + ord(key) for day in days for key in keys],
+            }
+        )
+
+    base = readings(range(250), "ABC")
+    table.append(base)
+    assert table.optimize_sorted().replacement_segments_written == 1
+    assert table.plan_optimize_sorted().source_files == []
+
+    expected = [base]
+    for day in range(250, 254):
+        fresh = readings([day], "AC")
+        table.append(fresh)
+        expected.append(fresh)
+        version = table.version()
+        before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+        plan = table.plan_optimize_sorted()
+        assert isinstance(plan, ttf.OptimizePlan)
+        assert plan.starting_version == version
+        assert len(set(plan.source_files)) == len(expected)
+        assert plan.pending_rows == 2 * (day - 249)
+        assert plan.rows_to_rewrite == 750 + plan.pending_rows
+        assert plan.estimated_rewrite_bytes == sum(
+            len(before[tmp_path / path]) for path in plan.source_files
+        )
+        assert plan.estimated_temporary_bytes > plan.estimated_rewrite_bytes
+        with pytest.raises(AttributeError):
+            setattr(plan, "pending_rows", 0)
+        result = table.optimize_sorted_with_budget(max_rewrite_amplification=95)
+        if day < 253:
+            assert isinstance(result, ttf.OptimizePlan)
+            assert result.source_files == plan.source_files
+            assert result.rows_to_rewrite == plan.rows_to_rewrite
+            assert table.version() == version
+            assert {
+                p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()
+            } == before
+            table = ttf.TimeSeriesTable.open(str(tmp_path))
+        else:
+            assert isinstance(result, ttf.OptimizeReport)
+            assert result.committed_version == version + 1
+            assert result.source_segments_replaced == len(expected)
+            assert result.rows_written == 758
+
+    session = ttf.Session()
+    session.register_tstable("series", str(tmp_path))
+    actual = session.sql("SELECT * FROM series ORDER BY tick, device_id")
+    assert actual.equals(pa.concat_tables(expected))
+    result = table.optimize_sorted_with_budget(max_rewrite_bytes=0)
+    assert isinstance(result, ttf.OptimizeReport) and result.no_op
+
+
+def test_sorted_preview_counts_a_masked_overlap_once(tmp_path):
+    table = _create_entity_table(tmp_path)
+    original = pa.table(
+        {
+            "tick": pa.array([0, 0, 10, 10], type=pa.uint64()),
+            "device_id": ["A", "B", "A", "B"],
+            "reading": [1, 2, 3, 4],
+        }
+    )
+    table.append(original)
+    table.optimize_sorted()
+    stale = ttf.TimeSeriesTable.open(str(tmp_path))
+    table.append(
+        original.slice(0, 1).set_column(2, "reading", pa.array([99])),
+        on_existing="keep_new",
+    )
+    plan = table.plan_optimize_sorted()
+    assert plan.rows_to_rewrite == 4
+    assert plan.pending_rows == 1
+    assert len(plan.source_files) == len(set(plan.source_files)) == 2
+    for kwargs in [
+        {"max_rewrite_bytes": plan.estimated_rewrite_bytes - 1},
+        {"max_temporary_bytes": plan.estimated_temporary_bytes - 1},
+    ]:
+        result = table.optimize_sorted_with_budget(**kwargs)
+        assert isinstance(result, ttf.OptimizePlan)
+        assert result.starting_version == table.version() == plan.starting_version
+    with pytest.raises(ttf.ConflictError):
+        stale.plan_optimize_sorted()
+    with pytest.raises(ttf.ConflictError):
+        stale.optimize_sorted_with_budget(max_rewrite_bytes=0)
+    report = table.optimize_sorted_with_budget(
+        max_rewrite_bytes=plan.estimated_rewrite_bytes,
+        max_temporary_bytes=plan.estimated_temporary_bytes,
+    )
+    assert isinstance(report, ttf.OptimizeReport)
+    assert report.rows_written == 4
+    assert report.source_segments_replaced == 2
+    session = ttf.Session()
+    session.register_tstable("series", str(tmp_path))
+    assert session.sql("SELECT reading FROM series ORDER BY tick, device_id")[
+        "reading"
+    ].to_pylist() == [99, 2, 3, 4]
+
+
+@pytest.mark.parametrize(
+    ("limit", "error"),
+    [(True, TypeError), (1.5, TypeError), (-1, ValueError), (2**64, ValueError)],
+)
+def test_sorted_limits_require_unsigned_integers(tmp_path, limit, error):
+    table = _create_entity_table(tmp_path)
+    with pytest.raises(error, match="max_rewrite_bytes"):
+        table.optimize_sorted_with_budget(max_rewrite_bytes=limit)
+    assert table.version() == 1
+
+
+def test_sorted_budget_includes_compaction_without_pending_entities(tmp_path):
+    table = _create_entity_table(tmp_path)
+    for tick in [0, 10]:
+        table.append(
+            pa.table(
+                {
+                    "tick": pa.array([tick], type=pa.uint64()),
+                    "device_id": ["A"],
+                    "reading": [tick],
+                }
+            )
+        )
+    result = table.optimize_sorted_with_budget(max_rewrite_bytes=0)
+    assert isinstance(result, ttf.OptimizePlan)
+    assert result.starting_version == table.version() == 3
+    assert result.rows_to_rewrite == 2 and result.pending_rows == 0
+    assert len(result.source_files) == 2
+    assert result.estimated_temporary_bytes == result.estimated_rewrite_bytes
+    report = table.optimize_sorted_with_budget(max_rewrite_amplification=1)
+    assert isinstance(report, ttf.OptimizeReport)
+    assert report.source_segments_replaced == report.rows_written == 2
+    assert report.replacement_segments_written == 1

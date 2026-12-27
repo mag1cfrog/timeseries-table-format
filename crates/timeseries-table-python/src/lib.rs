@@ -49,6 +49,7 @@ mod _native {
         ParquetCompression,
         datafusion::{TsTableProvider, default_session_config},
         table::{
+            OptimizeBudget, OptimizeOutcome, OptimizePlan as CoreOptimizePlan,
             OptimizeReport as CoreOptimizeReport, TimeSeriesTable as CoreTable,
             VacuumArtifact as CoreVacuumArtifact, VacuumArtifactReason as CoreVacuumArtifactReason,
             VacuumError as CoreVacuumError, VacuumMode as CoreVacuumMode,
@@ -1684,6 +1685,58 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         }
     }
 
+    /// Inputs and cost estimates for a sorted rewrite, including any
+    /// compaction or removal of masked rows in the same transaction.
+    #[pyclass(frozen, get_all)]
+    struct OptimizePlan {
+        /// Snapshot used for this preview.
+        starting_version: u64,
+        /// Selected table-relative Parquet paths.
+        source_files: Vec<String>,
+        /// Visible rows across all selected files.
+        rows_to_rewrite: u64,
+        /// Visible rows in mixed files and singles entering the sorted layout.
+        pending_rows: u64,
+        /// Combined source Parquet sizes.
+        estimated_rewrite_bytes: u64,
+        /// Estimated extra space for replacements and sorting spills.
+        estimated_temporary_bytes: u64,
+    }
+
+    impl From<CoreOptimizePlan> for OptimizePlan {
+        fn from(plan: CoreOptimizePlan) -> Self {
+            Self {
+                starting_version: plan.starting_version,
+                source_files: plan.source_files,
+                rows_to_rewrite: plan.rows_to_rewrite,
+                pending_rows: plan.pending_rows,
+                estimated_rewrite_bytes: plan.estimated_rewrite_bytes,
+                estimated_temporary_bytes: plan.estimated_temporary_bytes,
+            }
+        }
+    }
+
+    #[derive(IntoPyObject)]
+    enum PythonOptimizeOutcome {
+        Completed(OptimizeReport),
+        Deferred(OptimizePlan),
+    }
+
+    fn optimize_limit(name: &str, value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
+        value
+            .map(|value| {
+                if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+                    return Err(PyTypeError::new_err(format!(
+                        "{name} must be an integer, excluding bool"
+                    )));
+                }
+                value.extract::<u64>().map_err(|_| {
+                    PyValueError::new_err(format!("{name} must be in 0..=18446744073709551615"))
+                })
+            })
+            .transpose()
+    }
+
     /// Result of one entity-layout optimization operation.
     #[pyclass(frozen, get_all)]
     struct OptimizeReport {
@@ -2651,6 +2704,62 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             self.optimize_layout(py, true)
         }
 
+        /// Preview sorted inputs and estimated disk use without staging or committing.
+        /// The plan describes the current snapshot and does not reserve disk space.
+        fn plan_optimize_sorted(&self, py: Python<'_>) -> PyResult<OptimizePlan> {
+            let rt = tokio_runner::global_runtime()?;
+            let table = &self.inner;
+            let root = &self.table_root;
+            let entities = &table.index_spec().entity_columns;
+            let plan = tokio_runner::run_blocking_map_err(
+                py,
+                rt.as_ref(),
+                table.plan_optimize_sorted(),
+                |py, err| table_error_to_py_with_root(py, root, entities, err),
+            )?;
+            Ok(plan.into())
+        }
+
+        /// Replan and optimize only if all supplied limits fit.
+        ///
+        /// Limits are inclusive nonnegative integers. Omit a limit to leave it unrestricted.
+        /// The byte limits apply to estimates. The amplification limit compares all selected
+        /// rows with pending rows and is skipped when there are no pending rows.
+        /// Returns an OptimizePlan when deferred without staging, or an OptimizeReport
+        /// for a completed rewrite or no-op.
+        #[pyo3(signature = (*, max_rewrite_bytes=None, max_temporary_bytes=None, max_rewrite_amplification=None))]
+        fn optimize_sorted_with_budget(
+            &mut self,
+            py: Python<'_>,
+            max_rewrite_bytes: Option<&Bound<'_, PyAny>>,
+            max_temporary_bytes: Option<&Bound<'_, PyAny>>,
+            max_rewrite_amplification: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<PythonOptimizeOutcome> {
+            let budget = OptimizeBudget {
+                max_rewrite_bytes: optimize_limit("max_rewrite_bytes", max_rewrite_bytes)?,
+                max_temporary_bytes: optimize_limit("max_temporary_bytes", max_temporary_bytes)?,
+                max_rewrite_amplification: optimize_limit(
+                    "max_rewrite_amplification",
+                    max_rewrite_amplification,
+                )?,
+            };
+            let rt = tokio_runner::global_runtime()?;
+            let root = &self.table_root;
+            let entities = self.inner.index_spec().entity_columns.clone();
+            let outcome = tokio_runner::run_blocking_map_err(
+                py,
+                rt.as_ref(),
+                self.inner.optimize_sorted_with_budget(budget),
+                |py, err| table_error_to_py_with_root(py, root, &entities, err),
+            )?;
+            Ok(match outcome {
+                OptimizeOutcome::Completed(report) => {
+                    PythonOptimizeOutcome::Completed(report.into())
+                }
+                OptimizeOutcome::Deferred(plan) => PythonOptimizeOutcome::Deferred(plan.into()),
+            })
+        }
+
         /// Inspect or delete expired files unreachable from retained table history.
         ///
         /// Vacuum protects the latest snapshot and any snapshot whose successor was prepared
@@ -3392,6 +3501,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         m.add_class::<CommitHistoryEntry>()?;
         m.add_class::<UpdateRowsReport>()?;
         m.add_class::<CompactReport>()?;
+        m.add_class::<OptimizePlan>()?;
         m.add_class::<OptimizeReport>()?;
         m.add_class::<VacuumArtifact>()?;
         m.add_class::<VacuumReport>()?;

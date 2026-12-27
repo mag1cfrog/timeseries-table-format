@@ -265,7 +265,8 @@ By default, optimization writes index-sorted replacements for mixed files by ent
 those rows with existing small files for the same entity. It also compacts other eligible
 single-entity files. Optimize targets 1 GiB per file and publishes all replacements in one
 commit. `candidate_source_segments` counts mixed or masked files.
-`source_segments_replaced` also counts any existing single-entity files merged in the operation.
+`source_segments_replaced` also counts any existing single-entity and sorted files merged
+in the operation.
 Optimization preserves logical rows, schema, and per-entity coverage. Masked files are
 rewritten with only their visible rows. Physical row order may change. Earlier snapshots can
 read their original files until [vacuum expires those snapshots](#vacuum-files-outside-the-retention-window).
@@ -283,6 +284,60 @@ entity range contains a key being rewritten, even when the new row has a later i
     options:
       members: true
       show_source: false
+
+## Preview and limit sorted rewrites
+
+A daily append can overlap most entity keys even if every timestamp is new.
+Use `table.plan_optimize_sorted()` to see the cost before writing files. To
+enforce limits, call `table.optimize_sorted_with_budget()` directly. It makes
+its own plan, so you can skip the separate preview.
+
+```python
+import timeseries_table_format as ttf
+
+plan = table.plan_optimize_sorted()
+print(plan.source_files, plan.rows_to_rewrite, plan.estimated_temporary_bytes)
+
+result = table.optimize_sorted_with_budget(
+    max_rewrite_bytes=512 * 1024**2,
+    max_temporary_bytes=4 * 1024**3,
+    max_rewrite_amplification=10,
+)
+if isinstance(result, ttf.OptimizePlan):
+    print("Deferred", result.rows_to_rewrite, "rows")
+else:
+    print("Completed", result.rows_written, "rows")
+```
+
+An `OptimizePlan` describes the snapshot at `starting_version`. Its `source_files`
+list contains table-relative Parquet paths, including overlapping sorted files,
+compaction inputs and masked files. Each file counts once. Planning reads metadata
+and mixed-file coverage. It may scan the index of a mixed file if statistics are missing.
+A concurrent commit can make a handle stale. Reopen the table after a conflict.
+
+All limits are optional, inclusive, nonnegative integers. If any limit is exceeded,
+the call returns the plan without staging files or committing. A completed rewrite
+or a no-op returns an `OptimizeReport`. Existing `optimize()` and `optimize_sorted()`
+calls remain unrestricted.
+
+| Limit | How the planner checks it |
+|---|---|
+| `max_rewrite_bytes` | `estimated_rewrite_bytes` sums the selected Parquet file sizes to estimate replacement bytes. |
+| `max_temporary_bytes` | `estimated_temporary_bytes` includes the replacements plus twice the uncompressed row-group sizes of files being packed, allowing for two generations of sorting spills. |
+| `max_rewrite_amplification` | `rows_to_rewrite` counts all selected visible rows. With a limit of 10, the planner waits until `pending_rows` account for at least a tenth of that total. |
+
+Pending rows come from mixed files and small single-entity files entering the sorted
+layout, including masked singles selected for repacking. They exclude prior sorted
+outputs pulled in by the new keys. The ratio check skips maintenance with no pending
+rows, such as compaction alone. Retry after more appends to let small batches accumulate.
+
+Leave disk headroom. In-memory sorts can avoid spills, while dictionary expansion,
+Arrow buffers and changes in compression can increase disk use. The estimates exclude
+sidecars, the log and space already occupied by retained files.
+
+Rust callers use `plan_optimize_sorted().await?` and
+`optimize_sorted_with_budget(OptimizeBudget { max_rewrite_amplification: Some(10), ..Default::default() }).await?`.
+Match `OptimizeOutcome::Deferred(plan)` or `OptimizeOutcome::Completed(report)`.
 
 ## Vacuum files outside the retention window
 
