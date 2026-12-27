@@ -323,7 +323,7 @@ calls remain unrestricted.
 | Limit | How the planner checks it |
 |---|---|
 | `max_rewrite_bytes` | `estimated_rewrite_bytes` sums the selected Parquet file sizes to estimate replacement bytes. |
-| `max_temporary_bytes` | `estimated_temporary_bytes` includes the replacements plus twice the uncompressed row-group sizes of files being packed, allowing for two generations of sorting spills. |
+| `max_temporary_bytes` | `estimated_temporary_bytes` includes the replacements plus space for two generations of sorting spills for files being packed. |
 | `max_rewrite_amplification` | `rows_to_rewrite` counts all selected visible rows. With a limit of 10, the planner waits until `pending_rows` account for at least a tenth of that total. |
 
 Pending rows come from mixed files and small single-entity files entering the sorted
@@ -331,8 +331,10 @@ layout, including masked singles selected for repacking. They exclude prior sort
 outputs pulled in by the new keys. The ratio check skips maintenance with no pending
 rows, such as compaction alone. Retry after more appends to let small batches accumulate.
 
-Leave disk headroom. In-memory sorts can avoid spills, while dictionary expansion,
-Arrow buffers and changes in compression can increase disk use. The estimates exclude
+For each row group the planner takes the larger of the uncompressed Parquet size
+and an estimate of decoded Arrow data from the table schema and available byte-array
+statistics. Leave disk headroom. In-memory sorts can avoid spills, while nested
+data, missing statistics, IPC overhead and changes in compression can increase disk use. The estimates exclude
 sidecars, the log and space already occupied by retained files.
 
 Rust callers use `plan_optimize_sorted().await?` and

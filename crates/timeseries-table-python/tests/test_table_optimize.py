@@ -375,3 +375,21 @@ def test_sorted_budget_includes_compaction_without_pending_entities(tmp_path):
     assert isinstance(report, ttf.OptimizeReport)
     assert report.source_segments_replaced == report.rows_written == 2
     assert report.replacement_segments_written == 1
+
+
+def test_sorted_spill_estimate_accounts_for_dictionary_expansion(tmp_path):
+    table = _create_entity_table(tmp_path)
+    rows = 4096
+    keys = ["A" * 256, "B" * 256]
+    table.append(
+        pa.table(
+            {
+                "tick": pa.array(range(0, rows * 10, 10), type=pa.uint64()),
+                "device_id": keys * (rows // 2),
+            }
+        )
+    )
+    plan = table.plan_optimize_sorted()
+    # Each IPC row has a tick, a string offset and 256 bytes of decoded text.
+    spill = plan.estimated_temporary_bytes - plan.estimated_rewrite_bytes
+    assert spill >= 2 * rows * (8 + 4 + 256)

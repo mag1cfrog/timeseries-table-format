@@ -3,6 +3,7 @@
 use super::{OptimizeError, OptimizeReport, RewritePlan, TimeSeriesTable, add};
 use crate::{
     formats::parquet::{EntityRewriteError, rewrite_spill_estimate},
+    metadata::schema_compat::{SchemaCompatibilityError, require_table_schema},
     storage,
 };
 use std::path::Path;
@@ -112,8 +113,15 @@ impl RewritePlan<'_> {
             ) {
                 add("pending_rows", &mut plan.pending_rows, source.row_count)?;
             }
+            let schema = require_table_schema(&table.state.table_meta)?
+                .to_arrow_schema()
+                .map_err(
+                    |source| SchemaCompatibilityError::RegisteredSchemaConversion {
+                        source: Box::new(source),
+                    },
+                )?;
             for source in entities.sources().collect::<Vec<_>>() {
-                let spill = rewrite_spill_estimate(table.location(), &source.path).await?;
+                let spill = rewrite_spill_estimate(table.location(), &source.path, &schema).await?;
                 add(
                     "estimated_temporary_bytes",
                     &mut plan.estimated_temporary_bytes,

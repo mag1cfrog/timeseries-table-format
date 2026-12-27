@@ -322,23 +322,47 @@ async fn rewrite_metadata(
 
 /// A partition can coexist with its children or with the runs produced while
 /// sorting it. Allow two copies even when the input may fit in the row cache.
-/// Parquet's uncompressed sizes still reflect encodings such as dictionaries.
 pub(crate) async fn rewrite_spill_estimate(
     location: &TableLocation,
     path: &str,
+    schema: &arrow::datatypes::Schema,
 ) -> Result<u64, EntityRewriteError> {
+    use arrow::datatypes::DataType;
+
+    // Parquet's uncompressed size still includes dictionary encoding. Account
+    // for the Arrow buffers written to IPC, including fields added since the
+    // source was written. Nested payloads rely on the footer size estimate.
+    let overflow = || invalid_input(format!("spill size overflow in {path}"));
+    let width = schema.fields().iter().try_fold(0_u64, |total, field| {
+        let bytes = match field.data_type() {
+            DataType::Boolean => 1,
+            DataType::Utf8 | DataType::Binary | DataType::List(_) | DataType::Map(_, _) => 4,
+            DataType::LargeUtf8 => 8,
+            DataType::FixedSizeBinary(size) => u64::try_from(*size).map_err(|_| overflow())?,
+            other => other.primitive_width().unwrap_or(0) as u64,
+        };
+        total.checked_add(bytes).ok_or_else(overflow)
+    })?;
     let metadata = rewrite_metadata(location, path).await?;
     let mut bytes = 0_u64;
     for group in metadata.metadata().row_groups() {
-        let size = u64::try_from(group.total_byte_size())
+        let encoded = u64::try_from(group.total_byte_size())
             .map_err(|_| invalid_input(format!("negative row group size in {path}")))?;
+        let rows = u64::try_from(group.num_rows())
+            .map_err(|_| invalid_input(format!("negative row count in {path}")))?;
+        let mut decoded = rows.checked_mul(width).ok_or_else(overflow)?;
+        for column in group.columns() {
+            if let Some(size) = column.unencoded_byte_array_data_bytes() {
+                let size = u64::try_from(size)
+                    .map_err(|_| invalid_input(format!("negative byte array size in {path}")))?;
+                decoded = decoded.checked_add(size).ok_or_else(overflow)?;
+            }
+        }
         bytes = bytes
-            .checked_add(size)
-            .ok_or_else(|| invalid_input(format!("row group size overflow in {path}")))?;
+            .checked_add(encoded.max(decoded))
+            .ok_or_else(overflow)?;
     }
-    bytes
-        .checked_mul(2)
-        .ok_or_else(|| invalid_input(format!("spill size overflow in {path}")))
+    bytes.checked_mul(2).ok_or_else(overflow)
 }
 
 async fn visible_rewrite_batches(
