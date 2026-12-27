@@ -14,7 +14,7 @@ use object_store::{
     memory::InMemory, path::Path as Key,
 };
 
-use super::{TestResult, TimeSeriesTable, make_basic_table_meta, object_table};
+use super::{TestResult, TimeSeriesTable, make_basic_table_meta, object_table, sample_batch};
 use crate::table::{
     TableError, VacuumArtifactDisposition, VacuumArtifactReason, VacuumError, VacuumMode,
 };
@@ -201,18 +201,6 @@ impl ObjectStore for FaultStore {
     }
 }
 
-fn single_row() -> arrow::error::Result<arrow::record_batch::RecordBatch> {
-    use arrow::array::{Float64Array, StringArray, TimestampMillisecondArray};
-    arrow::record_batch::RecordBatch::try_from_iter([
-        (
-            "ts",
-            Arc::new(TimestampMillisecondArray::from(vec![1_000])) as arrow::array::ArrayRef,
-        ),
-        ("symbol", Arc::new(StringArray::from(vec!["A"]))),
-        ("price", Arc::new(Float64Array::from(vec![1.5]))),
-    ])
-}
-
 #[tokio::test]
 async fn lost_reply_preserves_the_committed_row_even_when_resolution_fails() -> TestResult {
     use super::{collect_scan_rows, utc_datetime};
@@ -220,7 +208,7 @@ async fn lost_reply_preserves_the_committed_row_even_when_resolution_fails() -> 
 
     for fault in [Fault::LoseReply, Fault::LoseReplyAndRead] {
         let (store, mut table) = fixture(fault, 0).await?;
-        let result = table.append(single_row()?).await;
+        let result = table.append(sample_batch(vec![1_000], vec![1.5])?).await;
         assert!(store.lost_reply.load(Ordering::Acquire));
         if matches!(fault, Fault::LoseReply) {
             assert_eq!(result?.committed_version, 2);
@@ -251,7 +239,10 @@ async fn vacuum_invalidates_an_inflight_append_without_advancing_the_version() -
     use crate::{table::AppendError, transaction_log::CommitError};
 
     let (store, mut table) = fixture(Fault::VacuumBeforePublish, 0).await?;
-    let error = table.append(single_row()?).await.expect_err("stale writer");
+    let error = table
+        .append(sample_batch(vec![1_000], vec![1.5])?)
+        .await
+        .expect_err("stale writer");
     assert!(error.to_string().contains("vacuum"));
     let TableError::Append { source } = error else {
         panic!("expected an append conflict, got {error}");

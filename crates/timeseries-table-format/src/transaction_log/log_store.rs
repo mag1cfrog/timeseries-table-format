@@ -464,6 +464,27 @@ impl TransactionLogStore {
     ///
     /// `preserve_referenced_paths` runs before post-outcome tracing when the
     /// commit succeeds or becomes ambiguous.
+    pub(crate) async fn publish_commit(
+        &self,
+        expected: u64,
+        operation: &str,
+        actions: Vec<LogAction>,
+        commit_metadata: BTreeMap<String, String>,
+        preserve_referenced_paths: impl FnOnce(),
+    ) -> Result<u64, CommitError> {
+        self.publish_commit_with_shared_coverage(
+            expected,
+            operation,
+            actions,
+            commit_metadata,
+            &[],
+            preserve_referenced_paths,
+        )
+        .await
+    }
+
+    /// One-for-one rewrites can keep their source's immutable coverage.
+    /// Only pass live sources whose coverage the rewrite already verified.
     #[tracing::instrument(
         name = "transaction.commit",
         level = "debug",
@@ -479,18 +500,22 @@ impl TransactionLogStore {
             outcome = tracing::field::Empty
         )
     )]
-    pub(crate) async fn publish_commit<F>(
+    pub(crate) async fn publish_commit_with_shared_coverage<F>(
         &self,
         expected: u64,
         operation: &str,
         actions: Vec<LogAction>,
         commit_metadata: BTreeMap<String, String>,
+        shared_sources: &[&SegmentMeta],
         preserve_referenced_paths: F,
     ) -> Result<u64, CommitError>
     where
         F: FnOnce(),
     {
         let span = tracing::Span::current();
+
+        debug_assert!(shared_sources.iter().all(|segment|
+            segment.deletion_vector.is_some() && segment.coverage_path.is_some()));
 
         // Reject invalid input and stale handles before creating lock artifacts.
         self.check_current_version(expected).await?;
@@ -543,7 +568,13 @@ impl TransactionLogStore {
         #[cfg(feature = "s3")]
         if let Some(store) = self.location.storage().conditional_store() {
             return self
-                .publish_conditional(store, &commit, json, preserve_referenced_paths)
+                .publish_conditional(
+                    store,
+                    &commit,
+                    json,
+                    shared_sources,
+                    preserve_referenced_paths,
+                )
                 .await;
         }
 
@@ -557,6 +588,7 @@ impl TransactionLogStore {
         store: &storage::S3Location,
         commit: &Commit,
         json: Vec<u8>,
+        shared_sources: &[&SegmentMeta],
         preserve_referenced_paths: impl FnOnce(),
     ) -> Result<u64, CommitError> {
         let span = tracing::Span::current();
@@ -577,6 +609,11 @@ impl TransactionLogStore {
                 _ => None,
             })
             .collect();
+        let shared_coverage: std::collections::HashSet<_> = shared_sources
+            .iter()
+            .filter(|source| removed.contains(source.path.as_str()))
+            .filter_map(|source| source.coverage_path.as_deref())
+            .collect();
         let mut paths = std::collections::BTreeSet::new();
         for action in &commit.actions {
             match action {
@@ -591,7 +628,13 @@ impl TransactionLogStore {
                     } else {
                         paths.insert(segment.path.as_str());
                     }
-                    paths.extend(segment.coverage_path.as_deref());
+                    // A masked rewrite verified this exact live sidecar against
+                    // the output. Every other sidecar must be staged by this writer.
+                    if let Some(coverage) = segment.coverage_path.as_deref()
+                        && !shared_coverage.contains(coverage)
+                    {
+                        paths.insert(coverage);
+                    }
                     paths.extend(segment.deletion_vector.as_ref().map(|v| v.path.as_str()));
                 }
                 LogAction::UpdateTableCoverage { coverage_path, .. } => {

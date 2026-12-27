@@ -195,6 +195,111 @@ async fn s3_native_checkpoint_replay_rewrite_and_vacuum() -> TestResult {
     Ok(())
 }
 
+fn sample_batch(
+    times: Vec<i64>,
+    prices: Vec<f64>,
+) -> arrow::error::Result<arrow::array::RecordBatch> {
+    use arrow::array::{
+        ArrayRef, Float64Array, RecordBatch, StringArray, TimestampMillisecondArray,
+    };
+    RecordBatch::try_from_iter([
+        (
+            "ts",
+            Arc::new(TimestampMillisecondArray::from(times)) as ArrayRef,
+        ),
+        (
+            "symbol",
+            Arc::new(StringArray::from(vec!["A"; prices.len()])),
+        ),
+        ("price", Arc::new(Float64Array::from(prices))),
+    ])
+}
+
+#[tokio::test]
+async fn optimize_keeps_live_coverage_after_a_partial_keep_new() -> TestResult {
+    use crate::{table::VacuumMode, transaction_log::TableKind};
+
+    let store = Arc::new(InMemory::new());
+    let mut meta = make_basic_table_meta();
+    let TableKind::TimeSeries(index) = &mut meta.kind else {
+        panic!("expected a time series");
+    };
+    index.entity_columns.clear();
+    let mut table = TimeSeriesTable::create(object_table(&store), meta).await?;
+    table
+        .append(sample_batch(vec![0, 60_000], vec![1., 2.])?)
+        .await?;
+    table
+        .append_keep_new(sample_batch(vec![0], vec![3.])?)
+        .await?;
+    let coverage = table
+        .state()
+        .segments
+        .values()
+        .find(|s| s.deletion_vector.is_some())
+        .and_then(|s| s.coverage_path.clone())
+        .ok_or("missing masked coverage")?;
+    let original = store.head(&Key::from(coverage.as_str())).await?;
+    assert_eq!(table.optimize().await?.committed_version, 4);
+    table.vacuum(chrono::Utc::now(), VacuumMode::Apply).await?;
+
+    let fresh = TimeSeriesTable::open(object_table(&store)).await?;
+    assert!(
+        fresh
+            .state()
+            .segments
+            .values()
+            .any(|s| s.coverage_path.as_ref() == Some(&coverage) && s.deletion_vector.is_none())
+    );
+    assert_eq!(store.head(&original.location).await?.e_tag, original.e_tag);
+    let start = utc_datetime(1970, 1, 1, 0, 0, 0);
+    let end = utc_datetime(1970, 1, 1, 0, 2, 0);
+    let mut rows = collect_scan_rows(&fresh, start, end).await?;
+    rows.sort_by_key(|r| r.0);
+    assert_eq!(rows, [(0, "A".into(), 3.), (60_000, "A".into(), 2.)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unpublished_remote_sidecar_cannot_replace_a_missing_staged_output() -> TestResult {
+    use crate::transaction_log::{CommitError, LogAction, TransactionLogStore};
+    let store = Arc::new(InMemory::new());
+    let location = object_table(&store);
+    let mut table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
+    table.append(sample_batch(vec![1_000], vec![1.5])?).await?;
+    let mut segment = table
+        .state()
+        .segments
+        .values()
+        .next()
+        .ok_or("segment")?
+        .clone();
+    let original = store
+        .get(&Key::from(segment.path.as_str()))
+        .await?
+        .bytes()
+        .await?;
+    let orphan = "_coverage/segments/orphan.roar";
+    store.put(&Key::from(orphan), "unpublished".into()).await?;
+    segment.coverage_path = Some(orphan.to_owned());
+    segment.path = format!("data/_managed/append/{}.parquet", uuid::Uuid::new_v4());
+    let staged = location.storage().staging_root()?.join(&segment.path);
+    std::fs::create_dir_all(staged.parent().ok_or("staging directory")?)?;
+    std::fs::write(staged, original)?;
+    let log = TransactionLogStore::new(location);
+    let err = log
+        .commit_with_expected_version(2, vec![LogAction::AddSegment(segment)])
+        .await
+        .expect_err("missing local sidecar");
+    assert!(matches!(err, CommitError::Storage { .. }));
+    assert!(err.to_string().contains(orphan));
+    assert_eq!(
+        TimeSeriesTable::open(object_table(&store)).await?.state(),
+        table.state()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn s3_fails_closed_on_invalid_current_or_missing_ancestry() -> TestResult {
     let store = Arc::new(InMemory::new());
