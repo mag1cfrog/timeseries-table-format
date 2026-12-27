@@ -30,6 +30,7 @@ enum Fault {
     LoseReply,
     LoseReplyAndRead,
     VacuumBeforePublish,
+    RecoveryWarnings,
 }
 
 #[derive(Debug)]
@@ -43,6 +44,17 @@ struct FaultStore {
 }
 
 impl FaultStore {
+    fn new(fault: Fault) -> Self {
+        Self {
+            inner: InMemory::new(),
+            fault,
+            lost_reply: AtomicBool::new(false),
+            batches: Arc::default(),
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        }
+    }
+
     fn batch_sizes(&self) -> Vec<usize> {
         self.batches
             .lock()
@@ -59,14 +71,7 @@ async fn fixture(
     fault: Fault,
     count: usize,
 ) -> std::result::Result<(Arc<FaultStore>, TimeSeriesTable), Box<dyn std::error::Error>> {
-    let store = Arc::new(FaultStore {
-        inner: InMemory::new(),
-        fault,
-        lost_reply: AtomicBool::new(false),
-        batches: Arc::default(),
-        active: AtomicUsize::new(0),
-        peak: AtomicUsize::new(0),
-    });
+    let store = Arc::new(FaultStore::new(fault));
     let table = TimeSeriesTable::create(object_table(&store), make_basic_table_meta()).await?;
     for i in 0..count {
         store.inner.put(&sidecar(i), "old".into()).await?;
@@ -90,6 +95,11 @@ impl std::fmt::Display for FaultStore {
 #[async_trait::async_trait]
 impl ObjectStore for FaultStore {
     async fn get_opts(&self, path: &Key, opts: GetOptions) -> Result<GetResult> {
+        if matches!(self.fault, Fault::RecoveryWarnings)
+            && path.as_ref().starts_with("_coverage/table/")
+        {
+            return Err(injected());
+        }
         if matches!(self.fault, Fault::LoseReplyAndRead)
             && self.lost_reply.load(Ordering::Acquire)
             && path.as_ref() == "_timeseries_log/CURRENT"
@@ -153,6 +163,11 @@ impl ObjectStore for FaultStore {
     }
 
     async fn put_opts(&self, path: &Key, data: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        if matches!(self.fault, Fault::RecoveryWarnings)
+            && path.as_ref() == "_timeseries_log/0000000003.published"
+        {
+            return Err(injected());
+        }
         if path.as_ref() == "_timeseries_log/CURRENT"
             && matches!(opts.mode, object_store::PutMode::Update(_))
         {
@@ -199,6 +214,56 @@ impl ObjectStore for FaultStore {
     async fn copy_opts(&self, from: &Key, to: &Key, opts: CopyOptions) -> Result<()> {
         self.inner.copy_opts(from, to, opts).await
     }
+}
+
+#[tokio::test]
+async fn recovery_warnings_do_not_log_object_store_responses() -> TestResult {
+    use crate::{
+        table::test_util::{TraceCapture, assert_capture_excludes},
+        transaction_log::TableKind,
+    };
+
+    for mode in ["global", "entity"] {
+        let store = Arc::new(FaultStore::new(Fault::RecoveryWarnings));
+        let mut meta = make_basic_table_meta();
+        if mode == "global"
+            && let TableKind::TimeSeries(index) = &mut meta.kind
+        {
+            index.entity_columns.clear();
+        }
+        let mut table = TimeSeriesTable::create(object_table(&store), meta).await?;
+        table.append(sample_batch(vec![0], vec![1.0])?).await?;
+        let capture = TraceCapture::default();
+        let result = capture
+            .run(table.append(sample_batch(vec![60_000], vec![2.0])?))
+            .await?;
+        assert_eq!(result.committed_version, 3);
+        assert_eq!(
+            TimeSeriesTable::open(object_table(&store)).await?.state(),
+            table.state()
+        );
+        assert_capture_excludes(&capture, &["injected failure"]);
+        let warnings: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .collect();
+        assert!(warnings.iter().any(|event| {
+            event.name == "coverage.recover"
+                && event
+                    .fields
+                    .get("coverage_mode")
+                    .is_some_and(|value| value == mode)
+        }));
+        assert!(warnings.iter().any(|event| {
+            event.name == "transaction.publication_time_write_failed"
+                && event
+                    .fields
+                    .get("version")
+                    .is_some_and(|value| value == "3")
+        }));
+    }
+    Ok(())
 }
 
 #[tokio::test]

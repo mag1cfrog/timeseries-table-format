@@ -41,6 +41,16 @@ pub fn validate_commit_metadata_size(
     Ok(())
 }
 
+// CURRENT is durable. A later writer or vacuum can record the observation.
+// Log only the version because a service error can include the response body.
+fn warn_publication_time_failure(version: u64) {
+    tracing::warn!(
+        name: "transaction.publication_time_write_failed",
+        version,
+        "Could not record commit publication time"
+    );
+}
+
 fn is_unknown_action(action: &serde_json::Value) -> bool {
     let name = match action {
         serde_json::Value::Object(fields) if fields.len() == 1 => fields.keys().next(),
@@ -652,9 +662,12 @@ impl TransactionLogStore {
             storage::Publication::Committed => {
                 preserve_referenced_paths();
                 if version > 1
-                    && let Err(error) = self.record_remote_observation(store, version).await
+                    && self
+                        .record_remote_observation(store, version)
+                        .await
+                        .is_err()
                 {
-                    tracing::warn!(version, %error, "Could not record commit publication time");
+                    warn_publication_time_failure(version);
                 }
                 span.record("committed_version", version);
                 span.record("outcome", "succeeded");
@@ -847,12 +860,7 @@ impl TransactionLogStore {
                 .await
                 .is_err()
         {
-            // CURRENT is durable. A later writer or vacuum can record the observation.
-            tracing::warn!(
-                name: "transaction.publication_time_write_failed",
-                version,
-                "Could not record commit publication time"
-            );
+            warn_publication_time_failure(version);
         }
         span.record("committed_version", version);
         span.record("outcome", "succeeded");

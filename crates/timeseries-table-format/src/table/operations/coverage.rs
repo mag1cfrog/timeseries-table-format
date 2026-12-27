@@ -222,6 +222,16 @@ impl TimeSeriesTable {
             .context(CoverageQuerySnafu)
     }
 
+    // S3 errors may contain untrusted response bodies. The event already
+    // identifies the managed path and snapshot version.
+    fn coverage_warning_detail(&self, error: &CoverageSidecarError) -> String {
+        match self.location().storage() {
+            crate::storage::StorageLocation::Local(_) => error.to_string(),
+            #[cfg(feature = "s3")]
+            crate::storage::StorageLocation::S3(_) => "S3 coverage snapshot unavailable".into(),
+        }
+    }
+
     /// Load table coverage for read paths (no writes).
     ///
     /// - If snapshot pointer is absent:
@@ -253,7 +263,7 @@ impl TimeSeriesTable {
                             coverage_mode = "global",
                             snapshot_version = ptr.version,
                             coverage_path = %ptr.coverage_path,
-                            error = %snapshot_err,
+                            error = %self.coverage_warning_detail(&snapshot_err),
                             recovery_source = "segment_sidecars",
                             "Failed to read table coverage snapshot; attempting read-only recovery from segment sidecars"
                         );
@@ -300,7 +310,7 @@ impl TimeSeriesTable {
                             coverage_mode = "entity",
                             snapshot_version = ptr.version,
                             coverage_path = %ptr.coverage_path,
-                            error = %snapshot_err,
+                            error = %self.coverage_warning_detail(&snapshot_err),
                             recovery_source = "segment_sidecars",
                             "Failed to read entity coverage snapshot; attempting read-only recovery from segment sidecars"
                         );
