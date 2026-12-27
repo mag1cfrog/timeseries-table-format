@@ -35,7 +35,8 @@ requires the feature and `1s` uses the baseline format.
 A schema that contains Arrow `large_string` (`LargeUtf8`) requires the `large_utf8`
 reader feature, including when the field is nested. The commit that first records
 the field declares the feature. Tables that use only ordinary `string` fields
-keep their existing requirements.
+keep their existing requirements. Rust code that matches every variant of
+`LogicalDataType` needs an arm for `LogicalDataType::LargeUtf8`.
 
 ## Read and write checks
 

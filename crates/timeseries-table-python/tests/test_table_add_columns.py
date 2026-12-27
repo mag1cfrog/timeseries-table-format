@@ -49,6 +49,24 @@ def _files(root):
     }
 
 
+def test_add_nested_large_string_declares_reader_feature_in_same_commit(tmp_path):
+    table = _create(tmp_path)
+    tags = pa.field("tags", pa.list_(pa.large_string()))
+    assert table.add_columns(pa.schema([tags])) == 3
+    commit = json.loads((tmp_path / "_timeseries_log/0000000003.json").read_text())
+    assert commit["actions"][0]["UpdateTableMeta"]["required_reader_features"] == [
+        "large_utf8",
+        "schema_add_columns",
+    ]
+    table = ttf.TimeSeriesTable.open(str(tmp_path))
+    table.append(_batch(1, schema=pa.schema([*BASE_SCHEMA, tags]), tags=[["x"], []]))
+    session = ttf.Session()
+    session.register_tstable("t", str(tmp_path))
+    result = session.sql("SELECT tags FROM t ORDER BY idx, exchange")
+    assert result["tags"].type == tags.type
+    assert result["tags"].to_pylist() == [None, None, ["x"], []]
+
+
 def test_add_columns_query_append_optimize_and_reopen(tmp_path):
     root = tmp_path / "table"
     table = _create(root)
