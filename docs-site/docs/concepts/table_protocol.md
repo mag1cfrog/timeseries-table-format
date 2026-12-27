@@ -32,6 +32,11 @@ nanoseconds adds `subsecond_time_granularity` to the reader list at creation, ev
 has yet to be supplied. The unit stored in the log determines the requirement, so `1000ms`
 requires the feature and `1s` uses the baseline format.
 
+A schema that contains Arrow `large_string` (`LargeUtf8`) requires the `large_utf8`
+reader feature, including when the field is nested. The commit that first records
+the field declares the feature. Tables that use only ordinary `string` fields
+keep their existing requirements.
+
 ## Read and write checks
 
 A read is allowed when the table uses protocol 7 and every required reader feature is supported.

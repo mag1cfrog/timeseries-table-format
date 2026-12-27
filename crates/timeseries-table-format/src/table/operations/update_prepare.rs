@@ -482,6 +482,9 @@ pub(super) fn key_at(batch: &RecordBatch, key_count: usize, row: usize) -> Resul
         } else {
             Some(match field.data_type() {
                 DataType::Utf8 => KeyValue::Utf8(array.as_string::<i32>().value(row).to_owned()),
+                DataType::LargeUtf8 => {
+                    KeyValue::Utf8(array.as_string::<i64>().value(row).to_owned())
+                }
                 DataType::Int32 => KeyValue::Int32(array.as_primitive::<Int32Type>().value(row)),
                 DataType::Int64 => KeyValue::Int64(array.as_primitive::<Int64Type>().value(row)),
                 DataType::UInt64 => KeyValue::UInt64(array.as_primitive::<UInt64Type>().value(row)),

@@ -941,7 +941,7 @@ impl TimeSeriesTable {
             None if expected_version == 1 => {
                 let mut updated_meta = self.state.table_meta.clone();
                 updated_meta.logical_schema = Some(segment_schema.clone());
-                updated_meta.enable_metadata_feature();
+                updated_meta.enable_schema_features();
                 Some(updated_meta)
             }
             None => {

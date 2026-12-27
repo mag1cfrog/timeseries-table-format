@@ -153,11 +153,11 @@ impl TableMeta {
     }
 
     /// Variant that lets you explicitly pass a logical schema up front.
-    /// Schema annotations enable the metadata-preservation reader and writer feature.
+    /// Declares features for schema annotations and large UTF-8 strings as needed.
     pub fn new_time_series_with_schema(index: IndexSpec, logical_schema: LogicalSchema) -> Self {
         let mut meta = Self::new_time_series(index);
         meta.logical_schema = Some(logical_schema);
-        meta.enable_metadata_feature();
+        meta.enable_schema_features();
         meta
     }
 

@@ -137,7 +137,7 @@ pub enum LogicalDataType {
         /// Fixed byte width for each value (in bytes).
         byte_width: i32,
     },
-    /// UTF-8 encoded string.
+    /// UTF-8 string with 32-bit Arrow offsets.
     Utf8,
     /// Legacy 96-bit integer (primarily for Parquet compatibility).
     Int96,
@@ -190,6 +190,8 @@ pub enum LogicalDataType {
 
     /// Catch-all logical data type referenced by name.
     Other(String),
+    /// UTF-8 string with 64-bit Arrow offsets.
+    LargeUtf8,
 }
 
 impl LogicalDataType {
@@ -242,6 +244,7 @@ impl LogicalDataType {
             LogicalDataType::Float64 => DataType::Float64,
             LogicalDataType::Binary => DataType::Binary,
             LogicalDataType::Utf8 => DataType::Utf8,
+            LogicalDataType::LargeUtf8 => DataType::LargeUtf8,
 
             LogicalDataType::FixedBinary { byte_width } => {
                 if *byte_width <= 0 {
@@ -390,6 +393,7 @@ impl fmt::Display for LogicalDataType {
             LogicalDataType::Binary => write!(f, "binary"),
             LogicalDataType::FixedBinary { byte_width } => write!(f, "fixed_binary[{byte_width}]"),
             LogicalDataType::Utf8 => write!(f, "utf8"),
+            LogicalDataType::LargeUtf8 => write!(f, "large_utf8"),
             LogicalDataType::Int96 => write!(f, "int96"),
 
             LogicalDataType::Timestamp { unit, timezone } => match timezone {
@@ -618,6 +622,22 @@ impl LogicalSchema {
         !self.metadata.is_empty() || self.columns.iter().any(LogicalField::has_metadata)
     }
 
+    /// Include nested fields when declaring the reader feature for 64-bit offsets.
+    pub(crate) fn has_large_utf8(&self) -> bool {
+        fn contains(field: &LogicalField) -> bool {
+            match &field.data_type {
+                LogicalDataType::LargeUtf8 => true,
+                LogicalDataType::Struct { fields } => fields.iter().any(contains),
+                LogicalDataType::List { elements } => contains(elements),
+                LogicalDataType::Map { key, value, .. } => {
+                    contains(key) || value.as_deref().is_some_and(contains)
+                }
+                _ => false,
+            }
+        }
+        self.columns.iter().any(contains)
+    }
+
     /// Set schema annotations on this schema value. This does not alter a committed table.
     pub fn with_metadata(mut self, metadata: BTreeMap<String, String>) -> Self {
         self.metadata = metadata;
@@ -835,6 +855,7 @@ fn logical_data_type_from_arrow(
             byte_width: *byte_width,
         },
         DataType::Utf8 => LogicalDataType::Utf8,
+        DataType::LargeUtf8 => LogicalDataType::LargeUtf8,
         DataType::Timestamp(unit, timezone) => LogicalDataType::Timestamp {
             unit: match unit {
                 TimeUnit::Millisecond => LogicalTimestampUnit::Millis,
@@ -955,6 +976,12 @@ mod tests {
                 metadata: Default::default(),
                 name: "text".to_string(),
                 data_type: LogicalDataType::Utf8,
+                nullable: true,
+            },
+            LogicalField {
+                metadata: Default::default(),
+                name: "large_text".to_string(),
+                data_type: LogicalDataType::LargeUtf8,
                 nullable: true,
             },
             LogicalField {
@@ -1215,7 +1242,6 @@ mod tests {
             DataType::UInt8,
             DataType::UInt16,
             DataType::UInt32,
-            DataType::LargeUtf8,
             DataType::Utf8View,
             DataType::LargeBinary,
             DataType::BinaryView,
@@ -1252,6 +1278,7 @@ mod tests {
             Field::new("f32", DataType::Float32, false),
             Field::new("f64", DataType::Float64, true),
             Field::new("text", DataType::Utf8, true),
+            Field::new("large_text", DataType::LargeUtf8, true),
             Field::new("bytes", DataType::Binary, true),
             Field::new("fixed", DataType::FixedSizeBinary(16), false),
             Field::new(

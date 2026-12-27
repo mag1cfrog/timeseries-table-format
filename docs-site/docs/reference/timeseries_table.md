@@ -8,10 +8,14 @@ Parquet segment may contain rows for several identities. Different identities ma
 index interval. Each snapshot contains at most one visible row per identity and interval.
 
 Registered entity column types are Arrow `string`, `large_string`, `int32`, `int64`, and `uint64`.
+The first append preserves the Arrow string type. Use the same type for later appends
+and updates. A `large_string` field requires a client that supports the
+[`large_utf8` reader feature](../concepts/table_protocol.md#protocol-7-metadata).
 Actual values must be non-null. Composite identity components follow the configured
 `entity_columns` order. Incoming integer columns may use the lossless widenings documented below,
-but signedness changes and unsupported domains are rejected. Persisted identities retain their
-registered types and are never stringified for comparison.
+but signedness changes and unsupported domains are rejected. Both string types use the same UTF-8
+identity value for the same text. Integer identities keep their registered types and
+are compared as integers.
 
 Python exposes one `TimeSeriesTable`, not child tables per identity. After registration, entity
 columns remain ordinary SQL columns for filtering and grouping.

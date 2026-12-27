@@ -1105,7 +1105,7 @@ async fn replay_rejects_undeclared_and_non_additive_transitions() -> TestResult 
             )?)
         };
         if change == "field_metadata" {
-            next.enable_metadata_feature();
+            next.enable_schema_features();
         }
         TransactionLogStore::new(location.clone())
             .commit_with_expected_version(
@@ -1139,7 +1139,7 @@ fn established_schema_metadata_cannot_be_changed_or_removed() -> TestResult {
             .clone()
             .with_metadata(BTreeMap::from([("unit".into(), "ms".into())])),
     );
-    original.enable_metadata_feature();
+    original.enable_schema_features();
     for metadata in [
         BTreeMap::new(),
         BTreeMap::from([("unit".into(), "s".into())]),
