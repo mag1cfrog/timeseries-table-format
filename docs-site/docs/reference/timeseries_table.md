@@ -327,10 +327,14 @@ calls remain unrestricted.
 | `max_rewrite_amplification` | `rows_to_rewrite` counts all selected visible rows. With a limit of 10, the planner waits until `pending_rows` account for at least a tenth of that total. |
 
 Pending rows come from mixed files and small single-entity files entering the sorted
-layout. Single-entity files produced by an earlier sorted rewrite count as history,
-even if a deletion mask left just one entity in a shared file. The count can span
-several appends. The ratio check skips maintenance with no pending
-rows, such as compaction alone. Retry after more appends to let small batches accumulate.
+layout. The planner counts whole files, so the total can span several appends.
+Sorted outputs count as history even if a deletion mask leaves just one entity.
+Row updates and one-for-one rewrites preserve that history. Older writers
+may have lost it when replacing a file, in which case the planner counts the
+single-entity replacement as pending.
+
+The ratio check skips maintenance with no pending rows, such as compaction alone.
+Retry after more appends to let small batches accumulate.
 
 For each row group the planner takes the larger of the uncompressed Parquet size
 and an estimate of decoded Arrow data from the table schema and available byte-array

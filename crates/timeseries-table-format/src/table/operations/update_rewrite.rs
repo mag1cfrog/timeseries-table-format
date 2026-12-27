@@ -42,8 +42,8 @@ use crate::{
     },
     formats::parquet::{
         coverage::compute_coverage_bitmap_from_stream, deletion_vector::with_visible_rows,
-        entity_coverage::compute_entity_coverage_from_stream, measured_file::MeasuredParquetFile,
-        segment_meta::segment_meta_from_parquet,
+        entity_coverage::compute_entity_coverage_from_stream, has_sorted_history,
+        measured_file::MeasuredParquetFile, segment_meta::segment_meta_from_parquet,
     },
     metadata::{
         index::IndexSpec,
@@ -52,7 +52,7 @@ use crate::{
     },
     storage::{
         self, FileCleanupGuard, StorageError, StorageLocation, TableLocation,
-        layout::UPDATE_REWRITE_DATA_DIR,
+        layout::{SORTED_MAINTENANCE_DATA_DIR, UPDATE_REWRITE_DATA_DIR},
     },
     transaction_log::TableState,
 };
@@ -441,7 +441,12 @@ async fn rewrite(
         if source.format != FileFormat::Parquet {
             return Err(invalid("rewrite source is not Parquet"));
         }
-        let path = format!("{UPDATE_REWRITE_DATA_DIR}/{attempt}/{segment_index:010}.parquet");
+        let directory = if has_sorted_history(&source) {
+            SORTED_MAINTENANCE_DATA_DIR
+        } else {
+            UPDATE_REWRITE_DATA_DIR
+        };
+        let path = format!("{directory}/{attempt}/{segment_index:010}.parquet");
         rewrite_segment(
             staged,
             state,

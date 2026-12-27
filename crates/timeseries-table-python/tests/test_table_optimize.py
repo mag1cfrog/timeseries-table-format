@@ -208,6 +208,70 @@ def test_optimize_repacks_the_last_entity_in_a_masked_shared_file(tmp_path):
     }
 
 
+@pytest.mark.parametrize("when", ["before_sort", "before_mask", "after_mask"])
+def test_sorted_budget_preserves_history_through_updates(tmp_path, when):
+    table = _create_entity_table(tmp_path)
+    original = pa.table(
+        {
+            "tick": pa.array([*range(0, 10000, 10), 0], type=pa.uint64()),
+            "device_id": ["A"] * 1000 + ["B"],
+            "reading": range(1001),
+        }
+    )
+    table.append(original)
+
+    def update_a():
+        table.update_rows(
+            original.slice(0, 1).set_column(2, "reading", pa.array([-1])),
+            columns=["reading"],
+            expected_version=table.version(),
+        )
+
+    if when == "before_sort":
+        update_a()
+    table.optimize_sorted()
+    if when == "before_mask":
+        update_a()
+    table.append(
+        original.slice(1000).set_column(2, "reading", pa.array([-2])),
+        on_existing="keep_new",
+    )
+    if when == "after_mask":
+        update_a()
+
+    table = ttf.TimeSeriesTable.open(str(tmp_path))
+    plan = table.optimize_sorted_with_budget(max_rewrite_amplification=2)
+    assert isinstance(plan, ttf.OptimizePlan)
+    assert (plan.pending_rows, plan.rows_to_rewrite) == (1, 1001)
+    assert plan.starting_version == table.version() == 5
+    assert table.optimize_sorted().rows_written == 1001
+    session = ttf.Session()
+    session.register_tstable("series", str(tmp_path))
+    assert session.sql("SELECT reading FROM series ORDER BY device_id, tick")[
+        "reading"
+    ].to_pylist() == [-1, *range(1, 1000), -2]
+
+
+def test_sorted_budget_counts_updated_appends_as_pending(tmp_path):
+    table = _create_entity_table(tmp_path)
+    for device in ["A", "B"]:
+        row = pa.table(
+            {
+                "tick": pa.array([0], type=pa.uint64()),
+                "device_id": [device],
+                "reading": [1],
+            }
+        )
+        table.append(row)
+        table.update_rows(
+            row.set_column(2, "reading", pa.array([2])),
+            columns=["reading"],
+            expected_version=table.version(),
+        )
+    plan = table.plan_optimize_sorted()
+    assert plan.pending_rows == plan.rows_to_rewrite == 2
+
+
 @pytest.mark.parametrize("method", ["optimize", "optimize_sorted"])
 def test_optimize_maps_applicability_error_with_table_context(tmp_path, method):
     root = tmp_path / "table"

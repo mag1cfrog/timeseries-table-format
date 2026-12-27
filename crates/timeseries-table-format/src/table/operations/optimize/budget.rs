@@ -1,11 +1,9 @@
 //! Cost estimates and admission checks for a sorted rewrite.
 
 use super::optimize_error::EstimateSnafu;
-use super::{
-    OptimizeError, OptimizeReport, RewritePlan, TimeSeriesTable, add, is_sorted_rewrite_output,
-};
+use super::{OptimizeError, OptimizeReport, RewritePlan, TimeSeriesTable, add};
 use crate::{
-    formats::parquet::{EntityRewriteError, rewrite_spill_estimate},
+    formats::parquet::{EntityRewriteError, has_sorted_history, rewrite_spill_estimate},
     metadata::schema_compat::{SchemaCompatibilityError, require_table_schema},
     storage,
 };
@@ -114,7 +112,7 @@ impl RewritePlan<'_> {
                     .singles
                     .iter()
                     .copied()
-                    .filter(|source| !is_sorted_rewrite_output(source)),
+                    .filter(|source| !has_sorted_history(source)),
             ) {
                 add("pending_rows", &mut plan.pending_rows, source.row_count)?;
             }

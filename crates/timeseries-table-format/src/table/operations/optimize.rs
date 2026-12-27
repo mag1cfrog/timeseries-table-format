@@ -3,10 +3,7 @@
 mod budget;
 pub use budget::{OptimizeBudget, OptimizeOutcome, OptimizePlan};
 
-use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    path::Path,
-};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use snafu::{Backtrace, ResultExt, Snafu};
 
@@ -15,14 +12,14 @@ use crate::{
     coverage::{EntityCoverage, EntityIdentity, io::CoverageSidecarError},
     formats::parquet::{
         ENTITY_REWRITE_TARGET_BYTES, EntityRewriteError, PreparedEntitySource, RewriteFileGuards,
-        RewriteTarget, cleanup_rewrite_files, prepare_entity_source, rewrite_masked_segment,
-        stage_entity_rewrite,
+        RewriteTarget, cleanup_rewrite_files, is_sorted_rewrite_output, prepare_entity_source,
+        rewrite_masked_segment, stage_entity_rewrite,
     },
     metadata::{
         index::IndexValueError, protocol::TableProtocolError,
         schema_compat::SchemaCompatibilityError, segments::SegmentEntityLayout,
     },
-    storage::{StorageError, layout::SORTED_ENTITY_REWRITE_DATA_DIR},
+    storage::StorageError,
     table::{
         TableError, TimeSeriesTable,
         compaction::{
@@ -302,10 +299,6 @@ fn entities_with_full_single_files<'a>(
             (size >= target_bytes).then_some(identity)
         })
         .collect()
-}
-
-fn is_sorted_rewrite_output(source: &SegmentMeta) -> bool {
-    Path::new(&source.path).starts_with(SORTED_ENTITY_REWRITE_DATA_DIR)
 }
 
 fn select_packable_singles<'a>(
@@ -940,7 +933,7 @@ mod tests {
     use crate::table::AppendError;
     use std::{
         collections::{BTreeSet, HashMap},
-        path::PathBuf,
+        path::{Path, PathBuf},
     };
 
     use arrow::datatypes::TimeUnit;

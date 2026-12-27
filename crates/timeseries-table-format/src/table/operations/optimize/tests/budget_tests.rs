@@ -46,7 +46,7 @@ async fn later_days_across_the_key_range_wait_for_the_rewrite_budget() -> TestRe
     let snapshot = table.state().clone();
     let before = files_below(root)?;
     // The output failure must still be armed after preview and all deferrals.
-    crate::storage::inject_output_finish_failure(root.join(SORTED_ENTITY_REWRITE_DATA_DIR));
+    crate::storage::inject_output_finish_failure(root.join(layout::SORTED_ENTITY_REWRITE_DATA_DIR));
     let plan = table.plan_optimize_sorted().await?;
     assert_eq!(plan.starting_version, snapshot.version);
     assert_eq!(plan.source_files, [incoming, old]);

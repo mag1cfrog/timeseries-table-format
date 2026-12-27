@@ -61,7 +61,10 @@ use crate::{
     },
     storage::{
         FileCleanupGuard, OutputSink, StorageError, TableLocation,
-        ensure_canonical_relative_storage_path, layout::ENTITY_REWRITE_DATA_DIR,
+        ensure_canonical_relative_storage_path,
+        layout::{
+            ENTITY_REWRITE_DATA_DIR, SORTED_ENTITY_REWRITE_DATA_DIR, SORTED_MAINTENANCE_DATA_DIR,
+        },
         open_new_rewrite_output, open_parquet_reader,
     },
     table::AppendWriterOptions,
@@ -1260,6 +1263,18 @@ pub(crate) async fn rewrite_mixed_parquet_segment(
     .await
 }
 
+pub(crate) fn is_sorted_rewrite_output(source: &SegmentMeta) -> bool {
+    Path::new(&source.path).starts_with(SORTED_ENTITY_REWRITE_DATA_DIR)
+}
+
+/// A mask can leave only one entity, losing the Sorted layout tag. Preserve
+/// that history across one-for-one rewrites without suppressing repacking.
+pub(crate) fn has_sorted_history(source: &SegmentMeta) -> bool {
+    matches!(source.entity_layout, SegmentEntityLayout::Sorted { .. })
+        || is_sorted_rewrite_output(source)
+        || Path::new(&source.path).starts_with(SORTED_MAINTENANCE_DATA_DIR)
+}
+
 /// Write a one-for-one replacement that shares the immutable coverage sidecar.
 /// The caller owns any paths added to `created_paths`, including on failure.
 pub(crate) async fn rewrite_masked_segment(
@@ -1273,10 +1288,12 @@ pub(crate) async fn rewrite_masked_segment(
 ) -> Result<SegmentMeta, EntityRewriteError> {
     let (alignment, _) =
         validate_source_file(location, table_schema, index, source, policy, false).await?;
-    let path = format!(
-        "{ENTITY_REWRITE_DATA_DIR}/{}/0000000000.parquet",
-        Uuid::new_v4()
-    );
+    let directory = if has_sorted_history(source) {
+        SORTED_MAINTENANCE_DATA_DIR
+    } else {
+        ENTITY_REWRITE_DATA_DIR
+    };
+    let path = format!("{directory}/{}/0000000000.parquet", Uuid::new_v4());
     let (schema, batches) = visible_rewrite_batches(location, source, alignment.as_ref()).await?;
     let mut batches = batches
         .and_then(|batch| {

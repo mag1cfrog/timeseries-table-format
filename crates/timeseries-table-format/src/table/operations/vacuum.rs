@@ -319,6 +319,7 @@ fn is_managed_parquet_path(path: &str) -> bool {
     [
         storage::layout::ENTITY_REWRITE_DATA_DIR,
         storage::layout::SORTED_ENTITY_REWRITE_DATA_DIR,
+        storage::layout::SORTED_MAINTENANCE_DATA_DIR,
         storage::layout::UPDATE_REWRITE_DATA_DIR,
     ]
     .into_iter()
@@ -974,6 +975,24 @@ mod tests {
         assert!(temp.path().join(&recent).exists());
         assert!(temp.path().join(&unknown).exists());
         Ok(())
+    }
+
+    #[test]
+    fn sorted_maintenance_only_owns_canonical_parquet_replacements() {
+        let prefix = format!(
+            "{}/00000000-0000-0000-0000-000000000001",
+            layout::SORTED_MAINTENANCE_DATA_DIR
+        );
+        assert_eq!(
+            artifact_kind(&format!("{prefix}/0000000000.parquet")),
+            ArtifactKind::Parquet
+        );
+        for name in ["1.parquet", "0000000000.ipc"] {
+            assert_eq!(
+                artifact_kind(&format!("{prefix}/{name}")),
+                ArtifactKind::Unrecognized
+            );
+        }
     }
 
     #[test]
