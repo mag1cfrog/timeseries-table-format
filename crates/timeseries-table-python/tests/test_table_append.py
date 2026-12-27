@@ -72,6 +72,84 @@ def _testing_module():
     return testing
 
 
+@pytest.mark.parametrize("dtype", [pa.string(), pa.large_string()])
+def test_first_append_preserves_string_entity_type_across_reopen(tmp_path, dtype):
+    root = str(tmp_path)
+    table = ttf.TimeSeriesTable.create(
+        table_root=root,
+        index_column="ts",
+        index_type="timestamp",
+        index_granularity="1d",
+        entity_columns=["symbol"],
+        timezone="UTC",
+    )
+    data = pa.table(
+        {
+            "ts": pa.array([0, 0], type=pa.timestamp("us", tz="UTC")),
+            "symbol": pa.array(["ABC", "XYZ"], type=dtype),
+            "close": [10.0, 20.0],
+        }
+    )
+    first = data.slice(0, 1)
+    table.append(first)
+    commit = json.loads((tmp_path / "_timeseries_log/0000000002.json").read_text())
+    meta = next(
+        a["UpdateTableMeta"] for a in commit["actions"] if "UpdateTableMeta" in a
+    )
+    assert meta["required_reader_features"] == (
+        ["large_utf8"] if dtype == pa.large_string() else []
+    )
+    reopened = ttf.TimeSeriesTable.open(root)
+    session = ttf.Session()
+    session.register_tstable("quotes", root)
+    assert session.sql("SELECT * FROM quotes").equals(first)
+
+    with pytest.raises(ttf.IndexIntervalOverlapError) as overlap:
+        reopened.append(first)
+    assert overlap.value.example_identity == {"symbol": "ABC"}
+    assert reopened.version() == 2
+    reopened.append(data.slice(1))
+    assert reopened.optimize_sorted().rows_written == 2
+    update = first.set_column(2, "close", pa.array([11.0]))
+    reopened.update_rows(update, columns=["close"], expected_version=reopened.version())
+    session = ttf.Session()
+    session.register_tstable("quotes", root)
+    result = session.sql("SELECT * FROM quotes ORDER BY symbol")
+    assert result.equals(data.set_column(2, "close", pa.array([11.0, 20.0])))
+    assert session.sql("SELECT close FROM quotes WHERE symbol = 'ABC'").to_pydict() == {
+        "close": [11.0]
+    }
+
+
+@pytest.mark.parametrize(
+    ("registered", "incoming"),
+    [(pa.string(), pa.large_string()), (pa.large_string(), pa.string())],
+)
+def test_entity_string_offset_width_cannot_change(tmp_path, registered, incoming):
+    table, root = _create_table(tmp_path)
+    table.append(
+        _batch().set_column(1, "symbol", pa.array(["A", "A"], type=registered))
+    )
+    before = _data_and_coverage_files(root)
+    version = table.version()
+    symbols = pa.array(["A", "A"], type=incoming)
+    for operation in ("append", "update"):
+        with pytest.raises(
+            ttf.TimeseriesTableError, match="Incompatible Arrow type.*symbol"
+        ):
+            if operation == "append":
+                table.append(_batch(20).set_column(1, "symbol", symbols))
+            else:
+                table.update_rows(
+                    _batch().set_column(1, "symbol", symbols),
+                    columns=["value"],
+                    expected_version=version,
+                )
+        assert _data_and_coverage_files(root) == before
+        assert table.version() == ttf.TimeSeriesTable.open(root).version() == version
+        _assert_default_rows(root)
+
+
 def test_append_runtime_signature_exposes_keyword_only_options():
     parameters = inspect.signature(ttf.TimeSeriesTable.append).parameters
     assert list(parameters) == [

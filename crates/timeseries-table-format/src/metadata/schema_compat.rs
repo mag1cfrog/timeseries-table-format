@@ -92,7 +92,7 @@ pub enum SchemaCompatibilityError {
 
     /// A configured entity column has an unsupported logical type.
     #[snafu(display(
-        "Entity column {column} has unsupported logical type {actual}; expected utf8, int32, int64, or uint64"
+        "Entity column {column} has unsupported logical type {actual}; expected utf8, large_utf8, int32, int64, or uint64"
     ))]
     UnsupportedEntityColumnType {
         /// Configured entity column name.
@@ -391,6 +391,7 @@ pub fn ensure_index_spec_matches_schema(
         if !matches!(
             field.data_type,
             LogicalDataType::Utf8
+                | LogicalDataType::LargeUtf8
                 | LogicalDataType::Int32
                 | LogicalDataType::Int64
                 | LogicalDataType::UInt64
@@ -432,8 +433,10 @@ pub fn ensure_entity_identity_matches_schema(
             })?;
         let matches = matches!(
             (&field.data_type, value),
-            (LogicalDataType::Utf8, EntityValue::Utf8(_))
-                | (LogicalDataType::Int32, EntityValue::Int32(_))
+            (
+                LogicalDataType::Utf8 | LogicalDataType::LargeUtf8,
+                EntityValue::Utf8(_)
+            ) | (LogicalDataType::Int32, EntityValue::Int32(_))
                 | (LogicalDataType::Int64, EntityValue::Int64(_))
                 | (LogicalDataType::UInt64, EntityValue::UInt64(_))
         );

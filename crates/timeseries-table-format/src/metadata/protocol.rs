@@ -14,6 +14,7 @@ use crate::metadata::table::{TableKind, TableMeta};
 /// declared separately in the reader and writer feature sets.
 pub const TABLE_PROTOCOL_VERSION: u32 = 7;
 
+const LARGE_UTF8_FEATURE: &str = "large_utf8";
 pub(crate) const SCHEMA_ADD_COLUMNS_FEATURE: &str = "schema_add_columns";
 pub(crate) const SCHEMA_METADATA_FEATURE: &str = "schema_metadata";
 pub(crate) const SUBSECOND_TIME_GRANULARITY_FEATURE: &str = "subsecond_time_granularity";
@@ -21,6 +22,7 @@ pub(crate) const DELETION_VECTORS_FEATURE: &str = "deletion_vectors";
 pub(crate) const SORTED_ENTITY_SEGMENTS_FEATURE: &str = "sorted_entity_segments";
 const SUPPORTED_READER_FEATURES: &[&str] = &[
     DELETION_VECTORS_FEATURE,
+    LARGE_UTF8_FEATURE,
     SCHEMA_ADD_COLUMNS_FEATURE,
     SCHEMA_METADATA_FEATURE,
     SORTED_ENTITY_SEGMENTS_FEATURE,
@@ -104,6 +106,9 @@ pub enum TableProtocolError {
     /// A sub-second unit in the index metadata requires a reader that understands it.
     #[snafu(display("sub-second index unit requires reader feature subsecond_time_granularity"))]
     MissingSubsecondTimeGranularityFeature,
+    /// Schema fields with 64-bit string offsets require reader support.
+    #[snafu(display("LargeUtf8 fields require reader feature large_utf8"))]
+    MissingLargeUtf8Feature,
     /// Persisted schema annotations require readers and writers that preserve them.
     #[snafu(display("schema metadata requires reader and writer feature schema_metadata"))]
     MissingSchemaMetadataFeatures,
@@ -155,13 +160,16 @@ pub enum TableProtocolError {
 }
 
 impl TableMeta {
-    /// Add schema_metadata reader and writer requirements for annotated schemas.
-    pub(crate) fn enable_metadata_feature(&mut self) {
-        if self
-            .logical_schema
-            .as_ref()
-            .is_some_and(|schema| schema.has_metadata())
-        {
+    /// Declare the features required to decode and preserve the canonical schema.
+    pub(crate) fn enable_schema_features(&mut self) {
+        let Some(schema) = &self.logical_schema else {
+            return;
+        };
+        if schema.has_large_utf8() {
+            self.required_reader_features
+                .insert(LARGE_UTF8_FEATURE.into());
+        }
+        if schema.has_metadata() {
             self.required_reader_features
                 .insert(SCHEMA_METADATA_FEATURE.into());
             self.required_writer_features
@@ -217,6 +225,14 @@ impl TableMeta {
                 .contains(SUBSECOND_TIME_GRANULARITY_FEATURE)
         {
             return Err(TableProtocolError::MissingSubsecondTimeGranularityFeature);
+        }
+        if !self.required_reader_features.contains(LARGE_UTF8_FEATURE)
+            && self
+                .logical_schema
+                .as_ref()
+                .is_some_and(|schema| schema.has_large_utf8())
+        {
+            return Err(TableProtocolError::MissingLargeUtf8Feature);
         }
         if self
             .logical_schema
@@ -435,6 +451,45 @@ mod tests {
         assert_eq!(
             undeclared.ensure_read_compatible(),
             Err(TableProtocolError::MissingSubsecondTimeGranularityFeature)
+        );
+    }
+
+    #[test]
+    fn nested_large_utf8_requires_reader_support() {
+        use crate::metadata::logical_schema::LogicalSchema;
+        use arrow::datatypes::{DataType, Field, Schema};
+        let arrow = Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new(
+                "labels",
+                DataType::new_list(DataType::LargeUtf8, true),
+                true,
+            ),
+        ]);
+        let mut meta = TableMeta::new_time_series_with_schema(
+            IndexSpec {
+                column: "ts".into(),
+                entity_columns: vec![],
+                kind: IndexKind::Int64 {
+                    index_granularity: std::num::NonZeroU64::MIN,
+                },
+            },
+            LogicalSchema::try_from_arrow_schema(&arrow).unwrap(),
+        );
+        assert!(
+            meta.ensure_write_compatible_with(&[LARGE_UTF8_FEATURE], &[])
+                .is_ok()
+        );
+        assert_eq!(
+            meta.ensure_read_compatible_with(&[]),
+            Err(TableProtocolError::UnsupportedReaderFeatures {
+                features: vec![LARGE_UTF8_FEATURE.into()],
+            })
+        );
+        meta.required_reader_features.clear();
+        assert_eq!(
+            meta.ensure_read_compatible(),
+            Err(TableProtocolError::MissingLargeUtf8Feature)
         );
     }
 
