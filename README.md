@@ -48,7 +48,7 @@ have at most one visible row per interval in a snapshot.
 | Run without Spark or a database server | Rust core, Python package, and CLI |
 
 It is a good fit for market data, sensor pipelines, backtesting systems, and
-other incremental time-series workloads that live on a local filesystem.
+other incremental time-series workloads on local filesystems or [S3](docs-site/docs/guides/s3.md).
 
 ## A taste of the Python API
 
@@ -113,13 +113,13 @@ workloads, environment, and full comparison.
 
 ## Current scope
 
-The engine focuses on local tables and supports explicit nullable-column addition without
+The engine supports explicit nullable-column addition without
 rewriting historical data. The Rust and Python APIs also support atomic updates to selected
 existing columns by complete row key; see the
 [Python update guide](https://mag1cfrog.github.io/timeseries-table-format/guides/update_rows/) or the
 [Rust update guide](crates/timeseries-table-format/ENGINE.md#keyed-row-updates-rust).
 Rust, Python, and the CLI can compact small Parquet files per entity or across a table without entity columns.
-It does not yet support object storage, column dropping/renaming,
+It does not yet support column dropping/renaming,
 automatic schema merging, row insertion through updates, merges, or time-travel queries.
 
 For design details, read [How I built this](docs/blog/how-i-built-this/how-i-built-this.md)

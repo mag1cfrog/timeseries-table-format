@@ -16,6 +16,7 @@ cargo add timeseries-table-format
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `datafusion` | Yes | DataFusion TableProvider for SQL queries |
+| `s3` | No | [S3 table reads and conditional commits](https://mag1cfrog.github.io/timeseries-table-format/guides/s3/) |
 | `cli` | No | `tstable` command-line interface |
 | `test-counters` | No | Test-only transaction-log counters |
 

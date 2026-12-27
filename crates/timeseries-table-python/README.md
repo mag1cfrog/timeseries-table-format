@@ -1,6 +1,6 @@
 # timeseries-table-format (Python)
 
-Build local time-series tables with immutable Parquet segments. The Python API
+Build time-series tables locally or on S3 with immutable Parquet segments. The Python API
 tracks coverage, handles overlapping downloads, updates selected row values, and queries tables with
 DataFusion SQL. Query results are returned as `pyarrow.Table` objects.
 
@@ -16,7 +16,7 @@ DataFusion SQL. Query results are returned as `pyarrow.Table` objects.
 - Timestamp, Int64, or UInt64 ordered indexes
 - One visible row per entity and index interval. Appends reject stored keys by default. Use
   `on_existing="keep_existing"` for retries or `on_existing="keep_new"` to accept incoming revisions.
-- Local table roots with managed metadata and table-relative Parquet segment paths
+- Local and [S3](https://mag1cfrog.github.io/timeseries-table-format/guides/s3/) table roots with managed metadata and table-relative Parquet segment paths
 - Small-file compaction through `table.compact()`, including on tables without entity columns
 - Dry-run and apply vacuum modes for expired unreferenced table-managed files
 - DataFusion SQL over managed tables and standalone Parquet data
@@ -24,8 +24,7 @@ DataFusion SQL. Query results are returned as `pyarrow.Table` objects.
 - Explicit nullable-column addition through `table.add_columns(pyarrow.Schema)`
 - Atomic keyed value updates through `table.update_rows(source, columns=..., expected_version=...)`
 
-The current release supports local filesystems only. It does not yet support
-object storage, column dropping/renaming, automatic schema merging, row insertion/deletion through updates, merges,
+The current release does not support column dropping/renaming, automatic schema merging, row insertion/deletion through updates, merges,
 or time-travel queries.
 
 `add_columns` adds new nullable top-level fields after the first successful append establishes

@@ -12,7 +12,7 @@ time-based segment pruning.
 - `metadata`: pure metadata model + validation (logical schema, table metadata, segment types). No IO.
 - `transaction_log`: append-only metadata log APIs (OCC) + table state materialization.
 - `table`: user-facing `TimeSeriesTable` API (create/open/append/update_rows/scan).
-- `storage`: local backend + table-root IO helpers.
+- `storage`: local and optional S3 backends with table-root IO helpers.
 - `coverage`: coverage math and gap analysis.
 - `formats`: format-specific helpers (currently `formats::parquet`).
 - `datafusion` (optional): DataFusion `TableProvider` and pruning integration.
@@ -23,7 +23,7 @@ See the [DataFusion integration guide](DATAFUSION.md) for setup and examples.
 - **Transaction log + metadata**: versioned commits, optimistic concurrency, table schema.
 - **Segment metadata**: min/max timestamps, row counts, file format, coverage sidecars.
 - **Coverage math**: RoaringBitmap overlap checks and gap analysis over index interval IDs.
-- **Storage access**: local filesystem backend and atomic IO helpers.
+- **Storage access**: local filesystem operations and [S3 conditional commits](../../docs-site/docs/guides/s3.md).
 - **User API**: create/open/append/update_rows/scan plus coverage/gap queries.
 
 ## On-disk layout (local backend)

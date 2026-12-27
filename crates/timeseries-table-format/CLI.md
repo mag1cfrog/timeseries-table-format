@@ -28,6 +28,13 @@ cd timeseries-table-format
 cargo install --path crates/timeseries-table-format --features cli
 ```
 
+### S3 tables
+
+Build with `--features cli,s3` to use `--table s3://bucket/prefix`.
+See [S3 configuration](../../docs-site/docs/guides/s3.md) for credentials,
+endpoint requirements and concurrent writes. Parquet input and export paths
+remain local.
+
 ### Verify installation
 
 ```bash

@@ -334,7 +334,7 @@ class Session:
         name:
             SQL table name to register under.
         table_root:
-            Filesystem directory containing the table.
+            Local directory or S3 URI containing the table.
 
         Notes
         -----
@@ -447,7 +447,7 @@ class TimeSeriesTable:
         Parameters
         ----------
         table_root:
-            Filesystem directory where the table will be created.
+            Local directory or S3 URI where the table will be created.
         index_column:
             Name of the ascending ordered-index column.
         index_type:
