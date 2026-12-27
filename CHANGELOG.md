@@ -6,6 +6,21 @@ Rust library, CLI, and Python releases.
 
 ## Unreleased
 
+## 0.13.0
+
+
+### Bug Fixes
+
+- Preserve LargeUtf8 entity columns on first append ([#485](https://github.com/mag1cfrog/timeseries-table-format/pull/485)) ([4996432](https://github.com/mag1cfrog/timeseries-table-format/commit/49964328946d94bcf1de1b0c114808a4c3f642b9)) - **Breaking:** Rust callers that exhaustively match LogicalDataType must handle the new LargeUtf8 variant.
+
+
+### Features
+
+- Preview and budget sorted rewrites ([#487](https://github.com/mag1cfrog/timeseries-table-format/pull/487)) ([a8de0c6](https://github.com/mag1cfrog/timeseries-table-format/commit/a8de0c63248e6dd44130219eda69a872ac10e149))
+
+- Support Amazon S3 tables with conditional commits ([#488](https://github.com/mag1cfrog/timeseries-table-format/pull/488)) ([9e40b9f](https://github.com/mag1cfrog/timeseries-table-format/commit/9e40b9faf6fb5769225fbe3c461c06b8e4d04659))
+
+
 ## 0.12.0
 
 
