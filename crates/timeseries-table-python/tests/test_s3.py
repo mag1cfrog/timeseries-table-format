@@ -2,6 +2,7 @@
 
 import multiprocessing
 import os
+import time
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -165,6 +166,25 @@ def _paused_writer(root, endpoint, outcome, fault):
             raise
 
 
+def vacuum_staged_append(table):
+    # The paused writer owns the only unpublished data file. S3 can report
+    # a modification time slightly ahead of the local clock.
+    preview = table.vacuum(datetime.now(timezone.utc))
+    (staged,) = [
+        a
+        for a in preview.artifacts
+        if a.path.endswith(".parquet") and a.reason != "referenced_by_commit"
+    ]
+    delay = (staged.modified_at - datetime.now(timezone.utc)).total_seconds()
+    if delay >= 0:
+        assert delay < 5, "S3 timestamp too far ahead of the test clock"
+        time.sleep(delay + 0.001)
+    report = table.vacuum(datetime.now(timezone.utc), apply=True)
+    assert any(
+        a.path == staged.path and a.disposition == "deleted" for a in report.artifacts
+    )
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -262,18 +282,14 @@ def test_s3_publication_interruption(root, fault):
             if fault == "create":
                 create(root).append(batch([3]))
             elif fault == "vacuum":
-                report = ttf.TimeSeriesTable.open(root).vacuum(
-                    datetime.now(timezone.utc), apply=True
-                )
-                assert report.deleted_files > 0
+                vacuum_staged_append(ttf.TimeSeriesTable.open(root))
             else:
                 winner = ttf.TimeSeriesTable.open(root)
                 winner.append(batch([3]))
                 if fault == "retry_fenced":
                     # The loser could ordinarily reuse its data file on retry.
                     # Vacuum has now removed it and invalidated the old epoch.
-                    report = winner.vacuum(datetime.now(timezone.utc), apply=True)
-                    assert report.deleted_files > 0
+                    vacuum_staged_append(winner)
             resume.set()
             writer.join(timeout=40)
             if not fault.startswith("kill"):

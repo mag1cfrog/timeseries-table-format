@@ -960,18 +960,6 @@ pub(crate) async fn read_bounded_string(
         .map_err(|e| invalid(io::Error::new(io::ErrorKind::InvalidData, e.utf8_error())))
 }
 
-/// Only vacuum may remove remote objects, after fencing competing publishers.
-pub(crate) async fn delete_vacuum_candidate(
-    location: &StorageLocation,
-    rel_path: &Path,
-) -> StorageResult<()> {
-    #[cfg(feature = "s3")]
-    if let Some(store) = location.conditional_store() {
-        return store.delete_candidate(rel_path).await;
-    }
-    remove_file(location, rel_path).await
-}
-
 pub(crate) async fn remove_file(location: &StorageLocation, rel_path: &Path) -> StorageResult<()> {
     #[cfg(feature = "s3")]
     if let Some(store) = location.conditional_store() {

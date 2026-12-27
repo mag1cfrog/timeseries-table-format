@@ -4,7 +4,7 @@
 use std::{fmt, io, ops::Range, path::Path, sync::Arc};
 
 use bytes::Bytes;
-use futures::{TryStreamExt, future::BoxFuture};
+use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};
 use object_store::{
     GetOptions, GetRange, ObjectStore, ObjectStoreExt, aws::AmazonS3Builder, path::Path as Key,
     prefix::PrefixStore,
@@ -163,12 +163,42 @@ impl S3Location {
         Ok(files)
     }
 
-    pub(crate) async fn delete_candidate(&self, path: &Path) -> StorageResult<()> {
-        let key = key(path)?;
-        self.store
-            .delete(&key)
-            .await
-            .map_err(|e| remote_error(key.as_ref(), e))
+    // One DeleteObjects request per batch. A request failure can yield
+    // a single error instead of one result per key.
+    pub(crate) const DELETE_BATCH_SIZE: usize = 1_000;
+
+    /// Only vacuum may remove objects, after fencing competing publishers.
+    pub(crate) async fn delete_vacuum_batch(
+        &self,
+        paths: &[&str],
+    ) -> StorageResult<Vec<StorageResult<()>>> {
+        debug_assert!(!paths.is_empty() && paths.len() <= Self::DELETE_BATCH_SIZE);
+        let keys = paths
+            .iter()
+            .map(|path| key(Path::new(path)))
+            .collect::<StorageResult<Vec<_>>>()?;
+        let input = stream::iter(keys.into_iter().map(Ok)).boxed();
+        let results = self.store.delete_stream(input).collect::<Vec<_>>().await;
+        // delete_stream preserves input order. Never assign a request-level
+        // error to one key and treat the remaining keys as deleted.
+        if results.len() != paths.len() {
+            return Err(match results.into_iter().find_map(Result::err) {
+                Some(error) => remote_error(&self.uri, error),
+                None => io_error(&self.uri, io::Error::other("incomplete S3 delete response")),
+            });
+        }
+        Ok(paths
+            .iter()
+            .zip(results)
+            .map(|(&path, result)| match result {
+                Ok(deleted) if deleted.as_ref() == path => Ok(()),
+                Ok(_) => Err(io_error(
+                    path,
+                    io::Error::other("unexpected key in S3 delete response"),
+                )),
+                Err(error) => Err(remote_error(path, error)),
+            })
+            .collect())
     }
 
     pub(super) async fn size(&self, path: &Path) -> StorageResult<u64> {

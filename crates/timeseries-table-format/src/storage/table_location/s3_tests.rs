@@ -14,6 +14,8 @@ use crate::{
     },
 };
 
+mod vacuum;
+
 #[test]
 fn s3_rejects_invalid_roots() {
     for uri in [
@@ -123,7 +125,7 @@ async fn s3_replays_after_checkpoint_and_reads_only_from_the_table_prefix() -> T
     Ok(())
 }
 
-fn object_table(store: &Arc<InMemory>) -> TableLocation {
+fn object_table(store: &Arc<impl object_store::ObjectStore>) -> TableLocation {
     TableLocation(StorageLocation::S3(S3Location {
         uri: "s3://test-bucket/live".into(),
         store: store.clone(),

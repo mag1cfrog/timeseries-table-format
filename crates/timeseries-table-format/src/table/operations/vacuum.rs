@@ -3,6 +3,7 @@
 use std::{collections::HashMap, ops::RangeInclusive, path::Path};
 
 use chrono::{DateTime, Utc};
+use futures::{StreamExt, stream};
 use parquet::arrow::async_reader::AsyncFileReader;
 use snafu::{Backtrace, ResultExt, Snafu};
 use uuid::Uuid;
@@ -273,7 +274,7 @@ pub enum VacuumError {
         /// Complete storage failure.
         #[snafu(source(from(StorageError, Box::new)), backtrace)]
         source: Box<StorageError>,
-        /// Report state after every deletion completed before this failure.
+        /// Report including all confirmed deletions in this attempt.
         partial_report: Box<VacuumReport>,
     },
 }
@@ -735,34 +736,12 @@ async fn apply_vacuum_candidates(
         // The boundary or publication time may be visible after a failed log-directory sync.
         storage::sync_file_parent(table.location().as_ref(), &path)?;
     }
-    delete_candidates(
-        table,
-        older_than,
-        table_version,
-        retained,
-        oldest,
-        artifacts,
-        &HashMap::new(),
-    )
-    .await
-}
-
-async fn delete_candidates(
-    table: &TimeSeriesTable,
-    older_than: DateTime<Utc>,
-    table_version: u64,
-    retained: u64,
-    oldest: u64,
-    mut artifacts: Vec<VacuumArtifact>,
-    validators: &HashMap<String, String>,
-) -> Result<VacuumReport, VacuumError> {
     let mut delete_failure = None;
     for artifact in &mut artifacts {
         if artifact.disposition != VacuumArtifactDisposition::Removable {
             continue;
         }
-        let tag = validators.get(&artifact.path).map(String::as_str);
-        match recheck_candidate(table, artifact, tag).await {
+        match recheck_candidate(table, artifact, None).await {
             Ok(true) => {}
             Ok(false) => continue,
             Err(source) => {
@@ -770,9 +749,7 @@ async fn delete_candidates(
                 break;
             }
         }
-        match storage::delete_vacuum_candidate(table.location().as_ref(), Path::new(&artifact.path))
-            .await
-        {
+        match storage::remove_file(table.location().as_ref(), Path::new(&artifact.path)).await {
             Ok(()) => {
                 artifact.disposition = VacuumArtifactDisposition::Deleted;
             }
@@ -785,6 +762,82 @@ async fn delete_candidates(
             }
         }
     }
+    finish_apply(
+        table_version,
+        retained,
+        oldest,
+        older_than,
+        artifacts,
+        delete_failure,
+    )
+}
+
+#[cfg(feature = "s3")]
+async fn delete_remote_candidates(
+    table: &TimeSeriesTable,
+    store: &storage::S3Location,
+    artifacts: &mut [VacuumArtifact],
+    validators: &HashMap<String, String>,
+) -> Result<(), (String, StorageError)> {
+    const HEAD_CONCURRENCY: usize = 32;
+    let mut remaining = artifacts.iter_mut();
+    loop {
+        // Finish all checks for this batch before issuing its delete. A failed
+        // HEAD leaves the batch untouched. Missing and changed files are skipped.
+        let batch = remaining
+            .by_ref()
+            .filter(|a| a.disposition == VacuumArtifactDisposition::Removable)
+            .take(storage::S3Location::DELETE_BATCH_SIZE)
+            .map(|artifact| async move {
+                let tag = validators.get(&artifact.path).map(String::as_str);
+                let result = recheck_candidate(table, artifact, tag).await;
+                (artifact, result)
+            })
+            .collect::<Vec<_>>();
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut checks = stream::iter(batch).buffered(HEAD_CONCURRENCY);
+        let mut ready = Vec::new();
+        while let Some((artifact, result)) = checks.next().await {
+            if result.map_err(|source| (artifact.path.clone(), source))? {
+                ready.push(artifact);
+            }
+        }
+        let Some(first) = ready.first() else { continue };
+        let paths = ready.iter().map(|a| a.path.as_str()).collect::<Vec<_>>();
+        let results = store
+            .delete_vacuum_batch(&paths)
+            .await
+            .map_err(|source| (first.path.clone(), source))?;
+        // S3 may have deleted keys after the first failed key in this batch.
+        // Account for every confirmed result before stopping at a failed batch.
+        let mut failure = None;
+        for (artifact, result) in ready.into_iter().zip(results) {
+            match result {
+                Ok(()) => artifact.disposition = VacuumArtifactDisposition::Deleted,
+                Err(StorageError::NotFound { .. }) => {
+                    artifact.disposition = VacuumArtifactDisposition::AlreadyAbsent
+                }
+                Err(source) => {
+                    failure.get_or_insert_with(|| (artifact.path.clone(), source));
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+    }
+}
+
+fn finish_apply(
+    table_version: u64,
+    retained: u64,
+    oldest: u64,
+    older_than: DateTime<Utc>,
+    artifacts: Vec<VacuumArtifact>,
+    delete_failure: Option<(String, StorageError)>,
+) -> Result<VacuumReport, VacuumError> {
     let report = VacuumReport::new(
         table_version,
         retained,
@@ -835,7 +888,8 @@ impl TimeSeriesTable {
     /// An old handle or scan can still need files from a superseded snapshot.
     /// Commit history remains available after the data files are gone.
     ///
-    /// Apply mode may delete earlier candidates before a later deletion error.
+    /// Apply can delete some candidates before reporting an error. On S3,
+    /// this includes successful deletions in a partially failed batch.
     /// [`VacuumError::Delete`] includes the partial report from that attempt.
     #[tracing::instrument(
         name = "table.vacuum",
@@ -869,7 +923,7 @@ impl TimeSeriesTable {
             .await?;
             let files = list_vacuum_files(self).await?;
             #[cfg(feature = "s3")]
-            let (files, validators) =
+            let (files, validators, footer_concurrency) =
                 if let Some(store) = self.location().storage().conditional_store() {
                     let mut files = files;
                     files.extend(store.orphan_commits(*versions.end()).await?);
@@ -877,10 +931,12 @@ impl TimeSeriesTable {
                         .iter()
                         .filter_map(|f| Some((f.path.clone(), f.e_tag.clone()?)))
                         .collect();
-                    (files, validators)
+                    (files, validators, 16)
                 } else {
-                    (files, HashMap::new())
+                    (files, HashMap::new(), 1)
                 };
+            #[cfg(not(feature = "s3"))]
+            let footer_concurrency = 1;
             include_retained_file_aliases(
                 self,
                 &mut retained,
@@ -888,10 +944,12 @@ impl TimeSeriesTable {
             )
             .await?;
 
-            let mut artifacts = Vec::with_capacity(files.len());
-            for file in files {
-                artifacts.push(classify_artifact(self, file, older_than, &retained).await);
-            }
+            // Overlap remote footer reads without reordering the report.
+            let artifacts = stream::iter(files)
+                .map(|file| classify_artifact(self, file, older_than, &retained))
+                .buffered(footer_concurrency)
+                .collect::<Vec<_>>()
+                .await;
 
             if mode == VacuumMode::Apply
                 && (*versions.start() > oldest
@@ -917,16 +975,11 @@ impl TimeSeriesTable {
                         }
                         .into());
                     }
-                    return delete_candidates(
-                        self,
-                        older_than,
-                        expected,
-                        oldest,
-                        boundary,
-                        artifacts,
-                        &validators,
-                    )
-                    .await;
+                    let mut artifacts = artifacts;
+                    let failed = delete_remote_candidates(self, store, &mut artifacts, &validators)
+                        .await
+                        .err();
+                    return finish_apply(expected, oldest, boundary, older_than, artifacts, failed);
                 }
                 return apply_vacuum_candidates(
                     self,
