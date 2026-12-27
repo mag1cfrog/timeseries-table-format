@@ -2510,7 +2510,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             columns: &Bound<'_, PyAny>,
             expected_version: &Bound<'_, PyAny>,
         ) -> PyResult<UpdateRowsReport> {
-            use timeseries_table_format::{TableError, UpdateRowsError};
+            use timeseries_table_format::TableError;
 
             let table_root = self.table_root.clone();
             let entity_columns = self.inner.index_spec().entity_columns.clone();
@@ -2548,11 +2548,11 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             let (columns, version) = representation().map_err(|error| {
                 py_error_with_table_root(py, &table_root, error.to_string(), error)
             })?;
-            self.inner.ensure_write_compatible().map_err(|source| {
+            self.inner.ensure_update_supported().map_err(|source| {
                 map_error(
                     py,
                     TableError::UpdateRows {
-                        source: Box::new(UpdateRowsError::from(source)),
+                        source: Box::new(source),
                     },
                 )
             })?;

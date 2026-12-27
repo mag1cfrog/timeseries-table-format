@@ -106,6 +106,16 @@ pub enum UpdateRowsError {
 }
 
 impl TimeSeriesTable {
+    /// Check storage and protocol support before importing an update stream.
+    ///
+    /// This checks the opened snapshot without contacting storage. The update
+    /// still validates the requested version against the current table.
+    pub fn ensure_update_supported(&self) -> Result<(), UpdateRowsError> {
+        self.log.ensure_writable()?;
+        self.ensure_write_compatible()?;
+        Ok(())
+    }
+
     /// Atomically assign selected existing payload columns using complete row keys.
     ///
     /// The source schema contains exactly the configured entity columns, the raw
@@ -146,8 +156,7 @@ impl TimeSeriesTable {
             if expected_version == 0 {
                 return Err(UpdateRowsError::ZeroVersion);
             }
-            self.log.ensure_writable()?;
-            self.ensure_write_compatible()?;
+            self.ensure_update_supported()?;
             if self.state.version != expected_version {
                 return Err(UpdateRowsError::SnapshotMismatch {
                     expected: expected_version,

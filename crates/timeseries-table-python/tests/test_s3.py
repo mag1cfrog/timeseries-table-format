@@ -47,6 +47,48 @@ def rows(root):
     return session.sql("select tick, k, v from events order by tick").to_pydict()
 
 
+def test_read_only_s3_copy_rejects_writes_before_arrow_export(tmp_path, monkeypatch):
+    import threading
+    from functools import partial
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    # Serve an unmodified local table, including its decimal CURRENT, over
+    # loopback. No S3 account or external service is needed for read-only GETs.
+    local = create(str(tmp_path / "bucket" / "copy"))
+    local.append(batch([1]))
+    for name in list(os.environ):
+        if name.startswith("AWS_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("AWS_ALLOW_HTTP", "true")
+    monkeypatch.setenv("AWS_SKIP_SIGNATURE", "true")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    handler = partial(SimpleHTTPRequestHandler, directory=str(tmp_path))
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        monkeypatch.setenv("AWS_ENDPOINT", f"http://127.0.0.1:{server.server_port}")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            table = ttf.TimeSeriesTable.open("s3://bucket/copy")
+        finally:
+            server.shutdown()
+            thread.join()
+
+    class Uninspected:
+        calls = 0
+
+        def __arrow_c_stream__(self):
+            self.calls += 1
+            raise AssertionError("read-only table must not request the stream")
+
+    source = Uninspected()
+    with pytest.raises(ttf.StorageError, match="read-only"):
+        table.append(source)
+    with pytest.raises(ttf.StorageError, match="read-only"):
+        table.update_rows(source, columns=["v"], expected_version=table.version())
+    assert source.calls == 0
+    assert table.version() == local.version()
+
+
 def test_s3_rewrite_and_vacuum(root):
     table = create(root)
     table.append(batch([1, 2, 3, 4]))
