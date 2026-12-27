@@ -7,7 +7,6 @@ use crate::metadata::{
     protocol::TABLE_PROTOCOL_VERSION,
     table::{TableKind, TableMeta},
 };
-use crate::storage::StorageLocation;
 use arrow::array::{
     Float64Builder, Int64Builder, StringBuilder, TimestampMicrosecondBuilder,
     TimestampMillisecondBuilder, TimestampNanosecondBuilder, TimestampSecondBuilder,
@@ -89,9 +88,12 @@ pub(crate) async fn append_parquet_fixture(
     table: &mut TimeSeriesTable,
     relative_path: impl AsRef<Path>,
 ) -> Result<u64, TableError> {
-    let path = match table.location().storage() {
-        StorageLocation::Local(root) => root.join(relative_path),
-    };
+    let path = table
+        .location()
+        .storage()
+        .local_root()
+        .expect("local test table")
+        .join(relative_path);
     let reader =
         ParquetRecordBatchReaderBuilder::try_new(File::open(path).expect("open Parquet fixture"))
             .and_then(|builder| builder.build())

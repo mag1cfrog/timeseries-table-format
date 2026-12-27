@@ -125,8 +125,35 @@ def test_create_twice_includes_root(tmp_path):
     assert getattr(e, "table_root", None) == str(root)
 
 
+@pytest.mark.parametrize(
+    "root",
+    [
+        "s3://user:private-value@bucket/path",
+        "s3://bucket/path?signature=private-value",
+        "S3://user:private-value@bucket/path",
+    ],
+)
+def test_rejected_s3_credentials_are_absent_from_errors(root):
+    with pytest.raises(ttf.StorageError) as error:
+        ttf.TimeSeriesTable.open(root)
+    assert "private-value" not in str(error.value)
+    assert "private-value" not in str(vars(error.value))
+    assert getattr(error.value, "table_root", None) == "s3://<redacted>"
+
+    # Validation can fail before the location parser runs.
+    with pytest.raises(ttf.TimeseriesTableError) as invalid:
+        ttf.TimeSeriesTable.create(
+            table_root=root,
+            index_column="tick",
+            index_type="int64",
+            index_granularity=0,
+        )
+    assert "private-value" not in str(invalid.value)
+    assert "private-value" not in str(vars(invalid.value))
+
+
 def test_open_rejects_unsupported_scheme_includes_root():
-    root = "s3://bucket/path"
+    root = "unsupported://bucket/path"
 
     with pytest.raises(ttf.StorageError) as excinfo:
         ttf.TimeSeriesTable.open(root)
@@ -137,7 +164,7 @@ def test_open_rejects_unsupported_scheme_includes_root():
 
 
 def test_create_rejects_unsupported_scheme_includes_root():
-    root = "s3://bucket/path"
+    root = "unsupported://bucket/path"
 
     with pytest.raises(ttf.StorageError) as excinfo:
         ttf.TimeSeriesTable.create(

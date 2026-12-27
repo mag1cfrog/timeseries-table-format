@@ -1,11 +1,11 @@
 ---
 title: timeseries-table-format Python documentation
-description: Build local time-series tables, update values by row key, and query them with DataFusion SQL.
+description: Build time-series tables locally or on S3, update values by row key, and query them with DataFusion SQL.
 ---
 
 # timeseries-table-format
 
-Build local time-series tables with immutable Parquet segments. The Python API
+Store immutable Parquet segments locally or [on S3](guides/s3.md). The Python API
 tracks coverage, handles overlapping downloads, updates selected row values, and queries your tables with
 DataFusion SQL.
 

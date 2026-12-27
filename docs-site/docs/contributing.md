@@ -26,6 +26,20 @@ uv run pytest -q
 Run `maturin develop` again after changing Rust code so the virtual environment
 uses the rebuilt extension.
 
+## Test S3 storage
+
+Use a disposable prefix in an existing test bucket. These tests create tables
+under random prefixes and leave their committed objects in the bucket.
+Set the [S3 environment variables](guides/s3.md) before running the tests.
+For the process termination and lost response tests, use a MinIO endpoint on
+`http://127.0.0.1` with an explicit port in `AWS_ENDPOINT_URL_S3`.
+
+From `crates/timeseries-table-python`, run
+
+```bash
+TTF_S3_TEST_ROOT=s3://test-bucket/integration uv run pytest -q tests/test_s3.py
+```
+
 ## Run Python quality checks
 
 From `crates/timeseries-table-python`:

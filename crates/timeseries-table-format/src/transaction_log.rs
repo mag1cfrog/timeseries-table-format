@@ -154,8 +154,15 @@ pub enum CommitError {
         source: Box<crate::metadata::schema_evolution::SchemaEvolutionError>,
     },
 
-    /// The caller's expected_version does not match the CURRENT pointer.
-    #[snafu(display("Commit conflict: expected version {expected}, but CURRENT is {found}"))]
+    /// CURRENT changed. Equal versions mean S3 vacuum invalidated this operation.
+    #[snafu(display(
+        "Commit conflict: {}",
+        if expected == found {
+            format!("S3 vacuum changed CURRENT at version {found}. Please restart the operation.")
+        } else {
+            format!("expected version {expected}, but CURRENT is {found}")
+        }
+    ))]
     Conflict {
         /// The version the caller expected to be current.
         expected: u64,
@@ -390,17 +397,15 @@ pub enum CommitError {
         cleanup_error: Box<StorageError>,
     },
 
-    /// CURRENT was replaced, but synchronizing its directory failed.
+    /// CURRENT may be visible, but durable publication could not be confirmed.
     ///
     /// The commit may be visible. Its referenced files are preserved; reopen
     /// and reconcile before retrying instead of assuming rollback.
-    #[snafu(display(
-        "Commit was published but durability is uncertain at {commit_path}: {source}"
-    ))]
+    #[snafu(display("Commit publication is uncertain at {commit_path}: {source}"))]
     PublicationUncertain {
-        /// Path of the commit whose CURRENT update may not survive power loss.
+        /// Path of the commit whose publication could not be confirmed.
         commit_path: String,
-        /// Directory synchronization failure after publication.
+        /// Failure during pointer publication or directory synchronization.
         #[snafu(source(from(StorageError, Box::new)), backtrace)]
         source: Box<StorageError>,
     },

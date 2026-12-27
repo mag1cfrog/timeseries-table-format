@@ -15,6 +15,7 @@ use arrow::{
     datatypes::{Field, TimeUnit},
 };
 use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
+use std::fs::File;
 use std::{
     collections::HashMap,
     fs,

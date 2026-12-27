@@ -12,7 +12,7 @@ time-based segment pruning.
 - `metadata`: pure metadata model + validation (logical schema, table metadata, segment types). No IO.
 - `transaction_log`: append-only metadata log APIs (OCC) + table state materialization.
 - `table`: user-facing `TimeSeriesTable` API (create/open/append/update_rows/scan).
-- `storage`: local backend + table-root IO helpers.
+- `storage`: local and optional S3 backends with table-root IO helpers.
 - `coverage`: coverage math and gap analysis.
 - `formats`: format-specific helpers (currently `formats::parquet`).
 - `datafusion` (optional): DataFusion `TableProvider` and pruning integration.
@@ -23,7 +23,7 @@ See the [DataFusion integration guide](DATAFUSION.md) for setup and examples.
 - **Transaction log + metadata**: versioned commits, optimistic concurrency, table schema.
 - **Segment metadata**: min/max timestamps, row counts, file format, coverage sidecars.
 - **Coverage math**: RoaringBitmap overlap checks and gap analysis over index interval IDs.
-- **Storage access**: local filesystem backend and atomic IO helpers.
+- **Storage access**: local filesystem operations and [S3 conditional commits](../../docs-site/docs/guides/s3.md).
 - **User API**: create/open/append/update_rows/scan plus coverage/gap queries.
 
 ## On-disk layout (local backend)
@@ -65,13 +65,13 @@ Log actions:
 
 ## Table lifecycle
 ### Create
-`TimeSeriesTable::create` validates `TableMeta`, writes the initial
-`UpdateTableMeta` commit, then rebuilds `TableState`.
+`TimeSeriesTable::create` validates `TableMeta`, publishes the initial
+`UpdateTableMeta` commit and returns its version 1 snapshot.
 
 ### Open
 
 `TimeSeriesTable::open` restores the latest published checkpoint and replays subsequent
-commits through `CURRENT`. For example, if `LATEST` contains `2` and `CURRENT` contains
+commits through `CURRENT`. For example, on a local table, if `LATEST` contains `2` and `CURRENT` contains
 `5`, the reader loads checkpoint 2 and commits 3 through 5. With no `LATEST` pointer,
 replay starts at commit 1. An invalid pointer, a missing or unreadable published
 checkpoint, or a missing subsequent commit causes the read to fail. Empty logs return

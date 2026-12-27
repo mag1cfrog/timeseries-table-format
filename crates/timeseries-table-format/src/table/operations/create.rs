@@ -77,8 +77,7 @@ impl TimeSeriesTable {
     /// Create a new time-series table at the given location.
     ///
     /// This validates the requested metadata, verifies that the target has no
-    /// commits, publishes the initial metadata commit, and rebuilds the state
-    /// returned to the caller.
+    /// commits, publishes the initial metadata commit, and returns that snapshot.
     /// Existing roots follow the namespace durability contract documented on
     /// [`crate::storage::StorageLocation::Local`].
     #[tracing::instrument(
@@ -120,6 +119,7 @@ impl TimeSeriesTable {
             tracing::Span::current().record("index_kind", index.kind.name());
 
             let log = TransactionLogStore::new(location);
+            log.ensure_writable()?;
             let current_version = log
                 .load_current_version()
                 .await
@@ -142,10 +142,14 @@ impl TimeSeriesTable {
             tracing::Span::current().record("committed_version", new_version);
             debug_assert_eq!(new_version, 1);
 
-            let state = log
-                .rebuild_table_state()
-                .await
-                .map_err(CreateTableError::from)?;
+            // The committed snapshot is known. A second read could fail after
+            // successful publication or return a concurrent writer's version.
+            let state = crate::transaction_log::TableState {
+                version: new_version,
+                table_meta,
+                segments: Default::default(),
+                table_coverage: None,
+            };
             let table = Self { log, state, index };
             tracing::info!(
                 name: "table.create",
@@ -176,7 +180,7 @@ mod tests {
     use super::*;
     use crate::{
         metadata::protocol::TABLE_PROTOCOL_VERSION,
-        storage::{StorageLocation, layout},
+        storage::layout,
         table::test_util::{
             TestResult, TraceCapture, assert_capture_excludes, assert_debug_span, captured_span,
             make_basic_table_meta,
@@ -240,7 +244,7 @@ mod tests {
             TABLE_PROTOCOL_VERSION
         );
         assert!(table.state().segments.is_empty());
-        let StorageLocation::Local(root) = table.location().storage();
+        let root = table.location().storage().local_root()?;
         assert!(root.join(layout::log_rel_dir()).is_dir());
         assert_eq!(
             tokio::fs::read_to_string(root.join(layout::current_rel_path()))

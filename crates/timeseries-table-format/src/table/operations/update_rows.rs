@@ -11,7 +11,7 @@ use super::{
 use crate::{
     coverage::io::CoverageSidecarError,
     metadata::protocol::TableProtocolError,
-    storage::{StorageError, StorageLocation},
+    storage::StorageError,
     table::{TableError, TimeSeriesTable},
     transaction_log::{CommitError, LogAction, checked_next_version},
 };
@@ -106,6 +106,16 @@ pub enum UpdateRowsError {
 }
 
 impl TimeSeriesTable {
+    /// Check storage and protocol support before importing an update stream.
+    ///
+    /// This checks the opened snapshot without contacting storage. The update
+    /// still validates the requested version against the current table.
+    pub fn ensure_update_supported(&self) -> Result<(), UpdateRowsError> {
+        self.log.ensure_writable()?;
+        self.ensure_write_compatible()?;
+        Ok(())
+    }
+
     /// Atomically assign selected existing payload columns using complete row keys.
     ///
     /// The source schema contains exactly the configured entity columns, the raw
@@ -146,7 +156,7 @@ impl TimeSeriesTable {
             if expected_version == 0 {
                 return Err(UpdateRowsError::ZeroVersion);
             }
-            self.ensure_write_compatible()?;
+            self.ensure_update_supported()?;
             if self.state.version != expected_version {
                 return Err(UpdateRowsError::SnapshotMismatch {
                     expected: expected_version,
@@ -186,7 +196,9 @@ impl TimeSeriesTable {
 
     fn update_snapshot_input_missing(&self, error: &UpdateRowsError) -> bool {
         let missing_segment = |path: &std::path::Path, source: &std::io::Error| {
-            let StorageLocation::Local(root) = self.location().storage();
+            let Ok(root) = self.location().storage().local_root() else {
+                return false;
+            };
             source.kind() == std::io::ErrorKind::NotFound
                 && path.strip_prefix(root).is_ok_and(|relative| {
                     self.state
@@ -206,12 +218,21 @@ impl TimeSeriesTable {
         };
         match error {
             UpdateRowsError::Preparation {
+                source:
+                    PrepareError::Storage {
+                        source: StorageError::NotFound { .. },
+                    },
+            } => true,
+            UpdateRowsError::Preparation {
                 source: PrepareError::Io { path, source },
             } => missing_segment(path, source),
             UpdateRowsError::Preparation {
                 source: PrepareError::DeletionVector { source },
             } => missing_sidecar(source),
             UpdateRowsError::Rewrite { source } => match source.as_ref() {
+                RewriteError::Storage {
+                    source: StorageError::NotFound { .. },
+                } => true,
                 RewriteError::Io { path, source } => missing_segment(path, source),
                 RewriteError::Sidecar { source } => missing_sidecar(source),
                 _ => false,

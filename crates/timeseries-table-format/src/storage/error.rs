@@ -6,10 +6,17 @@ use snafu::{Backtrace, prelude::*};
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 pub enum StorageBackendError {
-    /// Local filesystem operation failed.
-    #[snafu(display("Filesystem error: {source}"))]
+    /// The backend cannot safely perform the requested operation.
+    #[cfg(feature = "s3")]
+    #[snafu(display(
+        "operation requires local storage or a writable S3 table (copied local logs are read-only)"
+    ))]
+    ReadOnly,
+    /// File I/O failed. For an S3 request, [io::Error::get_ref] exposes
+    /// the underlying object store error.
+    #[snafu(display("{source}"))]
     Filesystem {
-        /// Underlying filesystem error.
+        /// Underlying I/O error.
         source: io::Error,
     },
 }

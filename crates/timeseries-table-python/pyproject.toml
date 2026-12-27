@@ -1,7 +1,7 @@
 [project]
 name = "timeseries-table-format"
 dynamic = ["version"]
-description = "Local time-series tables with coverage tracking and atomic keyed updates (Python bindings)."
+description = "Local and S3 time-series tables with coverage tracking and atomic keyed updates (Python bindings)."
 readme = "README.md"
 requires-python = ">=3.10"
 classifiers = [

@@ -738,6 +738,7 @@ impl TimeSeriesTable {
         let mut compaction_files = CompactionFiles::default();
         let result: Result<OptimizeOutcome, OptimizeError> = async {
             let starting_version = self.state.version;
+            self.log.ensure_writable()?;
             let plan = self.plan_rewrites(pack_entities, target_bytes).await?;
             if budget != OptimizeBudget::default() {
                 let estimate = plan.estimate(self).await?;
@@ -766,7 +767,7 @@ impl TimeSeriesTable {
                 compaction_files = staged.files;
                 added.extend(staged.groups.into_iter().map(|group| group.output));
             }
-            for source in plan.masked {
+            for &source in &plan.masked {
                 let schema =
                     crate::metadata::schema_compat::require_table_schema(&self.state.table_meta)?;
                 let mut files = Vec::new();
@@ -841,11 +842,12 @@ impl TimeSeriesTable {
             }
             report.committed_version = self
                 .log
-                .publish_commit(
+                .publish_commit_with_shared_coverage(
                     starting_version,
                     "optimize",
                     actions,
                     Default::default(),
+                    &plan.masked,
                     || {
                         for (_, guard) in &mut rewrite_files {
                             guard.disarm();

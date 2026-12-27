@@ -289,11 +289,30 @@ mod _native {
         py_error_with_table_root(py, table_root, message, py_err)
     }
 
+    // S3 credentials belong in the client's configuration. Invalid userinfo
+    // and signed URLs can otherwise end up in both the message and attributes.
+    fn diagnostic_root(root: &str) -> &str {
+        if let Some((scheme, rest)) = root.split_once("://")
+            && scheme.eq_ignore_ascii_case("s3")
+            && (rest.contains(['?', '#'])
+                || rest.split('/').next().is_some_and(|s| s.contains('@')))
+        {
+            return "s3://<redacted>";
+        }
+        root
+    }
+
     fn storage_error_to_py_with_root(
         py: Python<'_>,
         table_root: &str,
         err: timeseries_table_format::storage::StorageError,
     ) -> PyErr {
+        let root = diagnostic_root(table_root);
+        if root != table_root {
+            let message = "Expected s3://bucket/prefix without credentials, query or fragment";
+            let error = crate::error_map::new_storage_py_error(py, message.into(), Some(root));
+            return py_error_with_table_root(py, root, message.into(), error);
+        }
         let message = err.to_string();
         let py_err = storage_error_to_py(py, &err);
         py_error_with_table_root(py, table_root, message, py_err)
@@ -853,7 +872,7 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
         /// name:
         ///     SQL table name to register under.
         /// table_root:
-        ///     Filesystem directory containing the table (created by `TimeSeriesTable.create`).
+        ///     Local directory or S3 URI containing the table.
         ///
         /// Notes
         /// -----
@@ -1985,7 +2004,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         now.trunc_subsecs(6) - TimeDelta::days(i64::from(CoreTable::DEFAULT_VACUUM_RETENTION_DAYS))
     }
 
-    /// Local filesystem time-series table rooted at `table_root`.
+    /// Time-series table rooted at a local directory or an S3 URI.
     ///
     /// Use `TimeSeriesTable` for table lifecycle operations (create/open/append Arrow data). For SQL
     /// querying across one or more registered tables, use `Session`.
@@ -2032,7 +2051,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// Parameters
         /// ----------
         /// table_root:
-        ///     Filesystem directory where the table will be created.
+        ///     Local directory or S3 URI where the table will be created.
         /// index_column:
         ///     Name of the ascending ordered-index column.
         /// index_type:
@@ -2078,13 +2097,14 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             };
 
             let invalid = |field: &str, reason: String| {
+                let table_root = diagnostic_root(&table_root);
                 let msg = format!(
                     "invalid {field} for index_type {index_type:?} \
                      (table_root={table_root}): {reason}"
                 );
                 let py_err = TimeseriesTableError::new_err(msg);
                 let exc = py_err.value(py);
-                let _ = exc.setattr("table_root", table_root.clone());
+                let _ = exc.setattr("table_root", table_root);
                 let _ = exc.setattr("index_type", index_type.clone());
                 py_err
             };
@@ -2490,7 +2510,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             columns: &Bound<'_, PyAny>,
             expected_version: &Bound<'_, PyAny>,
         ) -> PyResult<UpdateRowsReport> {
-            use timeseries_table_format::{TableError, UpdateRowsError};
+            use timeseries_table_format::TableError;
 
             let table_root = self.table_root.clone();
             let entity_columns = self.inner.index_spec().entity_columns.clone();
@@ -2528,11 +2548,11 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             let (columns, version) = representation().map_err(|error| {
                 py_error_with_table_root(py, &table_root, error.to_string(), error)
             })?;
-            self.inner.ensure_write_compatible().map_err(|source| {
+            self.inner.ensure_update_supported().map_err(|source| {
                 map_error(
                     py,
                     TableError::UpdateRows {
-                        source: Box::new(UpdateRowsError::from(source)),
+                        source: Box::new(source),
                     },
                 )
             })?;
@@ -2768,8 +2788,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         ///
         /// An explicit cutoff must be timezone-aware and must not be in the future. Files modified at
         /// or after it are retained. Choose a window long enough for active readers and writers.
-        /// Apply rechecks file size and modification time before deletion. It preserves
-        /// transaction-log files and commit history.
+        /// Apply rechecks size and modification time, plus the ETag on S3. Vacuum preserves
+        /// published history. On S3 it can also remove expired, unpublished commit attempts.
         ///
         /// Parameters
         /// ----------
@@ -2790,7 +2810,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// TimeseriesTableError
         ///     If retained history cannot be validated or storage access fails. Exceptions include
         ///     a `table_root` attribute. A deletion failure raises `VacuumApplyError`, whose
-        ///     `partial_report` records deletions completed before the failure.
+        ///     `partial_report` records confirmed deletions, including successes in a partially
+        ///     failed S3 batch. Run a fresh preview if the outcome of a request is unknown.
         /// TypeError
         ///     If an explicit cutoff is not a timezone-aware `datetime.datetime`.
         /// ValueError

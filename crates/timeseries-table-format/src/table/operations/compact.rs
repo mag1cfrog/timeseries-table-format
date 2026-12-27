@@ -57,6 +57,7 @@ impl TimeSeriesTable {
         &mut self,
         target: Option<NonZeroU64>,
     ) -> Result<CompactReport, CompactError> {
+        self.log.ensure_writable()?;
         self.ensure_write_compatible()?;
         let starting_version = self.state.version;
         self.log.check_current_version(starting_version).await?;

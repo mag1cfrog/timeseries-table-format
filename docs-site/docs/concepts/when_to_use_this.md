@@ -1,6 +1,6 @@
 # Decide if this project fits
 
-`timeseries-table-format` manages local time-series tables built
+`timeseries-table-format` manages time-series tables built
 from immutable Parquet segments. It tracks coverage, rejects overlapping appends by default, and
 queries committed segments with DataFusion SQL.
 
@@ -20,8 +20,8 @@ Use it when:
   tool such as DuckDB or Polars.
 - You need frequent low-latency point updates or a central database server. Use a database;
   keyed updates here rewrite affected Parquet segments.
-- You need object storage, column dropping/renaming, automatic schema merging, or merge operations.
+- You need column dropping/renaming, automatic schema merging, or merge operations.
   Use a lakehouse format designed for those workflows.
 
-The current release supports local filesystems, append ingestion, and explicit keyed updates. If
+You can append and update rows on local filesystems and [S3](../guides/s3.md). If
 that matches your workload, continue with [Installation](../install.md).

@@ -18,13 +18,18 @@ use snafu::ResultExt;
 use uuid::Uuid;
 
 use super::{LocalFinish, LocalSink, OutputLocation, OutputSink, OutputSinkInner};
-use crate::storage::{OtherIoSnafu, StorageBackendError, StorageResult, join_local};
+use crate::storage::{
+    OtherIoSnafu, StorageBackendError, StorageResult, normalize_relative_storage_path,
+};
 
 impl OutputLocation {
     /// Stage a private sibling of the destination and reclaim abandoned attempts.
     /// Cleanup requires directory listing access and skips attempts the caller cannot lock or remove.
     pub async fn open_export_sink(&self) -> StorageResult<OutputSink> {
-        let dest = join_local(&self.storage, &self.rel_path)?;
+        // OutputLocation can be constructed directly. An export must never
+        // finish in an S3 writer's temporary staging directory.
+        let root = self.storage.local_root()?;
+        let dest = root.join(normalize_relative_storage_path(&self.rel_path)?.1);
         #[cfg(not(unix))]
         crate::storage::create_parent_dir(&self.storage, &dest).await?;
         let sink = open_export(&dest)

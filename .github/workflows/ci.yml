@@ -222,6 +222,7 @@ jobs:
               exit 1
             fi
           done
+          cargo check --locked -p timeseries-table-format --no-default-features --features s3
           cargo check --locked -p timeseries-table-format --no-default-features --features cli --bin tstable
 
       - name: clippy

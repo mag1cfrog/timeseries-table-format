@@ -8,9 +8,34 @@ use snafu::Snafu;
 
 pub type CliResult<T> = std::result::Result<T, CliError>;
 
+// Both create and the interactive shell use this diagnostic. A lost
+// response can leave a published table even when the command exits nonzero.
+fn creation_outcome(error: &TableError) -> &'static str {
+    use timeseries_table_format::{table::CreateTableError, transaction_log::CommitError};
+
+    if let TableError::Create { source } = error {
+        match source.as_ref() {
+            CreateTableError::Commit {
+                source:
+                    CommitError::PublicationUncertain { .. } | CommitError::AmbiguousOutcome { .. },
+            } => {
+                return "is uncertain. The table may already exist. Check its history before retrying.";
+            }
+            CreateTableError::AlreadyExists { .. } => {
+                return "failed because the table already exists.";
+            }
+            _ => {}
+        }
+    }
+    "failed. Check the table location and write permissions."
+}
+
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum CliError {
+    #[snafu(display("Table URIs must use valid UTF-8"))]
+    NonUtf8TableUri,
+
     #[snafu(display("Failed to initialize CLI diagnostics: {reason}"))]
     DiagnosticsInitialization { reason: String },
 
@@ -27,10 +52,7 @@ pub enum CliError {
         reason: String,
     },
 
-    #[snafu(display(
-        "Failed to create timeseries table at {table}. \
-         Ensure the directory is writable."
-    ))]
+    #[snafu(display("Table creation at {table} {}", creation_outcome(source)))]
     CreateTable {
         table: String,
         #[snafu(source(from(TableError, Box::new)), backtrace)]
@@ -195,6 +217,29 @@ mod tests {
             ErrorCompat::backtrace(&error).expect("CLI backtrace"),
             table_backtrace
         ));
+    }
+
+    #[test]
+    fn uncertain_create_tells_the_operator_to_check_history_before_retrying() {
+        use timeseries_table_format::{table::CreateTableError, transaction_log::CommitError};
+
+        let storage =
+            StorageLocation::parse("unknown://sensitive-response").expect_err("unsupported scheme");
+        let error = CliError::CreateTable {
+            table: "s3://bucket/table".to_owned(),
+            source: Box::new(TableError::Create {
+                source: Box::new(CreateTableError::Commit {
+                    source: CommitError::PublicationUncertain {
+                        commit_path: "_timeseries_log/commits/1.json".into(),
+                        source: Box::new(storage),
+                    },
+                }),
+            }),
+        };
+        let message = error.to_string();
+        assert!(message.contains("uncertain"));
+        assert!(message.contains("history before retrying"));
+        assert!(!message.contains("sensitive-response"));
     }
 
     #[test]

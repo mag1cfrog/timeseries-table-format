@@ -14,7 +14,8 @@ use timeseries_table_format::{
         index::{IndexKind, IndexSpec},
         table::TableMeta,
     },
-    table::TimeSeriesTable,
+    storage::StorageLocation,
+    table::{OpenTableError, TableError, TimeSeriesTable},
 };
 use tokio::{
     io::{stderr, stdout},
@@ -226,12 +227,18 @@ fn prompt_line(prompt: &str) -> CliResult<String> {
         })?;
 
     let mut input = String::new();
-    io::stdin()
+    let count = io::stdin()
         .read_line(&mut input)
         .map_err(|e| CliError::PathInvariantNoSource {
             message: format!("failed to read input: {e}"),
             path: None,
         })?;
+    if count == 0 {
+        return Err(CliError::PathInvariantNoSource {
+            message: "end of input while setting up the shell".into(),
+            path: None,
+        });
+    }
     Ok(input.trim_end_matches(['\r', '\n']).to_string())
 }
 
@@ -262,7 +269,7 @@ fn prompt_optional(prompt: &str) -> CliResult<Option<String>> {
     }
 }
 
-async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
+async fn create_table_interactive(table_root: &Path) -> CliResult<TimeSeriesTable> {
     println!("table not found; creating new table...");
     let index_column = prompt_trimmed_non_empty("index column name: ")?;
     let index_type = loop {
@@ -325,14 +332,14 @@ async fn create_table_interactive(table_root: &Path) -> CliResult<()> {
     };
     let meta = TableMeta::new_time_series(index);
     let location = parse_table_root(table_root)?;
-    TimeSeriesTable::create(location, meta)
+    let table = TimeSeriesTable::create(location, meta)
         .await
         .context(CreateTableSnafu {
             table: table_root.display().to_string(),
         })?;
 
     println!("created table at {}", table_root.display());
-    Ok(())
+    Ok(table)
 }
 
 fn parse_shell_append(mut input: &str) -> Result<(AppendOptions, &Path), String> {
@@ -411,6 +418,7 @@ async fn append_first_segment(table_root: &Path, table: &mut TimeSeriesTable) ->
     Ok(())
 }
 
+#[cfg(test)]
 async fn build_context(
     table_root: PathBuf,
     backend: BackendArg,
@@ -421,6 +429,14 @@ async fn build_context(
     // Cached mutable table handle for refresh/append.
     let table = open_table(location, table_root.as_path()).await?;
 
+    context_from_table(table_root, backend, table).await
+}
+
+async fn context_from_table(
+    table_root: PathBuf,
+    backend: BackendArg,
+    table: TimeSeriesTable,
+) -> CliResult<(ShellContext, String)> {
     // Cached query session built from the same in-memory table snapshot.
     let engine = make_engine(backend.into(), table_root.as_path());
     let session = engine.prepare_session_from_table(&table).await?;
@@ -1142,19 +1158,25 @@ fn open_shell(
         None => prompt_path("table root path: ")?,
     };
 
-    if !table_log_exists(&table_root) {
-        handle.block_on(create_table_interactive(&table_root))?;
-    }
-
     let location = parse_table_root(&table_root)?;
-    let mut table = handle.block_on(open_table(location, table_root.as_path()))?;
+    let mut table = match handle.block_on(open_table(location.clone(), &table_root)) {
+        Ok(table) => table,
+        Err(CliError::OpenTable { source, .. })
+            if matches!(source.as_ref(), TableError::Open { source }
+                if matches!(source.as_ref(), OpenTableError::EmptyTable))
+                && !matches!(location.storage(), StorageLocation::Local(root) if table_log_exists(root)) =>
+        {
+            handle.block_on(create_table_interactive(&table_root))?
+        }
+        Err(error) => return Err(error),
+    };
 
     if table.state().table_meta.logical_schema().is_none() {
         println!("table has no schema yet; please append the first segment.");
         handle.block_on(append_first_segment(&table_root, &mut table))?;
     }
 
-    handle.block_on(build_context(table_root, backend))
+    handle.block_on(context_from_table(table_root, backend, table))
 }
 
 fn append_session_history(
@@ -1212,7 +1234,11 @@ async fn run_shell(
     table_name: String,
     history: Option<PathBuf>,
 ) -> CliResult<()> {
-    let history_path = history.unwrap_or_else(|| ctx.table_root.join(".ts_table_history"));
+    let history_path = history.or_else(|| match ctx.table.location().storage() {
+        StorageLocation::Local(root) => Some(root.join(".ts_table_history")),
+        #[cfg(feature = "s3")]
+        StorageLocation::S3(_) => None,
+    });
 
     // rustyline editor
     let mut rl = DefaultEditor::new().map_err(|e| CliError::PathInvariantNoSource {
@@ -1220,7 +1246,9 @@ async fn run_shell(
         path: None,
     })?;
 
-    if let Err(e) = rl.load_history(&history_path) {
+    if let Some(history_path) = &history_path
+        && let Err(e) = rl.load_history(history_path)
+    {
         write_output(
             stderr(),
             &format!(
@@ -1287,7 +1315,9 @@ async fn run_shell(
         }
     }
 
-    if let Err(e) = append_session_history(&mut rl, &history_path, added) {
+    if let Some(history_path) = &history_path
+        && let Err(e) = append_session_history(&mut rl, history_path, added)
+    {
         write_output(
             stderr(),
             &format!(

@@ -30,13 +30,9 @@
 //!
 //! # Adding a backend
 //!
-//! Only local storage is supported today. A new backend must preserve the
-//! contracts callers rely on: exclusive creation, commit/recovery coordination,
-//! publication outcome reporting, durability and cancellation-safe cleanup.
-//! Unsupported capabilities must fail explicitly, never return a no-op guard or
-//! silently weaken a guarantee. Local locks, renames and directory syncs do not
-//! supply those guarantees for an object store; adding S3 requires its own safe
-//! coordination and publication strategy behind this boundary.
+//! Local storage coordinates publication with a lock and atomic rename.
+//! S3 stages files locally, creates immutable objects and publishes one
+//! conditional CURRENT update. Only vacuum deletes published S3 objects.
 mod error;
 pub use error::*;
 
@@ -44,6 +40,13 @@ pub(crate) mod layout;
 
 mod io;
 pub(crate) use io::*;
+
+#[cfg(feature = "s3")]
+mod s3;
+#[cfg(feature = "s3")]
+pub(crate) use s3::Publication;
+#[cfg(feature = "s3")]
+pub use s3::S3Location;
 
 mod table_location;
 pub use table_location::*;
@@ -84,14 +87,17 @@ pub enum StorageLocation {
     /// Complete interrupted or concurrent initial root setup durably before
     /// adopting an existing root; storage cannot infer its history from existence.
     Local(PathBuf),
-    // Future:
-    // S3 { bucket: string, prefix: string },
+    /// Amazon S3 bucket and table prefix.
+    #[cfg(feature = "s3")]
+    S3(S3Location),
 }
 
 impl std::fmt::Display for StorageLocation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Local(root) => root.display().fmt(formatter),
+            #[cfg(feature = "s3")]
+            Self::S3(root) => formatter.write_str(&root.uri),
         }
     }
 }
@@ -103,8 +109,12 @@ impl StorageLocation {
     }
 
     /// Parse a user-facing table location into a StorageLocation.
-    /// v0.1: only local filesystem paths are supported.
+    /// With the `s3` feature, `s3://bucket/prefix` selects an S3 table.
     pub fn parse(text: &str) -> StorageResult<Self> {
+        #[cfg(feature = "s3")]
+        if let Some(root) = text.strip_prefix("s3://") {
+            return S3Location::parse(root).map(Self::S3);
+        }
         if text.trim().is_empty() {
             return Err(OtherIoSnafu {
                 path: "<empty table location>".to_string(),
@@ -143,8 +153,15 @@ impl StorageLocation {
                 .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.');
 
             if scheme_ok {
+                // The S3 parser never ran for unsupported spellings or builds
+                // without S3. The original URI may still contain credentials.
+                let path = if scheme.eq_ignore_ascii_case("s3") {
+                    "s3://"
+                } else {
+                    text
+                };
                 return Err(OtherIoSnafu {
-                    path: text.to_string(),
+                    path: path.to_string(),
                 }
                 .into_error(StorageBackendError::from(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
@@ -154,6 +171,46 @@ impl StorageLocation {
         }
 
         Ok(StorageLocation::local(text))
+    }
+
+    /// Check backend write support before inspecting input or replaying history.
+    pub(crate) fn ensure_writable(&self) -> StorageResult<()> {
+        match self {
+            Self::Local(_) => Ok(()),
+            #[cfg(feature = "s3")]
+            Self::S3(root) => root.ensure_writable(),
+        }
+    }
+
+    #[cfg(feature = "s3")]
+    pub(crate) fn conditional_store(&self) -> Option<&S3Location> {
+        match self {
+            Self::Local(_) => None,
+            Self::S3(root) => Some(root),
+        }
+    }
+
+    /// Local files belong to the table. Remote writers use a private scratch
+    /// directory and upload only the immutable files named in a commit.
+    pub(crate) fn staging_root(&self) -> StorageResult<&std::path::Path> {
+        match self {
+            Self::Local(root) => Ok(root),
+            #[cfg(feature = "s3")]
+            Self::S3(root) => root.staging_root(),
+        }
+    }
+
+    pub(crate) fn local_root(&self) -> StorageResult<&std::path::Path> {
+        match self {
+            Self::Local(root) => Ok(root),
+            #[cfg(feature = "s3")]
+            Self::S3(root) => Err(OtherIoSnafu { path: &root.uri }.into_error(
+                StorageBackendError::from(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "operation requires a local filesystem path",
+                )),
+            )),
+        }
     }
 }
 
@@ -181,8 +238,8 @@ mod tests {
 
     #[test]
     fn parse_rejects_unsupported_scheme() {
-        let err =
-            StorageLocation::parse("s3://bucket/path").expect_err("expected unsupported scheme");
+        let err = StorageLocation::parse("unknown://bucket/path")
+            .expect_err("expected unsupported scheme");
         match err {
             StorageError::OtherIo {
                 source: StorageBackendError::Filesystem { source },
@@ -195,14 +252,25 @@ mod tests {
     }
 
     #[test]
+    fn rejected_s3_roots_never_echo_credentials_even_without_s3_support() {
+        for scheme in ["s3", "S3"] {
+            for root in [
+                "user:private-value@bucket/path",
+                "bucket/path?signature=private-value",
+            ] {
+                let input = format!("{scheme}://{root}");
+                let error = StorageLocation::parse(&input).expect_err("invalid S3 URI");
+                assert!(!error.to_string().contains("private-value"));
+                assert!(!format!("{error:?}").contains("private-value"));
+            }
+        }
+    }
+
+    #[test]
     fn parse_accepts_local_path() -> TestResult {
         let loc = StorageLocation::parse("/tmp/table")?;
         assert_eq!(loc.to_string(), "/tmp/table");
-        match loc {
-            StorageLocation::Local(p) => {
-                assert_eq!(p, PathBuf::from("/tmp/table"));
-            }
-        }
+        assert_eq!(loc.local_root()?, std::path::Path::new("/tmp/table"));
         Ok(())
     }
 }

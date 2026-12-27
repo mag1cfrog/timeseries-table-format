@@ -1,6 +1,10 @@
 # Table root layout
 
-A time-series table is stored under a local directory called the *table root*.
+A *table root* is a local directory or an [S3 prefix](../guides/s3.md).
+The examples below show the local layout. Native S3 tables store each attempted
+commit under `_timeseries_log/commits/<version>-<uuid>.json`. Their JSON
+`CURRENT` pointer names the winning commit and holds the retention boundary.
+They use conditional writes in place of local lock files.
 
 You typically create it with `TimeSeriesTable.create(table_root=...)` and later open it with
 `TimeSeriesTable.open(table_root)`.
@@ -38,7 +42,10 @@ paths, including symlinks.
 
 ## Files vacuum can remove
 
-Vacuum starts its scans at `data/` and `_coverage/`, following either path if it is a symlink.
+On S3, vacuum also checks `_timeseries_log/commits/` for expired, unpublished attempts.
+It keeps the full chain of published commits.
+
+Local vacuum starts its scans at `data/` and `_coverage/`, following either path if it is a symlink.
 During each scan it skips symlink entries. For example, if `data/_managed/append` links to
 a directory outside the table, vacuum leaves the old Parquet files there after compaction
 and omits them from its report.
@@ -64,19 +71,20 @@ files. Keep user-owned append sources outside these reserved paths.
 
 ## Checkpoint files
 
-After the Rust API publishes a checkpoint at version 2, `_timeseries_log/checkpoints/LATEST`
+On a local table, after the Rust API publishes a checkpoint at version 2, `_timeseries_log/checkpoints/LATEST`
 contains `2` and the corresponding file is `0000000002.checkpoint.parquet` in the same
-directory. Python reads the checkpoint automatically when opening the table, then reads
+directory. Native S3 tables use `<version>-<commit-uuid>` in `LATEST` to identify the exact
+commit behind the checkpoint. Python reads the checkpoint automatically when opening the table, then reads
 any later commits through `_timeseries_log/CURRENT`. Keep the checkpoint files and the
 transaction log together when copying a table root.
 
-The commit writer and checkpoint writer each reserve a file named `WRITE_LOCK.pending.tmp`
+On local storage, the commit writer and checkpoint writer each reserve a file named `WRITE_LOCK.pending.tmp`
 beside their respective `WRITE_LOCK`. If a writer stops before renaming its temporary file,
 the next writer to acquire that lock removes the leftover file.
 
 ## Snapshot retention
 
-When an applied vacuum expires snapshots, it writes the oldest retained version to
+On local storage, an applied vacuum writes the oldest retained version to
 `_timeseries_log/OLDEST_RETAINED` before deleting any files. For example, a value of
 `6` means versions 1 through 5 have expired. Their commits still appear in history.
 Tables start at version 1 and need no retention file until the boundary advances.

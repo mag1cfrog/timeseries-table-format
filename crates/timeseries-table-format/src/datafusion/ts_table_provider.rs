@@ -75,7 +75,8 @@ struct Cache {
 #[derive(Debug)]
 struct TableReaderFactory {
     inner: DefaultParquetFileReaderFactory,
-    table_schema: SchemaRef,
+    table_schema: Option<SchemaRef>,
+    _scan_store: Arc<crate::storage::ScanStore>,
 }
 
 impl ParquetFileReaderFactory for TableReaderFactory {
@@ -86,6 +87,11 @@ impl ParquetFileReaderFactory for TableReaderFactory {
         metadata_size_hint: Option<usize>,
         metrics: &ExecutionPlanMetricsSet,
     ) -> DFResult<Box<dyn AsyncFileReader + Send>> {
+        let Some(schema) = &self.table_schema else {
+            return self
+                .inner
+                .create_reader(partition_index, file, metadata_size_hint, metrics);
+        };
         let path = file.object_meta.location.to_string();
         let expected_rows = file
             .extensions
@@ -96,7 +102,7 @@ impl ParquetFileReaderFactory for TableReaderFactory {
             .create_reader(partition_index, file, metadata_size_hint, metrics)?;
         Ok(Box::new(TableReader {
             inner,
-            table_schema: Arc::clone(&self.table_schema),
+            table_schema: Arc::clone(schema),
             path,
             expected_rows,
         }))
@@ -430,10 +436,12 @@ impl TableProvider for TsTableProvider {
         };
 
         // Build Parquet scan plan (DataSourceExec + ParquetSource)
-        let (object_store_url, table_prefix) = self
-            .table
-            .location()
-            .scan_object_store(state.runtime_env())?;
+        let scan_store = Arc::new(
+            self.table
+                .location()
+                .scan_object_store(state.runtime_env())?,
+        );
+        let table_prefix = &scan_store.prefix;
         let selected =
             self.prune_segments_by_metadata(segments, &metadata_filters, &pruning_predicate)?;
         span.record("selected_segments", selected.len());
@@ -483,15 +491,17 @@ impl TableProvider for TsTableProvider {
         let scan_config = |groups, validate_footer, limit| -> DFResult<_> {
             let mut source = ParquetSource::new(Arc::clone(&self.schema))
                 .with_predicate(Arc::clone(&exact_predicate));
-            if validate_footer || schema_has_metadata {
-                let store = state.runtime_env().object_store(&object_store_url)?;
+            let validate = validate_footer || schema_has_metadata;
+            if validate || scan_store.is_private() {
+                let store = state.runtime_env().object_store(&scan_store.url)?;
                 source = source.with_parquet_file_reader_factory(Arc::new(TableReaderFactory {
                     inner: DefaultParquetFileReaderFactory::new(store),
-                    table_schema: Arc::clone(&self.schema),
+                    table_schema: validate.then(|| Arc::clone(&self.schema)),
+                    _scan_store: scan_store.clone(),
                 }));
             }
             Ok(
-                FileScanConfigBuilder::new(object_store_url.clone(), Arc::new(source))
+                FileScanConfigBuilder::new(scan_store.url.clone(), Arc::new(source))
                     .with_projection_indices(projection.cloned())?
                     .with_file_groups(groups)
                     .with_limit(limit)

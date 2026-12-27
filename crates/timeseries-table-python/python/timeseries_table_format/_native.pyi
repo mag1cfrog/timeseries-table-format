@@ -334,7 +334,7 @@ class Session:
         name:
             SQL table name to register under.
         table_root:
-            Filesystem directory containing the table.
+            Local directory or S3 URI containing the table.
 
         Notes
         -----
@@ -447,7 +447,7 @@ class TimeSeriesTable:
         Parameters
         ----------
         table_root:
-            Filesystem directory where the table will be created.
+            Local directory or S3 URI where the table will be created.
         index_column:
             Name of the ascending ordered-index column.
         index_type:
@@ -721,10 +721,10 @@ class TimeSeriesTable:
         Omit `older_than` or pass None to use the default seven-day retention window.
         An explicit cutoff must be timezone-aware, must not be in the future, and should be older
         than the longest expected reader or writer duration. The default is a non-mutating dry-run.
-        Vacuum preserves transaction-log files and commit history.
+        Vacuum preserves published history. On S3 it can remove expired, unpublished commit attempts.
 
-        A deletion failure raises `VacuumApplyError`; its `partial_report` records deletions
-        completed before the failure.
+        A deletion failure raises `VacuumApplyError`. Its `partial_report` records confirmed
+        deletions, including successes in a partially failed S3 batch.
         """
         ...
 

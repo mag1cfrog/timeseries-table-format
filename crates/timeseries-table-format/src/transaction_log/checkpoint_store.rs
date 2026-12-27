@@ -79,6 +79,7 @@ pub enum CheckpointError {
 
 impl TransactionLogStore {
     pub(crate) async fn write_checkpoint(&self) -> Result<u64, CheckpointError> {
+        self.location().storage().ensure_writable()?;
         let (state, first_unknown_action) = self.replay_full_history().await?;
         state
             .table_meta
@@ -95,6 +96,10 @@ impl TransactionLogStore {
         state: TableState,
     ) -> Result<u64, CheckpointError> {
         let location = self.location().as_ref();
+        #[cfg(feature = "s3")]
+        if let Some(store) = location.conditional_store() {
+            return self.publish_remote_checkpoint(store, state).await;
+        }
         let lock =
             storage::try_acquire_publication_lock(location, &layout::checkpoint_lock_rel_path())
                 .await?
@@ -159,11 +164,71 @@ impl TransactionLogStore {
         Ok(version)
     }
 
+    #[cfg(feature = "s3")]
+    async fn publish_remote_checkpoint(
+        &self,
+        store: &storage::S3Location,
+        state: TableState,
+    ) -> Result<u64, CheckpointError> {
+        let version = state.version;
+        let pointer = self.read_checkpoint_pointer().await?;
+        let current = self.load_current_version().await?;
+        store.ensure_writable()?;
+        let latest = if let Some(contents) = pointer.as_deref() {
+            let published = store
+                .checkpoint_version(contents, current)
+                .await?
+                .ok_or_else(|| CheckpointError::InvalidLatest {
+                    contents: contents.to_owned(),
+                    current,
+                })?;
+            if published > version {
+                return Err(CheckpointError::Superseded {
+                    selected: version,
+                    published,
+                });
+            }
+            Some(published)
+        } else {
+            None
+        };
+        let path = layout::checkpoint_rel_path(version);
+        let (state, bytes) = spawn_blocking(move || {
+            let mut bytes = Vec::new();
+            encode_checkpoint(&state, &mut bytes).map(|_| (state, bytes))
+        })
+        .await
+        .map_err(codec_worker_error)
+        .flatten()
+        .context(checkpoint_error::ParquetSnafu { version })?;
+        if latest == Some(version) || !store.create_once(&path, bytes).await? {
+            let file = storage::open_regular_file(self.location().as_ref(), &path).await?;
+            let matches = spawn_blocking(move || {
+                decode_checkpoint(file, version).map(|stored| stored == state)
+            })
+            .await
+            .map_err(codec_worker_error)
+            .flatten()
+            .context(checkpoint_error::ParquetSnafu { version })?;
+            if !matches {
+                return Err(CheckpointError::StateMismatch { version });
+            }
+        }
+        if latest != Some(version)
+            && !store
+                .advance_checkpoint(pointer.as_deref(), version)
+                .await?
+        {
+            return Err(CheckpointError::InProgress);
+        }
+        Ok(version)
+    }
+
     async fn read_checkpoint_pointer(&self) -> storage::StorageResult<Option<String>> {
         let location = self.location().as_ref();
         let latest = layout::latest_checkpoint_rel_path();
         if storage::regular_file_exists(location, &latest).await? {
-            // A decimal u64 uses at most 20 digits. Leave room for surrounding whitespace.
+            // A u64, separator, commit UUID and newline fit within 64 bytes.
             return storage::read_bounded_string(location, &latest, 64)
                 .await
                 .map(Some);
@@ -184,8 +249,18 @@ impl TransactionLogStore {
         let Some(contents) = pointer else {
             return Ok((None, current));
         };
-        let version = parse_checkpoint_version(&contents, current)
-            .ok_or(CommitError::InvalidCheckpointPointer { contents, current })?;
+        #[cfg(feature = "s3")]
+        let version = if let Some(store) = self.location().storage().conditional_store() {
+            store
+                .checkpoint_version(&contents, current)
+                .await
+                .map_err(|source| CommitError::Storage { source })?
+        } else {
+            parse_checkpoint_version(&contents, current)
+        };
+        #[cfg(not(feature = "s3"))]
+        let version = parse_checkpoint_version(&contents, current);
+        let version = version.ok_or(CommitError::InvalidCheckpointPointer { contents, current })?;
         let file = storage::open_regular_file(
             self.location().as_ref(),
             &layout::checkpoint_rel_path(version),

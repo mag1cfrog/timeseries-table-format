@@ -18,14 +18,14 @@ TimeseriesTableError
 
 ## When you'll see each error
 
-**`StorageError`** - raised when the filesystem operation fails. Common causes: the table root
-directory doesn't exist, a file is missing, or a permissions problem. The error message includes
-the path that caused the problem.
+**`StorageError`** - a local or S3 operation failed. Check the reported path, the
+existence of the object and your access permissions.
 
 **`VacuumApplyError`** - raised when vacuum apply mode cannot delete a selected file. It inherits
-from `StorageError` and carries `path` for the failed table-relative path plus `partial_report` for
-the state of every candidate when deletion stopped. Entries marked `deleted` completed before the
-failure; entries still marked `removable` were not deleted.
+from `StorageError`. Its `path` identifies the first failed file or, if an entire S3 request
+failed, the first file in the batch. The `partial_report` marks every confirmed deletion as
+`deleted`, even if another file in that batch failed. After a lost response, entries marked
+`removable` may already be gone. Run a fresh preview before retrying.
 
 **`IndexIntervalOverlapError`** - raised by default when an incoming row uses an identity
 and logical index interval already present in committed data. The exception carries:
@@ -56,6 +56,9 @@ selections and source/schema incompatibilities reported by `update_rows(...)`.
 In typical single-process usage this is rare; it can happen if two processes are appending to the
 same table root simultaneously or adding columns through a stale handle. The exception carries
 `expected` and `found` versions. Reopen and reconcile before retrying.
+
+On S3, vacuum can invalidate a write without changing the table version. In that case,
+`expected` and `found` are equal. Restart the write so it stages fresh files.
 
 For `update_rows`, `expected` is the explicit source version. `found` is the selected handle's
 version when that differs, or the observed published version when the handle matches. A create-only

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 #[cfg(test)]
 use futures::channel::oneshot;
 use parquet::arrow::async_reader::AsyncFileReader;
-use snafu::{Backtrace, prelude::*};
+use snafu::{Backtrace, IntoError, prelude::*};
 #[cfg(test)]
 use std::{
     collections::HashSet,
@@ -29,6 +29,7 @@ pub(crate) struct StorageFileMetadata {
     pub(crate) path: String,
     pub(crate) size_bytes: u64,
     pub(crate) modified_at: SystemTime,
+    pub(crate) e_tag: Option<String>,
 }
 
 /// Backend-owned exclusion for writers publishing through the same pointer.
@@ -561,6 +562,8 @@ pub(crate) async fn try_acquire_publication_lock(
     rel_path: &Path,
 ) -> StorageResult<Option<PublicationLock>> {
     match location {
+        #[cfg(feature = "s3")]
+        StorageLocation::S3(s3) => Err(s3.read_only()),
         StorageLocation::Local(_) => {
             let path = join_local(location, rel_path)?;
             let staging_rel = rel_path.with_added_extension("pending.tmp");
@@ -598,14 +601,10 @@ pub(crate) async fn try_acquire_publication_lock(
     }
 }
 
-/// Validate a backend-relative storage key and resolve it under a local root.
-///
-/// v0.1: only Local is supported.
+/// Resolve a key under the local table or private staging directory.
 pub(super) fn join_local(location: &StorageLocation, rel: &Path) -> StorageResult<PathBuf> {
     let (_, native_path) = normalize_relative_storage_path(rel)?;
-    match location {
-        StorageLocation::Local(root) => Ok(root.join(native_path)),
-    }
+    Ok(location.staging_root()?.join(native_path))
 }
 
 /// Open a stored Parquet file for asynchronous range reads.
@@ -613,6 +612,13 @@ pub(crate) async fn open_parquet_reader(
     location: &StorageLocation,
     rel_path: &Path,
 ) -> StorageResult<Box<dyn AsyncFileReader>> {
+    #[cfg(feature = "s3")]
+    if let StorageLocation::S3(s3) = location {
+        return match s3.read_staged(rel_path, Ok).await? {
+            Some(file) => Ok(Box::new(fs::File::from_std(file))),
+            None => s3.parquet_reader(rel_path).await,
+        };
+    }
     let path = rel_path.display().to_string();
     let absolute_path = join_local(location, rel_path)?;
 
@@ -628,14 +634,12 @@ pub(crate) async fn open_parquet_reader(
         .context(OtherIoSnafu { path });
     }
 
-    match location {
-        StorageLocation::Local(_) => match fs::File::open(absolute_path).await {
-            Ok(file) => Ok(Box::new(file)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Err(StorageBackendError::from(error)).context(NotFoundSnafu { path })
-            }
-            Err(error) => Err(StorageBackendError::from(error)).context(OtherIoSnafu { path }),
-        },
+    match fs::File::open(absolute_path).await {
+        Ok(file) => Ok(Box::new(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(StorageBackendError::from(error)).context(NotFoundSnafu { path })
+        }
+        Err(error) => Err(StorageBackendError::from(error)).context(OtherIoSnafu { path }),
     }
 }
 
@@ -649,7 +653,7 @@ pub(super) fn path_or_current_dir(path: &Path) -> &Path {
 
 pub(super) async fn create_parent_dir(location: &StorageLocation, abs: &Path) -> StorageResult<()> {
     if let Some(parent) = abs.parent() {
-        let StorageLocation::Local(root) = location;
+        let root = location.staging_root()?;
         let root = std::path::absolute(path_or_current_dir(root))
             .map_err(StorageBackendError::from)
             .context(OtherIoSnafu {
@@ -744,6 +748,11 @@ pub(super) fn sync_parent_dir(path: &Path) -> StorageResult<()> {
 
 /// Ensure an existing file's directory entry is durable before referencing it.
 pub(crate) fn sync_file_parent(location: &StorageLocation, rel_path: &Path) -> StorageResult<()> {
+    // Object writes have no separate directory entry to sync.
+    #[cfg(feature = "s3")]
+    if location.conditional_store().is_some() {
+        return Ok(());
+    }
     sync_parent_dir(&join_local(location, rel_path)?)
 }
 
@@ -785,6 +794,8 @@ pub(crate) async fn write_atomic_with_publication(
     on_published: impl FnOnce(),
 ) -> StorageResult<()> {
     match location {
+        #[cfg(feature = "s3")]
+        StorageLocation::S3(s3) => Err(s3.read_only()),
         StorageLocation::Local(_) => {
             let abs = join_local(location, rel_path)?;
 
@@ -841,7 +852,7 @@ pub(crate) async fn write_atomic_with_publication(
     }
 }
 
-fn open_local_regular_file(path: &Path) -> io::Result<std::fs::File> {
+pub(super) fn open_local_regular_file(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     #[cfg(unix)]
     {
@@ -864,6 +875,13 @@ pub(crate) async fn open_regular_file(
     location: &StorageLocation,
     rel_path: &Path,
 ) -> StorageResult<std::fs::File> {
+    #[cfg(feature = "s3")]
+    if let StorageLocation::S3(s3) = location {
+        return match s3.read_staged(rel_path, Ok).await? {
+            Some(file) => Ok(file),
+            None => s3.seekable_file(rel_path).await,
+        };
+    }
     let path = join_local(location, rel_path)?;
     let opened = tokio::task::spawn_blocking(move || open_local_regular_file(&path))
         .await
@@ -893,9 +911,8 @@ async fn read_local_regular_file(path: PathBuf, limit: u64) -> io::Result<Vec<u8
 /// Read the file at `rel_path` within the given `location` and return its
 /// contents as a `String`.
 ///
-/// Currently only `StorageLocation::Local` is supported. On success this returns
-/// the file contents; if the file cannot be found a `StorageError::NotFound` is
-/// returned, while other filesystem problems produce `StorageError::OtherIo`.
+/// Missing objects return `StorageError::NotFound`. Other read failures
+/// return `StorageError::OtherIo`.
 pub(crate) async fn read_to_string(
     location: &StorageLocation,
     rel_path: &Path,
@@ -909,38 +926,47 @@ pub(crate) async fn read_bounded_string(
     rel_path: &Path,
     max_bytes: u64,
 ) -> StorageResult<String> {
-    match location {
+    let limit = max_bytes.saturating_add(1);
+    let (path, bytes) = match location {
+        #[cfg(feature = "s3")]
+        StorageLocation::S3(s3) => (
+            rel_path.display().to_string(),
+            s3.read(rel_path, limit).await?,
+        ),
         StorageLocation::Local(_) => {
             let abs = join_local(location, rel_path)?;
-
-            match read_local_regular_file(abs.clone(), max_bytes.saturating_add(1))
-                .await
-                .and_then(|bytes| {
-                    if bytes.len() as u64 > max_bytes {
-                        let prefix = String::from_utf8_lossy(&bytes[..bytes.len() - 1]);
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("file exceeds {max_bytes} bytes (prefix {prefix:?})"),
-                        ));
-                    }
-                    String::from_utf8(bytes).map_err(|error| {
-                        io::Error::new(io::ErrorKind::InvalidData, error.utf8_error())
-                    })
-                }) {
-                Ok(s) => Ok(s),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Err(StorageBackendError::from(e))
-                    .context(NotFoundSnafu {
-                        path: abs.display().to_string(),
-                    }),
-                Err(e) => Err(StorageBackendError::from(e)).context(OtherIoSnafu {
-                    path: abs.display().to_string(),
-                }),
-            }
+            let path = abs.display().to_string();
+            let bytes = read_local_regular_file(abs, limit).await.map_err(|e| {
+                let missing = e.kind() == io::ErrorKind::NotFound;
+                let source = StorageBackendError::from(e);
+                if missing {
+                    NotFoundSnafu { path: &path }.into_error(source)
+                } else {
+                    OtherIoSnafu { path: &path }.into_error(source)
+                }
+            })?;
+            (path, bytes)
         }
+    };
+    let invalid = |error: io::Error| {
+        OtherIoSnafu { path: &path }.into_error(StorageBackendError::from(error))
+    };
+    if bytes.len() as u64 > max_bytes {
+        let prefix = String::from_utf8_lossy(&bytes[..bytes.len() - 1]);
+        return Err(invalid(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} bytes (prefix {prefix:?})"),
+        )));
     }
+    String::from_utf8(bytes)
+        .map_err(|e| invalid(io::Error::new(io::ErrorKind::InvalidData, e.utf8_error())))
 }
 
 pub(crate) async fn remove_file(location: &StorageLocation, rel_path: &Path) -> StorageResult<()> {
+    #[cfg(feature = "s3")]
+    if let Some(store) = location.conditional_store() {
+        store.forget(&normalize_relative_storage_path(rel_path)?.0);
+    }
     remove_local_file(&join_local(location, rel_path)?)
 }
 
@@ -991,19 +1017,13 @@ pub(crate) async fn write_new(
     rel_path: &Path,
     contents: &[u8],
 ) -> StorageResult<()> {
-    match location {
-        StorageLocation::Local(_) => {
-            let abs = join_local(location, rel_path)?;
-            let file = fs::File::from_std(create_new_file(location, &abs).await?);
-            write_created_file(file, &abs, contents).await
-        }
-    }
+    let abs = join_local(location, rel_path)?;
+    let file = fs::File::from_std(create_new_file(location, &abs).await?);
+    write_created_file(file, &abs, contents).await
 }
 
 /// Read the full contents of a file at `rel_path` within `location` and return
 /// them as a `Vec<u8>`.
-///
-/// Only `StorageLocation::Local` is supported in this crate version.
 ///
 /// Errors:
 /// - If the file does not exist this returns `StorageError::NotFound`.
@@ -1013,6 +1033,21 @@ pub(crate) async fn read_all_bytes(
     rel_path: &Path,
 ) -> StorageResult<Vec<u8>> {
     match location {
+        #[cfg(feature = "s3")]
+        StorageLocation::S3(s3) => {
+            let staged = s3
+                .read_staged(rel_path, |mut file| {
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes)?;
+                    Ok(bytes)
+                })
+                .await?;
+            match staged {
+                Some(bytes) => Ok(bytes),
+                None => s3.read(rel_path, u64::MAX).await,
+            }
+        }
         StorageLocation::Local(_) => {
             let abs = join_local(location, rel_path)?;
             let path_str = rel_path.display().to_string();
@@ -1032,9 +1067,16 @@ pub(crate) async fn read_all_bytes(
 
 /// Get the length (in bytes) of a file at `rel_path` within `location`.
 ///
-/// v0.1: only StorageLocation::Local is supported.
 pub(crate) async fn file_size(location: &StorageLocation, rel_path: &Path) -> StorageResult<u64> {
     match location {
+        #[cfg(feature = "s3")]
+        StorageLocation::S3(s3) => match s3
+            .read_staged(rel_path, |file| Ok(file.metadata()?.len()))
+            .await?
+        {
+            Some(size) => Ok(size),
+            None => s3.size(rel_path).await,
+        },
         StorageLocation::Local(_) => {
             let abs = join_local(location, rel_path)?;
             let path_str = rel_path.display().to_string();
@@ -1058,6 +1100,17 @@ pub(crate) async fn regular_file_exists(
     location: &StorageLocation,
     rel_path: &Path,
 ) -> StorageResult<bool> {
+    #[cfg(feature = "s3")]
+    if let StorageLocation::S3(s3) = location {
+        if s3.read_staged(rel_path, |_| Ok(())).await?.is_some() {
+            return Ok(true);
+        }
+        return match s3.size(rel_path).await {
+            Ok(_) => Ok(true),
+            Err(StorageError::NotFound { .. }) => Ok(false),
+            Err(error) => Err(error),
+        };
+    }
     let path = join_local(location, rel_path)?;
     let metadata = match fs::symlink_metadata(&path).await {
         // A dangling link is an existing, unreadable entry.
@@ -1098,6 +1151,8 @@ pub(crate) async fn regular_file_metadata(
     let (path, native_path) = normalize_relative_storage_path(rel_path)?;
 
     match location {
+        #[cfg(feature = "s3")]
+        StorageLocation::S3(s3) => s3.metadata(rel_path).await,
         StorageLocation::Local(root) => {
             let metadata = match fs::symlink_metadata(root.join(native_path)).await {
                 Ok(metadata) => metadata,
@@ -1137,6 +1192,7 @@ pub(crate) async fn regular_file_metadata(
             Ok(StorageFileMetadata {
                 path,
                 size_bytes: metadata.len(),
+                e_tag: None,
                 modified_at,
             })
         }
@@ -1151,6 +1207,8 @@ pub(crate) async fn list_files(
     let (canonical_dir, native_dir) = normalize_relative_storage_path(rel_dir)?;
 
     match location {
+        #[cfg(feature = "s3")]
+        StorageLocation::S3(s3) => s3.list(rel_dir).await,
         StorageLocation::Local(root) => {
             let mut pending = vec![(root.join(native_dir), PathBuf::from(canonical_dir))];
             let mut files = Vec::new();
@@ -1218,6 +1276,7 @@ pub(crate) async fn list_files(
                         files.push(StorageFileMetadata {
                             path,
                             size_bytes: metadata.len(),
+                            e_tag: None,
                             modified_at,
                         });
                     }
@@ -1246,6 +1305,10 @@ pub(crate) async fn local_object_id(
     location: &StorageLocation,
     key: &Path,
 ) -> StorageResult<Option<LocalObjectId>> {
+    #[cfg(feature = "s3")]
+    if location.conditional_store().is_some() {
+        return Ok(None);
+    }
     let path = join_local(location, key)?;
     #[cfg(unix)]
     let result = fs::metadata(&path)
@@ -1289,6 +1352,10 @@ impl FileLinkResolver {
         location: &StorageLocation,
         key: &Path,
     ) -> StorageResult<Option<(LocalObjectId, Option<HardLinkEntry>)>> {
+        #[cfg(feature = "s3")]
+        if location.conditional_store().is_some() {
+            return Ok(None);
+        }
         #[cfg(not(unix))]
         return Ok(local_object_id(location, key).await?.map(|id| (id, None)));
 
