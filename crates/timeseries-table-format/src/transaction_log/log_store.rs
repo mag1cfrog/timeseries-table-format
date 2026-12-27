@@ -523,6 +523,20 @@ impl TransactionLogStore {
             }
         };
 
+        self.publish_local(expected, version, &json, preserve_referenced_paths)
+            .await
+    }
+
+    // Local recovery and publication share an exclusive lock. Keep the guard
+    // across the version recheck, CURRENT rename, directory sync and rollback.
+    async fn publish_local(
+        &self,
+        expected: u64,
+        version: u64,
+        json: &[u8],
+        preserve_referenced_paths: impl FnOnce(),
+    ) -> Result<u64, CommitError> {
+        let span = tracing::Span::current();
         let commit_lock = self.acquire_commit_lock().await.inspect_err(|error| {
             span.record("failure_stage", "commit_lock");
             span.record(
@@ -584,7 +598,7 @@ impl TransactionLogStore {
         let mut commit_guard =
             storage::FileCleanupGuard::new_disarmed(self.location.as_ref(), &commit_rel)
                 .map_err(|source| CommitError::Storage { source })?;
-        match storage::write_new(self.location.as_ref(), &commit_rel, &json).await {
+        match storage::write_new(self.location.as_ref(), &commit_rel, json).await {
             Ok(()) => commit_guard.arm(),
             Err(StorageError::CleanupFailed {
                 operation_error,
