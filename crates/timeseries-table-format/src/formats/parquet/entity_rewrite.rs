@@ -209,7 +209,7 @@ pub enum EntityRewriteError {
     },
 
     /// Storage access failed.
-    #[snafu(display("Staged entity rewrite storage failure: {source}"))]
+    #[snafu(display("Entity rewrite storage failure: {source}"))]
     Storage {
         /// Existing storage failure.
         #[snafu(source, backtrace)]

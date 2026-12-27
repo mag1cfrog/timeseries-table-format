@@ -1,11 +1,13 @@
 //! Cost estimates and admission checks for a sorted rewrite.
 
+use super::optimize_error::EstimateSnafu;
 use super::{OptimizeError, OptimizeReport, RewritePlan, TimeSeriesTable, add};
 use crate::{
     formats::parquet::{EntityRewriteError, rewrite_spill_estimate},
     metadata::schema_compat::{SchemaCompatibilityError, require_table_schema},
     storage,
 };
+use snafu::ResultExt;
 use std::path::Path;
 
 /// A preview of all files selected for one sorted optimization.
@@ -88,7 +90,8 @@ impl RewritePlan<'_> {
                 Some(bytes) => bytes,
                 None => storage::file_size(table.location().as_ref(), Path::new(&source.path))
                     .await
-                    .map_err(|source| EntityRewriteError::Storage { source })?,
+                    .map_err(|source| EntityRewriteError::Storage { source })
+                    .context(EstimateSnafu)?,
             };
             add(
                 "estimated_rewrite_bytes",
@@ -121,7 +124,9 @@ impl RewritePlan<'_> {
                     },
                 )?;
             for source in entities.sources().collect::<Vec<_>>() {
-                let spill = rewrite_spill_estimate(table.location(), &source.path, &schema).await?;
+                let spill = rewrite_spill_estimate(table.location(), &source.path, &schema)
+                    .await
+                    .context(EstimateSnafu)?;
                 add(
                     "estimated_temporary_bytes",
                     &mut plan.estimated_temporary_bytes,

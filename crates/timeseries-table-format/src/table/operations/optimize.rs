@@ -57,6 +57,14 @@ pub enum OptimizeError {
         table_root: String,
     },
 
+    /// Reading source file sizes or Parquet metadata for a cost estimate failed.
+    #[snafu(display("Failed to estimate sorted rewrite cost: {source}"))]
+    Estimate {
+        /// Source inspection error with the original storage or Parquet failure.
+        #[snafu(source(from(EntityRewriteError, Box::new)), backtrace)]
+        source: Box<EntityRewriteError>,
+    },
+
     /// Staging replacements for a mixed segment failed.
     #[snafu(context(false), display("Mixed-segment rewrite failed: {source}"))]
     MixedSegmentRewrite {
@@ -898,9 +906,11 @@ impl TimeSeriesTable {
         }
         result.context(crate::table::error::OptimizeSnafu)
     }
+
     async fn classify_optimize_error(&self, error: OptimizeError) -> OptimizeError {
         let conflict = match &error {
-            OptimizeError::MixedSegmentRewrite { source }
+            OptimizeError::Estimate { source }
+            | OptimizeError::MixedSegmentRewrite { source }
             | OptimizeError::MaskedSegmentRewrite { source }
                 if !matches!(source.as_ref(), EntityRewriteError::Cleanup { .. }) =>
             {

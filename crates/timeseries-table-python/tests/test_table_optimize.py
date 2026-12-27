@@ -393,3 +393,23 @@ def test_sorted_spill_estimate_accounts_for_dictionary_expansion(tmp_path):
     # Each IPC row has a tick, a string offset and 256 bytes of decoded text.
     spill = plan.estimated_temporary_bytes - plan.estimated_rewrite_bytes
     assert spill >= 2 * rows * (8 + 4 + 256)
+
+
+def test_sorted_estimate_reports_missing_single_input_before_staging(tmp_path):
+    table = _create_entity_table(tmp_path)
+    for device in ["A", "B"]:
+        table.append(
+            pa.table({"tick": pa.array([0], type=pa.uint64()), "device_id": [device]})
+        )
+    missing = tmp_path / table.plan_optimize_sorted().source_files[0]
+    missing.unlink()
+    for operation in (
+        table.plan_optimize_sorted,
+        lambda: table.optimize_sorted_with_budget(max_temporary_bytes=0),
+    ):
+        with pytest.raises(ttf.StorageError, match="estimate sorted rewrite cost") as err:
+            operation()
+        assert missing.name in str(err.value)
+        assert getattr(err.value, "table_root") == str(tmp_path)
+        assert table.version() == 3
+        assert not (tmp_path / "data" / "_staged").exists()
