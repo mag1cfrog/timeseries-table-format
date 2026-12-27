@@ -154,8 +154,15 @@ pub enum CommitError {
         source: Box<crate::metadata::schema_evolution::SchemaEvolutionError>,
     },
 
-    /// The caller's expected_version does not match the CURRENT pointer.
-    #[snafu(display("Commit conflict: expected version {expected}, but CURRENT is {found}"))]
+    /// CURRENT changed. Equal versions mean S3 vacuum invalidated this operation.
+    #[snafu(display(
+        "Commit conflict: {}",
+        if expected == found {
+            format!("S3 vacuum changed CURRENT at version {found}. Please restart the operation.")
+        } else {
+            format!("expected version {expected}, but CURRENT is {found}")
+        }
+    ))]
     Conflict {
         /// The version the caller expected to be current.
         expected: u64,

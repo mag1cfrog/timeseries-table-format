@@ -153,7 +153,10 @@ def _paused_writer(root, endpoint, outcome, fault):
                     batch([2]), commit_retries=1 if fault == "retry_fenced" else 0
                 )
         outcome.put(table.version())
-    except ttf.ConflictError:
+    except ttf.ConflictError as exc:
+        if fault == "vacuum":
+            assert exc.expected == exc.found == 2
+            assert "vacuum" in str(exc) and "restart" in str(exc)
         outcome.put("conflict")
     except ttf.TimeseriesTableError as exc:
         if fault == "uncertain" and "ambiguous" in str(exc):

@@ -57,6 +57,9 @@ In typical single-process usage this is rare; it can happen if two processes are
 same table root simultaneously or adding columns through a stale handle. The exception carries
 `expected` and `found` versions. Reopen and reconcile before retrying.
 
+On S3, vacuum can invalidate a write without changing the table version. In that case,
+`expected` and `found` are equal. Restart the write so it stages fresh files.
+
 For `update_rows`, `expected` is the explicit source version. `found` is the selected handle's
 version when that differs, or the observed published version when the handle matches. A create-only
 commit race that has no observed version remains `StorageError` with path context.
