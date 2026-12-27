@@ -209,12 +209,21 @@ impl TimeSeriesTable {
         };
         match error {
             UpdateRowsError::Preparation {
+                source:
+                    PrepareError::Storage {
+                        source: StorageError::NotFound { .. },
+                    },
+            } => true,
+            UpdateRowsError::Preparation {
                 source: PrepareError::Io { path, source },
             } => missing_segment(path, source),
             UpdateRowsError::Preparation {
                 source: PrepareError::DeletionVector { source },
             } => missing_sidecar(source),
             UpdateRowsError::Rewrite { source } => match source.as_ref() {
+                RewriteError::Storage {
+                    source: StorageError::NotFound { .. },
+                } => true,
                 RewriteError::Io { path, source } => missing_segment(path, source),
                 RewriteError::Sidecar { source } => missing_sidecar(source),
                 _ => false,

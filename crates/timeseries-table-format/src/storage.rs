@@ -30,14 +30,9 @@
 //!
 //! # Adding a backend
 //!
-//! Local storage supports reads and writes. The optional S3 backend reads
-//! existing tables. A writable backend must preserve the
-//! contracts callers rely on: exclusive creation, commit/recovery coordination,
-//! publication outcome reporting, durability and cancellation-safe cleanup.
-//! Unsupported capabilities must fail explicitly, never return a no-op guard or
-//! silently weaken a guarantee. Local locks, renames and directory syncs do not
-//! supply those guarantees for an object store. S3 writes need their own safe
-//! coordination and publication strategy behind this boundary.
+//! Local storage coordinates publication with a lock and atomic rename.
+//! S3 stages files locally, creates immutable objects and publishes one
+//! conditional CURRENT update. Only vacuum deletes published S3 objects.
 mod error;
 pub use error::*;
 
@@ -48,6 +43,8 @@ pub(crate) use io::*;
 
 #[cfg(feature = "s3")]
 mod s3;
+#[cfg(feature = "s3")]
+pub(crate) use s3::Publication;
 #[cfg(feature = "s3")]
 pub use s3::S3Location;
 
@@ -90,7 +87,7 @@ pub enum StorageLocation {
     /// Complete interrupted or concurrent initial root setup durably before
     /// adopting an existing root; storage cannot infer its history from existence.
     Local(PathBuf),
-    /// Read-only Amazon S3 bucket and table prefix.
+    /// Amazon S3 bucket and table prefix.
     #[cfg(feature = "s3")]
     S3(S3Location),
 }
@@ -112,7 +109,7 @@ impl StorageLocation {
     }
 
     /// Parse a user-facing table location into a StorageLocation.
-    /// With the `s3` feature, `s3://bucket/prefix` opens a read-only table.
+    /// With the `s3` feature, `s3://bucket/prefix` selects an S3 table.
     pub fn parse(text: &str) -> StorageResult<Self> {
         #[cfg(feature = "s3")]
         if let Some(root) = text.strip_prefix("s3://") {
@@ -174,7 +171,25 @@ impl StorageLocation {
         match self {
             Self::Local(_) => Ok(()),
             #[cfg(feature = "s3")]
-            Self::S3(root) => Err(root.read_only()),
+            Self::S3(root) => root.ensure_writable(),
+        }
+    }
+
+    #[cfg(feature = "s3")]
+    pub(crate) fn conditional_store(&self) -> Option<&S3Location> {
+        match self {
+            Self::Local(_) => None,
+            Self::S3(root) => Some(root),
+        }
+    }
+
+    /// Local files belong to the table. Remote writers use a private scratch
+    /// directory and upload only the immutable files named in a commit.
+    pub(crate) fn staging_root(&self) -> StorageResult<&std::path::Path> {
+        match self {
+            Self::Local(root) => Ok(root),
+            #[cfg(feature = "s3")]
+            Self::S3(root) => root.staging_root(),
         }
     }
 

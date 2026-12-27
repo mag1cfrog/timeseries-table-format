@@ -390,17 +390,15 @@ pub enum CommitError {
         cleanup_error: Box<StorageError>,
     },
 
-    /// CURRENT was replaced, but synchronizing its directory failed.
+    /// CURRENT may be visible, but durable publication could not be confirmed.
     ///
     /// The commit may be visible. Its referenced files are preserved; reopen
     /// and reconcile before retrying instead of assuming rollback.
-    #[snafu(display(
-        "Commit was published but durability is uncertain at {commit_path}: {source}"
-    ))]
+    #[snafu(display("Commit publication is uncertain at {commit_path}: {source}"))]
     PublicationUncertain {
-        /// Path of the commit whose CURRENT update may not survive power loss.
+        /// Path of the commit whose publication could not be confirmed.
         commit_path: String,
-        /// Directory synchronization failure after publication.
+        /// Failure during pointer publication or directory synchronization.
         #[snafu(source(from(StorageError, Box::new)), backtrace)]
         source: Box<StorageError>,
     },

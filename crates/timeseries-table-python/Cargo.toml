@@ -33,7 +33,7 @@ crate-type = ["cdylib"]
 name = "_native"
 
 [features]
-default = []
+default = ["s3"]
 s3 = ["timeseries-table-format/s3"]
 test-utils = []
 ipc-zstd = ["arrow-ipc/zstd"]

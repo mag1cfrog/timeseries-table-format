@@ -31,7 +31,6 @@ mod tests;
 
 use std::{
     collections::HashSet,
-    fs::File,
     path::PathBuf,
     sync::{
         Arc,
@@ -71,7 +70,6 @@ use crate::{
 pub(crate) use spool::PreparationMetrics;
 use spool::{
     Record, RunReader, Scratch, Sorter, ValueFile, ValueLocation, ValueReader, ValueWriter,
-    io_error,
 };
 
 const DEFAULT_SORT_BYTES: usize = 8 * 1024 * 1024;
@@ -592,11 +590,11 @@ async fn prepare_with_budget(
         return Err(invalid("keyed updates require a time-series snapshot"));
     };
     let schema = SourceSchema::new(state, index, source.schema(), columns)?;
-    let root = location.storage().local_root()?;
+    let root = location.storage().staging_root()?;
     let mut scratch = Scratch::create(root)?;
     let mut segments: Vec<_> = state.segments.values().cloned().collect();
     segments.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    let staged = stage(&mut scratch, root, &segments, &schema, source, budget).await;
+    let staged = stage(&mut scratch, location, &segments, &schema, source, budget).await;
     match staged {
         Ok((id, matched_rows, value_file)) => {
             let reader = (|| -> Result<_> {
@@ -637,7 +635,7 @@ fn cleanup_failure(scratch: &mut Scratch, source: PrepareError) -> PrepareError 
 
 async fn stage(
     scratch: &mut Scratch,
-    root: &std::path::Path,
+    location: &TableLocation,
     segments: &[SegmentMeta],
     schema: &SourceSchema,
     source: impl RecordBatchReader,
@@ -734,10 +732,10 @@ async fn stage(
     for (segment_index, segment) in segments.iter().enumerate() {
         ensure_canonical_relative_storage_path(&segment.path)
             .map_err(|source| invalid(format!("invalid source path: {source}")))?;
-        let path = root.join(&segment.path);
+        let path = std::path::Path::new(&segment.path);
         let bytes_read = Arc::new(AtomicU64::new(0));
         let file = MeasuredParquetFile {
-            file: File::open(&path).map_err(|e| io_error(&path, e))?,
+            file: crate::storage::open_regular_file(location.as_ref(), path).await?,
             bytes: bytes_read.clone(),
         };
         let parquet_error = |source| PrepareError::Parquet {
@@ -831,9 +829,7 @@ async fn stage(
                 MAX_PROJECTED_ROW_GROUP_BYTES,
             )?;
         }
-        let selection = segment
-            .visible_row_selection(&TableLocation::local(root))
-            .await?;
+        let selection = segment.visible_row_selection(location).await?;
         let builder = with_visible_rows(builder, selection).map_err(parquet_error)?;
         let reader = builder
             .with_projection(mask)

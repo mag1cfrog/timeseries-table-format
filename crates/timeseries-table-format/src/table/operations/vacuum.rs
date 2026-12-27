@@ -327,6 +327,11 @@ fn is_managed_parquet_path(path: &str) -> bool {
 }
 
 fn artifact_kind(path: &str) -> ArtifactKind {
+    // Only orphan_commits can supply paths outside data/ and _coverage/.
+    #[cfg(feature = "s3")]
+    if path.starts_with("_timeseries_log/commits/") {
+        return ArtifactKind::Scratch;
+    }
     if path.strip_suffix(".ipc").is_some_and(|path| {
         [
             storage::layout::ENTITY_REWRITE_DATA_DIR,
@@ -630,6 +635,7 @@ async fn classify_artifact(
 async fn recheck_candidate(
     table: &TimeSeriesTable,
     artifact: &mut VacuumArtifact,
+    e_tag: Option<&str>,
 ) -> Result<bool, StorageError> {
     let fresh =
         match storage::regular_file_metadata(table.location().as_ref(), Path::new(&artifact.path))
@@ -643,9 +649,13 @@ async fn recheck_candidate(
             Err(source) => return Err(source),
         };
     let modified_at = DateTime::<Utc>::from(fresh.modified_at);
-    // ponytail: size and mtime are the portable identity available today; use backend
-    // generation tokens when the storage abstraction exposes them.
-    if fresh.size_bytes != artifact.size_bytes || modified_at != artifact.modified_at {
+    // LIST can expose subsecond timestamps that HEAD rounds to seconds.
+    // Compare S3 object validators and keep the original cutoff precision.
+    let changed = match e_tag {
+        Some(expected) => fresh.e_tag.as_deref() != Some(expected),
+        None => fresh.e_tag.is_some() || modified_at != artifact.modified_at,
+    };
+    if fresh.size_bytes != artifact.size_bytes || changed {
         artifact.size_bytes = fresh.size_bytes;
         artifact.modified_at = modified_at;
         artifact.disposition = VacuumArtifactDisposition::Retained;
@@ -692,7 +702,7 @@ async fn apply_vacuum_candidates(
                 file.reason = VacuumArtifactReason::Unreferenced;
             }
             // An unchanged candidate already has its footer classification from planning.
-            if recheck_candidate(table, file).await?
+            if recheck_candidate(table, file, None).await?
                 && file.disposition != VacuumArtifactDisposition::Removable
             {
                 file.disposition = VacuumArtifactDisposition::Removable;
@@ -725,12 +735,34 @@ async fn apply_vacuum_candidates(
         // The boundary or publication time may be visible after a failed log-directory sync.
         storage::sync_file_parent(table.location().as_ref(), &path)?;
     }
+    delete_candidates(
+        table,
+        older_than,
+        table_version,
+        retained,
+        oldest,
+        artifacts,
+        &HashMap::new(),
+    )
+    .await
+}
+
+async fn delete_candidates(
+    table: &TimeSeriesTable,
+    older_than: DateTime<Utc>,
+    table_version: u64,
+    retained: u64,
+    oldest: u64,
+    mut artifacts: Vec<VacuumArtifact>,
+    validators: &HashMap<String, String>,
+) -> Result<VacuumReport, VacuumError> {
     let mut delete_failure = None;
     for artifact in &mut artifacts {
         if artifact.disposition != VacuumArtifactDisposition::Removable {
             continue;
         }
-        match recheck_candidate(table, artifact).await {
+        let tag = validators.get(&artifact.path).map(String::as_str);
+        match recheck_candidate(table, artifact, tag).await {
             Ok(true) => {}
             Ok(false) => continue,
             Err(source) => {
@@ -738,7 +770,9 @@ async fn apply_vacuum_candidates(
                 break;
             }
         }
-        match storage::remove_file(table.location().as_ref(), Path::new(&artifact.path)).await {
+        match storage::delete_vacuum_candidate(table.location().as_ref(), Path::new(&artifact.path))
+            .await
+        {
             Ok(()) => {
                 artifact.disposition = VacuumArtifactDisposition::Deleted;
             }
@@ -789,14 +823,16 @@ impl TimeSeriesTable {
     /// [`Self::versions_to_retain_since`] at the latest published version. They also
     /// keep files modified at or after `older_than`. Use [`Self::vacuum_with_default_retention`]
     /// for the default seven-day window. A future cutoff is rejected.
-    /// Only managed files under `data/` and `_coverage/` are eligible.
+    /// Vacuum considers managed files under `data/` and `_coverage/`.
+    /// On S3 it also checks for unpublished commit attempts.
     ///
     /// Apply publishes the oldest retained version before deleting files, even when there
     /// are no candidates. A longer window cannot restore expired snapshots.
-    /// Apply holds the commit lock through deletion. It rechecks snapshot references
-    /// if CURRENT advanced during planning, and checks each file's size and modification
-    /// time immediately before removal. Choose a cutoff that covers active readers and
-    /// writers: an old handle or scan can still need files from a superseded snapshot.
+    /// Local apply holds the commit lock through deletion and rechecks snapshot
+    /// references if CURRENT advanced. S3 apply conditionally advances the vacuum
+    /// generation in CURRENT and aborts a stale plan. Both recheck candidates
+    /// before removal. Choose a cutoff that covers active readers and writers.
+    /// An old handle or scan can still need files from a superseded snapshot.
     /// Commit history remains available after the data files are gone.
     ///
     /// Apply mode may delete earlier candidates before a later deletion error.
@@ -832,6 +868,19 @@ impl TimeSeriesTable {
             )
             .await?;
             let files = list_vacuum_files(self).await?;
+            #[cfg(feature = "s3")]
+            let (files, validators) =
+                if let Some(store) = self.location().storage().conditional_store() {
+                    let mut files = files;
+                    files.extend(store.orphan_commits(*versions.end()).await?);
+                    let validators = files
+                        .iter()
+                        .filter_map(|f| Some((f.path.clone(), f.e_tag.clone()?)))
+                        .collect();
+                    (files, validators)
+                } else {
+                    (files, HashMap::new())
+                };
             include_retained_file_aliases(
                 self,
                 &mut retained,
@@ -853,6 +902,32 @@ impl TimeSeriesTable {
                     || self.log.load_current_version().await? != *versions.end()
                     || !unobserved_versions.is_empty())
             {
+                #[cfg(feature = "s3")]
+                if let Some(store) = self.location().storage().conditional_store() {
+                    let expected = *versions.end();
+                    let boundary = *versions.start();
+                    for version in unobserved_versions {
+                        self.log.record_remote_observation(store, version).await?;
+                    }
+                    if let Some(found) = store.fence_vacuum(expected, boundary).await? {
+                        return Err(CommitError::Conflict {
+                            expected,
+                            found,
+                            backtrace: Backtrace::capture(),
+                        }
+                        .into());
+                    }
+                    return delete_candidates(
+                        self,
+                        older_than,
+                        expected,
+                        oldest,
+                        boundary,
+                        artifacts,
+                        &validators,
+                    )
+                    .await;
+                }
                 return apply_vacuum_candidates(
                     self,
                     older_than,
@@ -1586,14 +1661,14 @@ mod tests {
             classify_artifact(&table, file, expired_cutoff(), &HashMap::new()).await;
         fs::write(temp.path().join(path), b"new contents")?;
 
-        assert!(!recheck_candidate(&table, &mut candidate).await?);
+        assert!(!recheck_candidate(&table, &mut candidate, None).await?);
         assert_eq!(candidate.disposition, VacuumArtifactDisposition::Retained);
         assert_eq!(candidate.reason, VacuumArtifactReason::ChangedSincePlanning);
         assert_eq!(candidate.size_bytes, b"new contents".len() as u64);
         assert!(temp.path().join(path).exists());
 
         fs::remove_file(temp.path().join(path))?;
-        assert!(!recheck_candidate(&table, &mut candidate).await?);
+        assert!(!recheck_candidate(&table, &mut candidate, None).await?);
         assert_eq!(
             candidate.disposition,
             VacuumArtifactDisposition::AlreadyAbsent

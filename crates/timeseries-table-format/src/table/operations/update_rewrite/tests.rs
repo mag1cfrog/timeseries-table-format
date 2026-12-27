@@ -11,6 +11,7 @@ use arrow::{
     array::{ArrayRef, BinaryArray, Int64Array, RecordBatchIterator, StringArray, StructArray},
     datatypes::{DataType, Field, Schema},
 };
+use std::fs::File;
 use std::{collections::HashMap, fs, num::NonZeroU64};
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -528,7 +529,8 @@ async fn output_verification_rejects_reordered_keys_with_unchanged_coverage() ->
         &fixture.location,
         "data/source-1.parquet",
         Arc::new(AtomicU64::new(0)),
-    )?;
+    )
+    .await?;
     let mask = ProjectionMask::roots(builder.parquet_schema(), [0]);
     let reader = builder.with_projection(mask).build()?;
     let TableKind::TimeSeries(index) = &fixture.state.table_meta.kind else {

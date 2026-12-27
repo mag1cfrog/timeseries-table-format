@@ -1,4 +1,4 @@
-//! Read existing tables through the S3 API. Keep the bucket and prefix in
+//! Access tables through the S3 API. Keep the bucket and prefix in
 //! the client so every consumer, including DataFusion, uses table-relative keys.
 
 use std::{fmt, io, ops::Range, path::Path, sync::Arc};
@@ -22,10 +22,14 @@ use super::{
     ensure_canonical_relative_storage_path, normalize_relative_storage_path,
 };
 
-/// Read-only S3 location parsed by [super::StorageLocation::parse].
+mod publication;
+pub(crate) use publication::Publication;
+
+/// S3 location parsed by [super::StorageLocation::parse].
 #[derive(Clone)]
 pub struct S3Location {
     pub(super) uri: String,
+    pub(super) state: Arc<publication::State>,
     pub(super) store: Arc<dyn ObjectStore>,
     #[cfg(feature = "datafusion")]
     pub(super) registration: uuid::Uuid,
@@ -91,14 +95,80 @@ impl S3Location {
             .map_err(|e| remote_error(&uri, e))?;
         Ok(Self {
             uri,
+            state: Arc::default(),
             store: Arc::new(PrefixStore::new(store, prefix)),
             #[cfg(feature = "datafusion")]
             registration: uuid::Uuid::new_v4(),
         })
     }
 
+    pub(super) fn staging_root(&self) -> StorageResult<&Path> {
+        self.ensure_writable()?;
+        if let Some(dir) = self.state.scratch.get() {
+            return Ok(dir.path());
+        }
+        let dir = tempfile::tempdir().map_err(|e| io_error(&self.uri, e))?;
+        // A concurrent initializer can win. Dropping our unused directory is safe.
+        Ok(self.state.scratch.get_or_init(|| dir).path())
+    }
+
+    pub(super) fn staged(&self, path: &Path) -> StorageResult<bool> {
+        let Some(dir) = self.state.scratch.get() else {
+            return Ok(false);
+        };
+        let (name, native) = normalize_relative_storage_path(path)?;
+        dir.path()
+            .join(native)
+            .try_exists()
+            .map_err(|e| io_error(&name, e))
+    }
+
     pub(super) fn read_only(&self) -> StorageError {
         OtherIoSnafu { path: &self.uri }.into_error(StorageBackendError::ReadOnly)
+    }
+
+    pub(super) async fn metadata(&self, path: &Path) -> StorageResult<super::StorageFileMetadata> {
+        let key = key(path)?;
+        let m = self
+            .store
+            .head(&key)
+            .await
+            .map_err(|e| remote_error(key.as_ref(), e))?;
+        Ok(super::StorageFileMetadata {
+            path: key.to_string(),
+            size_bytes: m.size,
+            e_tag: m.e_tag,
+            modified_at: m.last_modified.into(),
+        })
+    }
+
+    pub(super) async fn list(&self, path: &Path) -> StorageResult<Vec<super::StorageFileMetadata>> {
+        let prefix = key(path)?;
+        let mut objects = self.store.list(Some(&prefix));
+        let mut files = Vec::new();
+        while let Some(m) = objects
+            .try_next()
+            .await
+            .map_err(|e| remote_error(prefix.as_ref(), e))?
+        {
+            let path = m.location.to_string();
+            ensure_canonical_relative_storage_path(&path)?;
+            files.push(super::StorageFileMetadata {
+                path,
+                size_bytes: m.size,
+                e_tag: m.e_tag,
+                modified_at: m.last_modified.into(),
+            });
+        }
+        Ok(files)
+    }
+
+    pub(crate) async fn delete_candidate(&self, path: &Path) -> StorageResult<()> {
+        let key = key(path)?;
+        self.store
+            .delete(&key)
+            .await
+            .map_err(|e| remote_error(key.as_ref(), e))
     }
 
     pub(super) async fn size(&self, path: &Path) -> StorageResult<u64> {

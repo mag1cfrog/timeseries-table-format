@@ -301,13 +301,9 @@ pub(crate) async fn open_new_output_sink(
     location: &StorageLocation,
     rel_path: &Path,
 ) -> StorageResult<OutputSink> {
-    match location {
-        #[cfg(feature = "s3")]
-        StorageLocation::S3(s3) => Err(s3.read_only()),
-        StorageLocation::Local(_) => Ok(OutputSink {
-            inner: OutputSinkInner::Local(LocalSink::open_new(location, rel_path).await?),
-        }),
-    }
+    Ok(OutputSink {
+        inner: OutputSinkInner::Local(LocalSink::open_new(location, rel_path).await?),
+    })
 }
 
 /// The first output exclusively creates the attempt directory. Later outputs reuse it.

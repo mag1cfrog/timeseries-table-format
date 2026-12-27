@@ -34,7 +34,7 @@ impl TableLocation {
     }
 
     /// Parse a user-facing table location into a TableLocation.
-    /// Accepts local paths and, with the `s3` feature, read-only S3 URIs.
+    /// Accepts local paths and, with the `s3` feature, S3 URIs.
     pub fn parse(spec: &str) -> StorageResult<Self> {
         StorageLocation::parse(spec).map(TableLocation)
     }

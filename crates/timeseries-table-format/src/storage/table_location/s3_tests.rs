@@ -71,6 +71,7 @@ async fn s3_replays_after_checkpoint_and_reads_only_from_the_table_prefix() -> T
     let location = TableLocation(StorageLocation::S3(S3Location {
         uri: "s3://test-bucket/tables/one".to_owned(),
         store,
+        state: Arc::default(),
         #[cfg(feature = "datafusion")]
         registration: uuid::Uuid::new_v4(),
     }));
@@ -119,5 +120,93 @@ async fn s3_replays_after_checkpoint_and_reads_only_from_the_table_prefix() -> T
         TimeSeriesTable::open(location).await?.state(),
         local.state()
     );
+    Ok(())
+}
+
+fn object_table(store: &Arc<InMemory>) -> TableLocation {
+    TableLocation(StorageLocation::S3(S3Location {
+        uri: "s3://test-bucket/live".into(),
+        store: store.clone(),
+        state: Arc::default(),
+        #[cfg(feature = "datafusion")]
+        registration: uuid::Uuid::new_v4(),
+    }))
+}
+
+#[tokio::test]
+async fn s3_native_checkpoint_replay_rewrite_and_vacuum() -> TestResult {
+    use crate::table::VacuumMode;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let tmp = TempDir::new()?;
+    let file = tmp.path().join("input.parquet");
+    let store = Arc::new(InMemory::new());
+    let mut table = TimeSeriesTable::create(object_table(&store), make_basic_table_meta()).await?;
+    for (i, symbol) in ["A", "B"].into_iter().enumerate() {
+        write_test_parquet(
+            &file,
+            true,
+            false,
+            &[TestRow {
+                ts_millis: 1000 + i as i64 * 60_000,
+                symbol,
+                price: i as f64,
+            }],
+        )?;
+        let input =
+            ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&file)?)?.build()?;
+        table.append(input).await?;
+        if i == 0 {
+            table.write_checkpoint().await?;
+            table.write_checkpoint().await?;
+        }
+    }
+    let mut reopened = TimeSeriesTable::open(object_table(&store)).await?;
+    assert_eq!(reopened.state(), table.state());
+    reopened.optimize().await?;
+    let cutoff = chrono::Utc::now();
+    let preview = reopened.vacuum(cutoff, VacuumMode::DryRun).await?;
+    assert!(preview.removable_files > 0);
+    let applied = reopened.vacuum(cutoff, VacuumMode::Apply).await?;
+    assert_eq!(applied.deleted_files, preview.removable_files);
+    let fresh = TimeSeriesTable::open(object_table(&store)).await?;
+    assert_eq!(fresh.state(), reopened.state());
+    let start = utc_datetime(1970, 1, 1, 0, 0, 0);
+    let end = utc_datetime(1970, 1, 1, 0, 2, 0);
+    assert_eq!(collect_scan_rows(&fresh, start, end).await?.len(), 2);
+    assert!(
+        store
+            .head(&Key::from("_timeseries_log/WRITE_LOCK"))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn s3_fails_closed_on_invalid_current_or_missing_ancestry() -> TestResult {
+    let store = Arc::new(InMemory::new());
+    let current = Key::from("_timeseries_log/CURRENT");
+    for contents in ["", "{}", r#"{"version":2,"commit":"../../other"}"#] {
+        store.put(&current, contents.into()).await?;
+        assert!(TimeSeriesTable::open(object_table(&store)).await.is_err());
+        assert!(
+            TimeSeriesTable::create(object_table(&store), make_basic_table_meta())
+                .await
+                .is_err()
+        );
+        assert_eq!(store.get(&current).await?.bytes().await?, contents);
+    }
+    store.delete(&current).await?;
+    TimeSeriesTable::create(object_table(&store), make_basic_table_meta()).await?;
+    let head: serde_json::Value =
+        serde_json::from_slice(&store.get(&current).await?.bytes().await?)?;
+    let id = head["commit"].as_str().ok_or("commit id")?;
+    store
+        .delete(&Key::from(format!(
+            "_timeseries_log/commits/0000000001-{id}.json"
+        )))
+        .await?;
+    assert!(TimeSeriesTable::open(object_table(&store)).await.is_err());
     Ok(())
 }

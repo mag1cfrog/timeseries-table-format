@@ -15,7 +15,9 @@ pub enum StorageBackendError {
     },
     /// The backend cannot safely perform the requested operation.
     #[cfg(feature = "s3")]
-    #[snafu(display("S3 tables are read-only"))]
+    #[snafu(display(
+        "operation requires local storage or a writable S3 table (copied local logs are read-only)"
+    ))]
     ReadOnly,
     /// Local filesystem operation failed.
     #[snafu(display("Filesystem error: {source}"))]

@@ -19,7 +19,6 @@ use parquet::{
 };
 use snafu::Snafu;
 use std::{
-    fs::File,
     path::Path,
     sync::{
         Arc,
@@ -274,19 +273,17 @@ const WRITE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FOOTER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ROW_GROUP_BYTES: u64 = 1024 * 1024 * 1024;
 
-fn reader_builder(
+async fn reader_builder(
     location: &TableLocation,
     path: &str,
     bytes: Arc<AtomicU64>,
 ) -> Result<(ParquetRecordBatchReaderBuilder<MeasuredParquetFile>, u64)> {
     storage::ensure_canonical_relative_storage_path(path)?;
-    let root = location.storage().local_root()?;
-    let absolute = root.join(path);
     let io_error = |source| RewriteError::Io {
-        path: absolute.clone(),
+        path: path.into(),
         source,
     };
-    let file = File::open(&absolute).map_err(io_error)?;
+    let file = storage::open_regular_file(location.as_ref(), Path::new(path)).await?;
     // Vacuum can unlink this snapshot path while the reader still holds the file open.
     let file_size = file.metadata().map_err(io_error)?.len();
     let input = MeasuredParquetFile { file, bytes };
@@ -488,7 +485,7 @@ async fn rewrite_segment(
 ) -> Result<()> {
     let source_bytes = Arc::new(AtomicU64::new(0));
     let (builder, source_size) =
-        reader_builder(&staged.location, &source.path, source_bytes.clone())?;
+        reader_builder(&staged.location, &source.path, source_bytes.clone()).await?;
     #[cfg(test)]
     if let Ok(barrier) = SOURCE_READER_OPENED.try_with(Arc::clone) {
         barrier.wait().await;
@@ -604,7 +601,7 @@ async fn rewrite_segment(
         ));
     }
     let verification_bytes = Arc::new(AtomicU64::new(0));
-    let (builder, _) = reader_builder(&staged.location, path, verification_bytes.clone())?;
+    let (builder, _) = reader_builder(&staged.location, path, verification_bytes.clone()).await?;
     if builder.schema() != schema {
         return Err(invalid("replacement canonical schema mismatch"));
     }

@@ -96,6 +96,10 @@ impl TransactionLogStore {
         state: TableState,
     ) -> Result<u64, CheckpointError> {
         let location = self.location().as_ref();
+        #[cfg(feature = "s3")]
+        if let Some(store) = location.conditional_store() {
+            return self.publish_remote_checkpoint(store, state).await;
+        }
         let lock =
             storage::try_acquire_publication_lock(location, &layout::checkpoint_lock_rel_path())
                 .await?
@@ -156,6 +160,65 @@ impl TransactionLogStore {
                 || {},
             )
             .await?;
+        }
+        Ok(version)
+    }
+
+    #[cfg(feature = "s3")]
+    async fn publish_remote_checkpoint(
+        &self,
+        store: &storage::S3Location,
+        state: TableState,
+    ) -> Result<u64, CheckpointError> {
+        let version = state.version;
+        let pointer = self.read_checkpoint_pointer().await?;
+        let current = self.load_current_version().await?;
+        store.ensure_writable()?;
+        let latest = if let Some(contents) = pointer.as_deref() {
+            let published = parse_checkpoint_version(contents, current).ok_or_else(|| {
+                CheckpointError::InvalidLatest {
+                    contents: contents.to_owned(),
+                    current,
+                }
+            })?;
+            if published > version {
+                return Err(CheckpointError::Superseded {
+                    selected: version,
+                    published,
+                });
+            }
+            Some(published)
+        } else {
+            None
+        };
+        let path = layout::checkpoint_rel_path(version);
+        let (state, bytes) = spawn_blocking(move || {
+            let mut bytes = Vec::new();
+            encode_checkpoint(&state, &mut bytes).map(|_| (state, bytes))
+        })
+        .await
+        .map_err(codec_worker_error)
+        .flatten()
+        .context(checkpoint_error::ParquetSnafu { version })?;
+        if latest == Some(version) || !store.create_once(&path, bytes).await? {
+            let file = storage::open_regular_file(self.location().as_ref(), &path).await?;
+            let matches = spawn_blocking(move || {
+                decode_checkpoint(file, version).map(|stored| stored == state)
+            })
+            .await
+            .map_err(codec_worker_error)
+            .flatten()
+            .context(checkpoint_error::ParquetSnafu { version })?;
+            if !matches {
+                return Err(CheckpointError::StateMismatch { version });
+            }
+        }
+        if latest != Some(version)
+            && !store
+                .advance_checkpoint(pointer.as_deref(), version)
+                .await?
+        {
+            return Err(CheckpointError::InProgress);
         }
         Ok(version)
     }

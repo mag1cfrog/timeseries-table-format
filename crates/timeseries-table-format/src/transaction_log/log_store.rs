@@ -3,8 +3,7 @@
 //! This module owns all on-disk interactions with `_timeseries_log/`:
 //! - Tracking the `CURRENT` pointer and interpreting the "no file" case as
 //!   version `0` (fresh table).
-//! - Writing zero-padded commit files with optimistic concurrency control so
-//!   each version is created exactly once.
+//! - Publishing a single commit per version with optimistic concurrency control.
 //! - Mapping failures into [`CommitError`] variants so callers retain typed
 //!   storage, protocol, and state-validation causes.
 //!
@@ -59,12 +58,15 @@ fn is_unknown_action(action: &serde_json::Value) -> bool {
 
 /// Helper for reading and writing the commit log under a table root.
 ///
-/// Layout:
+/// Local layout
 ///   `<root>/_timeseries_log/0000000001.json`
 ///   `<root>/_timeseries_log/0000000002.json`
 ///   `<root>/_timeseries_log/CURRENT`
 ///
-/// All concurrent writers must use this implementation's `WRITE_LOCK` protocol.
+/// S3 tables use a JSON CURRENT pointer and an immutable chain under
+/// `_timeseries_log/commits/`. Copied local logs remain readable on S3.
+///
+/// All local writers must use this implementation's `WRITE_LOCK` protocol.
 /// Upgrade every writer together; versions without the lock cannot safely write
 /// concurrently with automatic recovery. The lock file is persistent and must
 /// not be removed while writers can be active. Readers do not acquire this lock.
@@ -240,6 +242,16 @@ impl TransactionLogStore {
         &self,
         version: u64,
     ) -> Result<(Commit, bool), CommitError> {
+        #[cfg(feature = "s3")]
+        let rel = if let Some(store) = self.location.storage().conditional_store() {
+            store
+                .commit_path(version)
+                .await
+                .map_err(|source| CommitError::Storage { source })?
+        } else {
+            Self::commit_rel_path(version)
+        };
+        #[cfg(not(feature = "s3"))]
         let rel = Self::commit_rel_path(version);
         let json = self.read_to_string_rel(&rel).await?;
 
@@ -347,6 +359,15 @@ impl TransactionLogStore {
     }
 
     pub(crate) async fn load_oldest_retained_version(&self) -> Result<u64, CommitError> {
+        #[cfg(feature = "s3")]
+        if let Some(store) = self.location.storage().conditional_store()
+            && let Some(oldest) = store
+                .retention_boundary()
+                .await
+                .map_err(|source| CommitError::Storage { source })?
+        {
+            return Ok(oldest);
+        }
         let path = storage::layout::oldest_retained_rel_path();
         let location = self.location.as_ref();
         let read_error = |source| CommitError::Storage { source };
@@ -375,6 +396,13 @@ impl TransactionLogStore {
     /// - If CURRENT does not exist, treat as a fresh table and return 0.
     /// - If CURRENT contains invalid or empty content, return a typed pointer error.
     pub async fn load_current_version(&self) -> Result<u64, CommitError> {
+        #[cfg(feature = "s3")]
+        if let Some(store) = self.location.storage().conditional_store() {
+            return store
+                .current_version()
+                .await
+                .map_err(|source| CommitError::Storage { source });
+        }
         let rel = storage::layout::current_rel_path();
 
         let contents = match storage::read_to_string(self.location.as_ref(), &rel).await {
@@ -414,36 +442,18 @@ impl TransactionLogStore {
 
     /// Commit a new version with an optimistic concurrency guard.
     ///
-    /// ## Concurrency semantics
+    /// Local writers acquire the operating system lock before checking CURRENT
+    /// again, recovering an unpublished next-version log and publishing by rename.
+    /// A busy lock returns [`CommitError::CommitInProgress`]. Failed local cleanup
+    /// returns [`CommitError::AmbiguousOutcome`].
     ///
-    /// - All writers to a table must use the commit-lock implementation.
-    ///   Mixing writers from versions without this lock is unsupported.
-    /// - A nonblocking operating-system lock serializes recovery and publication.
-    ///   A competing publisher gets [`CommitError::CommitInProgress`]. Locks are
-    ///   released when the process exits, including after SIGKILL.
-    /// - Under that lock, a next-version log beyond CURRENT is unpublished and
-    ///   can be removed before the new commit is exclusively created.
-    /// - A stale expected version returns [`CommitError::Conflict`]. There is
-    ///   no automatic refresh, rebase or retry.
+    /// S3 writers upload private files and a linked commit, then publish with
+    /// a conditional PUT. When the response is lost, the writer checks the
+    /// published chain. If that check is inconclusive it returns
+    /// [`CommitError::PublicationUncertain`]. Vacuum reclaims abandoned objects.
     ///
-    /// If updating CURRENT fails, this method removes the commit file created
-    /// by this invocation. A cleanup failure returns
-    /// [`CommitError::AmbiguousOutcome`] so callers do not assume rollback.
-    ///
-    /// ## Steps
-    ///
-    /// 1. Check CURRENT, validate the payload, then acquire the commit lock and
-    ///    recheck CURRENT before changing files.
-    /// 2. If CURRENT != expected, return `CommitError::Conflict`.
-    /// 3. Compute version = expected + 1 (with overflow check).
-    /// 4. Build a `Commit` struct.
-    /// 5. Serialize to JSON and verify it fits the log reader's JSON limits.
-    /// 6. Remove an unpublished next-version log left by a crashed writer, then
-    ///    create `_timeseries_log/<zero-padded>.json` using
-    ///    "create only if not exists" semantics (atomic guard).
-    /// 7. Update `_timeseries_log/CURRENT` with the new version (e.g. `"1\n"`).
-    ///
-    /// Commit while preserving newly created paths that may be referenced.
+    /// A stale version returns [`CommitError::Conflict`]. The caller decides
+    /// whether to rebase or retry.
     ///
     /// `preserve_referenced_paths` runs before post-outcome tracing when the
     /// commit succeeds or becomes ambiguous.
@@ -523,8 +533,125 @@ impl TransactionLogStore {
             }
         };
 
+        #[cfg(feature = "s3")]
+        if let Some(store) = self.location.storage().conditional_store() {
+            return self
+                .publish_conditional(store, &commit, json, preserve_referenced_paths)
+                .await;
+        }
+
         self.publish_local(expected, version, &json, preserve_referenced_paths)
             .await
+    }
+
+    #[cfg(feature = "s3")]
+    async fn publish_conditional(
+        &self,
+        store: &storage::S3Location,
+        commit: &Commit,
+        json: Vec<u8>,
+        preserve_referenced_paths: impl FnOnce(),
+    ) -> Result<u64, CommitError> {
+        let span = tracing::Span::current();
+        let version = commit.version;
+        let expected = commit.base_version;
+        if expected == 0 {
+            self.check_creation_pointers().await?;
+        } else if expected > 1 && self.publication_time(expected).await?.is_none() {
+            self.record_remote_observation(store, expected)
+                .await
+                .map_err(|source| CommitError::Storage { source })?;
+        }
+        let removed: std::collections::HashSet<_> = commit
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                LogAction::RemoveSegment { path } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut paths = std::collections::BTreeSet::new();
+        for action in &commit.actions {
+            match action {
+                LogAction::AddSegment(segment) => {
+                    // keep_new masks a live file by removing and adding
+                    // its path with a fresh vector and coverage sidecar.
+                    if segment.deletion_vector.is_some() && removed.contains(segment.path.as_str())
+                    {
+                        storage::file_size(self.location.as_ref(), Path::new(&segment.path))
+                            .await
+                            .map_err(|source| CommitError::Storage { source })?;
+                    } else {
+                        paths.insert(segment.path.as_str());
+                    }
+                    paths.extend(segment.coverage_path.as_deref());
+                    paths.extend(segment.deletion_vector.as_ref().map(|v| v.path.as_str()));
+                }
+                LogAction::UpdateTableCoverage { coverage_path, .. } => {
+                    paths.insert(coverage_path.as_str());
+                }
+                _ => {}
+            }
+        }
+        let paths: Vec<_> = paths.into_iter().collect();
+        match store
+            .publish(expected, json, &paths)
+            .await
+            .map_err(|source| CommitError::Storage { source })?
+        {
+            storage::Publication::Committed => {
+                preserve_referenced_paths();
+                if version > 1
+                    && let Err(error) = self.record_remote_observation(store, version).await
+                {
+                    tracing::warn!(version, %error, "Could not record commit publication time");
+                }
+                span.record("committed_version", version);
+                span.record("outcome", "succeeded");
+                Ok(version)
+            }
+            storage::Publication::Conflict(found) => {
+                span.record("outcome", "conflict");
+                ConflictSnafu { expected, found }.fail()
+            }
+            storage::Publication::Uncertain { path, source } => {
+                preserve_referenced_paths();
+                span.record("outcome", "ambiguous");
+                Err(CommitError::PublicationUncertain {
+                    commit_path: path,
+                    source: Box::new(source),
+                })
+            }
+        }
+    }
+
+    #[cfg(feature = "s3")]
+    pub(crate) async fn record_remote_observation(
+        &self,
+        store: &storage::S3Location,
+        version: u64,
+    ) -> Result<(), StorageError> {
+        store
+            .create_once(
+                &storage::layout::publication_time_rel_path(version),
+                Utc::now().to_rfc3339().into_bytes(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn check_creation_pointers(&self) -> Result<(), CommitError> {
+        // Creating version 1 must not adopt a previous table's checkpoint on reopen.
+        let latest = storage::layout::latest_checkpoint_rel_path();
+        if storage::regular_file_exists(self.location.as_ref(), &latest)
+            .await
+            .map_err(|source| CommitError::Storage { source })?
+        {
+            return Err(CommitError::ExistingCheckpointPointer);
+        }
+        // With CURRENT at zero, a leftover retention pointer cannot belong to this table.
+        self.load_oldest_retained_version().await?;
+        Ok(())
     }
 
     // Local recovery and publication share an exclusive lock. Keep the guard
@@ -558,16 +685,7 @@ impl TransactionLogStore {
             })?;
 
         if expected == 0 {
-            // Creating version 1 must not adopt a previous table's checkpoint on reopen.
-            let latest = storage::layout::latest_checkpoint_rel_path();
-            if storage::regular_file_exists(self.location.as_ref(), &latest)
-                .await
-                .map_err(|source| CommitError::Storage { source })?
-            {
-                return Err(CommitError::ExistingCheckpointPointer);
-            }
-            // With CURRENT at zero, a leftover retention pointer cannot belong to this table.
-            self.load_oldest_retained_version().await?;
+            self.check_creation_pointers().await?;
         }
 
         // No live cooperating writer can own this log while we hold the lock.
