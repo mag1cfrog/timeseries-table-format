@@ -632,9 +632,17 @@ impl TransactionLogStore {
                     // its path with a fresh vector and coverage sidecar.
                     if segment.deletion_vector.is_some() && removed.contains(segment.path.as_str())
                     {
-                        storage::file_size(self.location.as_ref(), Path::new(&segment.path))
-                            .await
-                            .map_err(|source| CommitError::Storage { source })?;
+                        if let Err(source) =
+                            storage::file_size(self.location.as_ref(), Path::new(&segment.path))
+                                .await
+                        {
+                            // Vacuum can expire the snapshot after the advisory
+                            // version check and remove this original Parquet file.
+                            if matches!(source, StorageError::NotFound { .. }) {
+                                self.check_writer_snapshot_retained(expected).await?;
+                            }
+                            return Err(CommitError::Storage { source });
+                        }
                     } else {
                         paths.insert(segment.path.as_str());
                     }

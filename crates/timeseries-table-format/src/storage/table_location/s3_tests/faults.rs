@@ -31,6 +31,7 @@ enum Fault {
     LoseReplyAndRead,
     VacuumBeforePublish,
     RecoveryWarnings,
+    PauseMaskPublication,
 }
 
 #[derive(Debug)]
@@ -38,6 +39,8 @@ struct FaultStore {
     inner: InMemory,
     fault: Fault,
     lost_reply: AtomicBool,
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
     batches: Arc<Mutex<Vec<usize>>>,
     active: AtomicUsize,
     peak: AtomicUsize,
@@ -49,6 +52,8 @@ impl FaultStore {
             inner: InMemory::new(),
             fault,
             lost_reply: AtomicBool::new(false),
+            reached: Default::default(),
+            resume: Default::default(),
             batches: Arc::default(),
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
@@ -95,6 +100,12 @@ impl std::fmt::Display for FaultStore {
 #[async_trait::async_trait]
 impl ObjectStore for FaultStore {
     async fn get_opts(&self, path: &Key, opts: GetOptions) -> Result<GetResult> {
+        if matches!(self.fault, Fault::PauseMaskPublication)
+            && path.as_ref() == "_timeseries_log/0000000002.published"
+        {
+            self.reached.notify_one();
+            self.resume.notified().await;
+        }
         if matches!(self.fault, Fault::RecoveryWarnings)
             && path.as_ref().starts_with("_coverage/table/")
         {
@@ -214,6 +225,54 @@ impl ObjectStore for FaultStore {
     async fn copy_opts(&self, from: &Key, to: &Key, opts: CopyOptions) -> Result<()> {
         self.inner.copy_opts(from, to, opts).await
     }
+}
+
+#[tokio::test]
+async fn vacuum_of_a_masked_input_reports_the_winning_version() -> TestResult {
+    use crate::{AppendRequest, table::AppendError, transaction_log::CommitError};
+
+    let (store, mut stale) = fixture(Fault::PauseMaskPublication, 0).await?;
+    let first = stale
+        .append(sample_batch(vec![0, 60_000], vec![1., 2.])?)
+        .await?;
+    let mut winner = TimeSeriesTable::open(object_table(&Arc::new(store.inner.clone()))).await?;
+    let pending = stale
+        .append_keep_new(AppendRequest::new(sample_batch(vec![0], vec![3.])?).commit_retries(0));
+    tokio::pin!(pending);
+    // The partial replacement has read its input and checked CURRENT. Pause
+    // immediately before publication rechecks the masked Parquet file.
+    tokio::select! {
+        _ = store.reached.notified() => {},
+        result = &mut pending => panic!("writer did not reach publication: {result:?}"),
+    }
+    winner
+        .append_keep_new(sample_batch(vec![0, 60_000], vec![4., 5.])?)
+        .await?;
+    let report = winner.vacuum(chrono::Utc::now(), VacuumMode::Apply).await?;
+    assert!(report.artifacts.iter().any(
+        |a| a.path == first.segment_path && a.disposition == VacuumArtifactDisposition::Deleted
+    ));
+    store.resume.notify_one();
+    let error = pending.await.expect_err("expired writer");
+    let TableError::Append { source } = error else {
+        panic!("expected an append conflict, got {error}");
+    };
+    assert!(
+        matches!(
+            *source,
+            AppendError::Commit {
+                source: CommitError::Conflict {
+                    expected: 2,
+                    found: 3,
+                    ..
+                }
+            }
+        ),
+        "unexpected error: {source}"
+    );
+    let fresh = TimeSeriesTable::open(object_table(&store)).await?;
+    assert_eq!(fresh.state(), winner.state());
+    Ok(())
 }
 
 #[tokio::test]
