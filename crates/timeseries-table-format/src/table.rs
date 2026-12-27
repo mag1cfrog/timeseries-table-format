@@ -12,10 +12,11 @@ pub use operations::append;
 pub use operations::{
     AddColumnsError, AppendCommitReport, AppendError, AppendReport, AppendWriter,
     AppendWriterOptions, CheckpointError, CompactReport, CoverageQueryError, CreateTableError,
-    ExistingRowPolicy, KeepExistingAppendReport, OpenTableError, OptimizeError, OptimizeReport,
-    ScanError, TableStateAccessError, UpdateKey, UpdateKeyValue, UpdateKeyViolation,
-    UpdatePreparationError, UpdateRewriteError, UpdateRowsError, UpdateRowsReport, VacuumArtifact,
-    VacuumArtifactDisposition, VacuumArtifactReason, VacuumError, VacuumMode, VacuumReport,
+    ExistingRowPolicy, KeepExistingAppendReport, OpenTableError, OptimizeBudget, OptimizeError,
+    OptimizeOutcome, OptimizePlan, OptimizeReport, ScanError, TableStateAccessError, UpdateKey,
+    UpdateKeyValue, UpdateKeyViolation, UpdatePreparationError, UpdateRewriteError,
+    UpdateRowsError, UpdateRowsReport, VacuumArtifact, VacuumArtifactDisposition,
+    VacuumArtifactReason, VacuumError, VacuumMode, VacuumReport,
 };
 
 #[cfg(test)]

@@ -41,6 +41,8 @@ See the [DataFusion integration guide](DATAFUSION.md) for setup and examples.
     table/<ver>-<id>.roar    # table snapshot coverage
   data/_managed/append/...   # append-generated Parquet segments
   data/_staged/entity-rewrite/... # entity-rewrite Parquet segments
+  data/_staged/sorted-entity-rewrite/... # sorted Parquet segments
+  data/_staged/sorted-maintenance/... # one-for-one replacements of sorted segments
   data/_staged/update-rewrite/... # keyed-update Parquet replacements
 ```
 

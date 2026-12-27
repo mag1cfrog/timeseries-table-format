@@ -51,6 +51,7 @@ following patterns, its modification time is before the cutoff, and no retained 
 | `data/_managed/append/<uuid>.parquet` | Appended segment |
 | `data/_staged/entity-rewrite/<uuid>/<ordinal>.parquet` | Segment written by an entity rewrite or compaction |
 | `data/_staged/sorted-entity-rewrite/<uuid>/<ordinal>.parquet` | Segment written by a sorted entity rewrite |
+| `data/_staged/sorted-maintenance/<uuid>/<ordinal>.parquet` | Replacement that preserves a sorted segment's history after a row update or removal of masked rows |
 | `data/_staged/entity-rewrite/<uuid>/<ordinal>.ipc` or `data/_staged/sorted-entity-rewrite/<uuid>/<ordinal>.ipc` | Temporary file used to sort an entity rewrite |
 | `data/_staged/update-rewrite/<uuid>/<ordinal>.parquet` | Replacement segment written by a row update |
 | `data/_staged/update-prepare/<uuid>/<ordinal>.run` | Temporary file used to prepare a row update |

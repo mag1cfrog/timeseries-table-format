@@ -23,6 +23,9 @@ pub(crate) const ENTITY_REWRITE_DATA_DIR: &str = "data/_staged/entity-rewrite";
 /// Reserved directory for Parquet segments created by sorted entity rewrites.
 pub(crate) const SORTED_ENTITY_REWRITE_DATA_DIR: &str = "data/_staged/sorted-entity-rewrite";
 
+/// One-for-one replacements of sorted files that remain eligible for repacking.
+pub(crate) const SORTED_MAINTENANCE_DATA_DIR: &str = "data/_staged/sorted-maintenance";
+
 /// Reserved private scratch for keyed update preparation (never live segments).
 pub(crate) const UPDATE_PREPARE_DIR: &str = "data/_staged/update-prepare";
 

@@ -61,7 +61,10 @@ use crate::{
     },
     storage::{
         FileCleanupGuard, OutputSink, StorageError, TableLocation,
-        ensure_canonical_relative_storage_path, layout::ENTITY_REWRITE_DATA_DIR,
+        ensure_canonical_relative_storage_path,
+        layout::{
+            ENTITY_REWRITE_DATA_DIR, SORTED_ENTITY_REWRITE_DATA_DIR, SORTED_MAINTENANCE_DATA_DIR,
+        },
         open_new_rewrite_output, open_parquet_reader,
     },
     table::AppendWriterOptions,
@@ -209,7 +212,7 @@ pub enum EntityRewriteError {
     },
 
     /// Storage access failed.
-    #[snafu(display("Staged entity rewrite storage failure: {source}"))]
+    #[snafu(display("Entity rewrite storage failure: {source}"))]
     Storage {
         /// Existing storage failure.
         #[snafu(source, backtrace)]
@@ -304,6 +307,67 @@ pub(crate) fn cleanup_rewrite_files(files: &mut RewriteFileGuards) -> Vec<Storag
     errors
 }
 
+async fn rewrite_metadata(
+    location: &TableLocation,
+    source_path: &str,
+) -> Result<ArrowReaderMetadata, EntityRewriteError> {
+    let mut metadata_file = open_parquet_reader(location.as_ref(), Path::new(source_path))
+        .await
+        .map_err(|source| EntityRewriteError::Storage { source })?;
+    ArrowReaderMetadata::load_async(&mut metadata_file, ArrowReaderOptions::default())
+        .await
+        .map_err(|source| EntityRewriteError::Parquet {
+            path: source_path.to_string(),
+            source,
+            backtrace: Backtrace::capture(),
+        })
+}
+
+/// A partition can coexist with its children or with the runs produced while
+/// sorting it. Allow two copies even when the input may fit in the row cache.
+pub(crate) async fn rewrite_spill_estimate(
+    location: &TableLocation,
+    path: &str,
+    schema: &arrow::datatypes::Schema,
+) -> Result<u64, EntityRewriteError> {
+    use arrow::datatypes::DataType;
+
+    // Parquet's uncompressed size still includes dictionary encoding. Account
+    // for the Arrow buffers written to IPC, including fields added since the
+    // source was written. Nested payloads rely on the footer size estimate.
+    let overflow = || invalid_input(format!("spill size overflow in {path}"));
+    let width = schema.fields().iter().try_fold(0_u64, |total, field| {
+        let bytes = match field.data_type() {
+            DataType::Boolean => 1,
+            DataType::Utf8 | DataType::Binary | DataType::List(_) | DataType::Map(_, _) => 4,
+            DataType::LargeUtf8 => 8,
+            DataType::FixedSizeBinary(size) => u64::try_from(*size).map_err(|_| overflow())?,
+            other => other.primitive_width().unwrap_or(0) as u64,
+        };
+        total.checked_add(bytes).ok_or_else(overflow)
+    })?;
+    let metadata = rewrite_metadata(location, path).await?;
+    let mut bytes = 0_u64;
+    for group in metadata.metadata().row_groups() {
+        let encoded = u64::try_from(group.total_byte_size())
+            .map_err(|_| invalid_input(format!("negative row group size in {path}")))?;
+        let rows = u64::try_from(group.num_rows())
+            .map_err(|_| invalid_input(format!("negative row count in {path}")))?;
+        let mut decoded = rows.checked_mul(width).ok_or_else(overflow)?;
+        for column in group.columns() {
+            if let Some(size) = column.unencoded_byte_array_data_bytes() {
+                let size = u64::try_from(size)
+                    .map_err(|_| invalid_input(format!("negative byte array size in {path}")))?;
+                decoded = decoded.checked_add(size).ok_or_else(overflow)?;
+            }
+        }
+        bytes = bytes
+            .checked_add(encoded.max(decoded))
+            .ok_or_else(overflow)?;
+    }
+    bytes.checked_mul(2).ok_or_else(overflow)
+}
+
 async fn visible_rewrite_batches(
     location: &TableLocation,
     source: &SegmentMeta,
@@ -317,17 +381,7 @@ async fn visible_rewrite_batches(
 > {
     let source_path = source.path.as_str();
     let source_rel = Path::new(source_path);
-    let mut metadata_file = open_parquet_reader(location.as_ref(), source_rel)
-        .await
-        .map_err(|source| EntityRewriteError::Storage { source })?;
-    let metadata =
-        ArrowReaderMetadata::load_async(&mut metadata_file, ArrowReaderOptions::default())
-            .await
-            .map_err(|source| EntityRewriteError::Parquet {
-                path: source_path.to_string(),
-                source,
-                backtrace: Backtrace::capture(),
-            })?;
+    let metadata = rewrite_metadata(location, source_path).await?;
     if let Some(alignment) = alignment {
         validate_file_metadata(alignment.output_schema(), metadata.schema()).map_err(|source| {
             EntityRewriteError::SegmentSchemaValidation {
@@ -340,7 +394,6 @@ async fn visible_rewrite_batches(
         || metadata.schema().clone(),
         |alignment| alignment.output_schema().clone(),
     );
-    drop(metadata_file);
 
     let source_file = open_parquet_reader(location.as_ref(), source_rel)
         .await
@@ -1210,6 +1263,18 @@ pub(crate) async fn rewrite_mixed_parquet_segment(
     .await
 }
 
+pub(crate) fn is_sorted_rewrite_output(source: &SegmentMeta) -> bool {
+    Path::new(&source.path).starts_with(SORTED_ENTITY_REWRITE_DATA_DIR)
+}
+
+/// A mask can leave only one entity, losing the Sorted layout tag. Preserve
+/// that history across one-for-one rewrites without suppressing repacking.
+pub(crate) fn has_sorted_history(source: &SegmentMeta) -> bool {
+    matches!(source.entity_layout, SegmentEntityLayout::Sorted { .. })
+        || is_sorted_rewrite_output(source)
+        || Path::new(&source.path).starts_with(SORTED_MAINTENANCE_DATA_DIR)
+}
+
 /// Write a one-for-one replacement that shares the immutable coverage sidecar.
 /// The caller owns any paths added to `created_paths`, including on failure.
 pub(crate) async fn rewrite_masked_segment(
@@ -1223,10 +1288,12 @@ pub(crate) async fn rewrite_masked_segment(
 ) -> Result<SegmentMeta, EntityRewriteError> {
     let (alignment, _) =
         validate_source_file(location, table_schema, index, source, policy, false).await?;
-    let path = format!(
-        "{ENTITY_REWRITE_DATA_DIR}/{}/0000000000.parquet",
-        Uuid::new_v4()
-    );
+    let directory = if has_sorted_history(source) {
+        SORTED_MAINTENANCE_DATA_DIR
+    } else {
+        ENTITY_REWRITE_DATA_DIR
+    };
+    let path = format!("{directory}/{}/0000000000.parquet", Uuid::new_v4());
     let (schema, batches) = visible_rewrite_batches(location, source, alignment.as_ref()).await?;
     let mut batches = batches
         .and_then(|batch| {

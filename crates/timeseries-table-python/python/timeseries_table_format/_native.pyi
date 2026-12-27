@@ -184,6 +184,22 @@ class CompactReport:
     @property
     def no_op(self) -> bool: ...
 
+class OptimizePlan:
+    """Selected Parquet files and cost estimates for one sorted optimization."""
+
+    @property
+    def starting_version(self) -> int: ...
+    @property
+    def source_files(self) -> list[str]: ...
+    @property
+    def rows_to_rewrite(self) -> int: ...
+    @property
+    def pending_rows(self) -> int: ...
+    @property
+    def estimated_rewrite_bytes(self) -> int: ...
+    @property
+    def estimated_temporary_bytes(self) -> int: ...
+
 class OptimizeReport:
     """Result of one entity-layout optimization operation."""
 
@@ -670,6 +686,25 @@ class TimeSeriesTable:
         TimeseriesTableError
             If optimization is not applicable or rewriting, validation, commit, or cleanup
             fails. The exception includes a `table_root` attribute.
+        """
+        ...
+
+    def plan_optimize_sorted(self) -> OptimizePlan:
+        """Preview the current snapshot without staging or committing."""
+        ...
+
+    def optimize_sorted_with_budget(
+        self,
+        *,
+        max_rewrite_bytes: int | None = None,
+        max_temporary_bytes: int | None = None,
+        max_rewrite_amplification: int | None = None,
+    ) -> OptimizeReport | OptimizePlan:
+        """Replan and return the plan if deferred, or a report for a rewrite or no-op.
+
+        Limits are inclusive nonnegative integers. Omitted limits are unrestricted.
+        Byte limits apply to estimates. Amplification is the number of selected rows
+        per pending row and is checked only when pending rows exist.
         """
         ...
 
