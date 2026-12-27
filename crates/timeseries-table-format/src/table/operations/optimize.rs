@@ -661,6 +661,28 @@ impl TimeSeriesTable {
     /// limit is exceeded, leaving the table and its files unchanged. An empty
     /// plan completes as a no-op even when all limits are zero.
     ///
+    /// # Examples
+    ///
+    /// Let small appends accumulate until a rewrite fits a 10x row budget.
+    ///
+    /// ```no_run
+    /// use timeseries_table_format::prelude::*;
+    ///
+    /// # async fn maintain(table: &mut TimeSeriesTable) -> Result<(), TableError> {
+    /// let budget = OptimizeBudget {
+    ///     max_rewrite_amplification: Some(10),
+    ///     ..Default::default()
+    /// };
+    /// match table.optimize_sorted_with_budget(budget).await? {
+    ///     OptimizeOutcome::Deferred(OptimizePlan { rows_to_rewrite, .. }) => {
+    ///         println!("Deferred a rewrite of {rows_to_rewrite} rows");
+    ///     }
+    ///     OptimizeOutcome::Completed(report) => println!("Wrote {} rows", report.rows_written),
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns the same errors as [Self::plan_optimize_sorted] and [Self::optimize_sorted].

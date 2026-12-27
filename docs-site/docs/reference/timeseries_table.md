@@ -331,7 +331,9 @@ layout. The planner counts whole files, so the total can span several appends.
 Sorted outputs count as history even if a deletion mask leaves just one entity.
 Row updates and one-for-one rewrites preserve that history. Older writers
 may have lost it when replacing a file, in which case the planner counts the
-single-entity replacement as pending.
+single-entity replacement as pending. If a separate `compact()` call combines
+history and new rows into one file, the whole file counts as pending the next
+time it enters the sorted layout. Set a byte budget as well if you run both jobs.
 
 The ratio check skips maintenance with no pending rows, such as compaction alone.
 Retry after more appends to let small batches accumulate.
@@ -342,7 +344,8 @@ statistics. Leave disk headroom. In-memory sorts can avoid spills, while nested
 data, missing statistics, IPC overhead and changes in compression can increase disk use. The estimates exclude
 sidecars, the log and space already occupied by retained files.
 
-Rust callers use `plan_optimize_sorted().await?` and
+Rust callers can import `timeseries_table_format::prelude::*` and use
+`plan_optimize_sorted().await?` and
 `optimize_sorted_with_budget(OptimizeBudget { max_rewrite_amplification: Some(10), ..Default::default() }).await?`.
 Match `OptimizeOutcome::Deferred(plan)` or `OptimizeOutcome::Completed(report)`.
 
