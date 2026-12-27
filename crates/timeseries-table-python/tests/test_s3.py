@@ -1,0 +1,312 @@
+"""Run against an isolated S3 prefix with TTF_S3_TEST_ROOT=s3://bucket/tests."""
+
+import multiprocessing
+import os
+from datetime import datetime, timezone
+from uuid import uuid4
+
+import pyarrow as pa
+import pytest
+
+import timeseries_table_format as ttf
+
+
+@pytest.fixture
+def root():
+    base = os.getenv("TTF_S3_TEST_ROOT")
+    if not base:
+        pytest.skip("requires a disposable TTF_S3_TEST_ROOT prefix")
+    assert base.startswith("s3://")
+    return f"{base.rstrip('/')}/{uuid4()}"
+
+
+def create(root):
+    return ttf.TimeSeriesTable.create(
+        table_root=root,
+        index_column="tick",
+        index_type="uint64",
+        index_granularity=1,
+        entity_columns=["k"],
+    )
+
+
+def batch(ticks):
+    return pa.table(
+        {
+            "tick": pa.array(ticks, type=pa.uint64()),
+            "k": ["x" if i % 2 else "y" for i in ticks],
+            "v": [10 * i for i in ticks],
+        }
+    )
+
+
+def rows(root):
+    session = ttf.Session()
+    session.register_tstable("events", root)
+    return session.sql("select tick, k, v from events order by tick").to_pydict()
+
+
+def test_s3_rewrite_and_vacuum(root):
+    table = create(root)
+    table.append(batch([1, 2, 3, 4]))
+    table.optimize_sorted()
+    old = ttf.TimeSeriesTable.open(root)
+    table.append(batch([1]).set_column(2, "v", pa.array([11])), on_existing="keep_new")
+    with pytest.raises(ttf.ConflictError):
+        old.append(batch([5]))
+    table.update_rows(
+        batch([2]).set_column(2, "v", pa.array([22])),
+        columns=["v"],
+        expected_version=table.version(),
+    )
+    expected = batch([1, 2, 3, 4]).to_pydict()
+    expected["v"] = [11, 22, 30, 40]
+    assert rows(root) == expected
+    table.optimize()
+    table.append(batch([5, 6]))
+    table.optimize()
+    table.compact()
+    table.add_columns(pa.schema([("note", pa.string())]))
+    expected["tick"].extend([5, 6])
+    expected["k"].extend(["x", "y"])
+    expected["v"].extend([50, 60])
+    assert rows(root) == expected
+    cutoff = datetime.now(timezone.utc)
+    preview = table.vacuum(cutoff)
+    assert preview.removable_files > 0
+    applied = table.vacuum(cutoff, apply=True)
+    assert applied.deleted_files == preview.removable_files
+    assert table.vacuum(cutoff, apply=True).deleted_files == 0
+    assert rows(root) == expected
+    current = ttf.TimeSeriesTable.open(root)
+    assert [entry.version for entry in current.history()] == list(
+        range(table.version(), 0, -1)
+    )
+
+
+def _append(root, barrier, queue, tick, retries):
+    table = ttf.TimeSeriesTable.open(root)
+    source = batch([tick])
+    barrier.wait(timeout=60)
+    try:
+        table.append(source, commit_retries=retries)
+        queue.put((tick, table.version()))
+    except ttf.ConflictError:
+        queue.put((tick, None))
+
+
+@pytest.mark.parametrize("retries", [0, 5])
+def test_s3_concurrent_appends(root, retries):
+    create(root).append(batch([1]))
+    ctx = multiprocessing.get_context("spawn")
+    count = 4
+    barrier = ctx.Barrier(count)
+    queue = ctx.Queue()
+    writers = [
+        ctx.Process(target=_append, args=(root, barrier, queue, tick, retries))
+        for tick in range(2, count + 2)
+    ]
+    try:
+        for p in writers:
+            p.start()
+        for p in writers:
+            p.join(timeout=90)
+            assert p.exitcode == 0
+        results = [queue.get(timeout=10) for _ in writers]
+    finally:
+        for p in writers:
+            if p.is_alive():
+                p.kill()
+                p.join()
+    committed = [(v, tick) for tick, v in results if v is not None]
+    wins = count if retries else 1
+    assert sorted(v for v, _ in committed) == list(range(3, 3 + wins))
+    assert rows(root) == batch(sorted([1] + [t for _, t in committed])).to_pydict()
+
+
+def test_s3_multipart_round_trip(root):
+    table = create(root)
+    src = batch([1, 2]).append_column(
+        "payload", pa.array([os.urandom(5 * 1024 * 1024) for _ in range(2)])
+    )
+    table.append(src)
+    session = ttf.Session()
+    session.register_tstable("events", root)
+    assert (
+        session.sql("select * from events order by tick").to_pydict() == src.to_pydict()
+    )
+
+
+def _paused_writer(root, endpoint, outcome, fault):
+    for name in ("AWS_ENDPOINT", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3"):
+        os.environ[name] = endpoint
+    try:
+        if fault == "create":
+            table = create(root)
+        else:
+            table = ttf.TimeSeriesTable.open(root)
+            if fault == "vacuum_loses":
+                table.vacuum(datetime.now(timezone.utc), apply=True)
+            else:
+                table.append(
+                    batch([2]), commit_retries=1 if fault == "retry_fenced" else 0
+                )
+        outcome.put(table.version())
+    except ttf.ConflictError:
+        outcome.put("conflict")
+    except ttf.TimeseriesTableError as exc:
+        if fault == "uncertain" and "ambiguous" in str(exc):
+            outcome.put("uncertain")
+        elif fault == "retry_fenced" and "vacuum fenced staged append" in str(exc):
+            outcome.put("restart append")
+        elif fault == "vacuum_loses" and isinstance(exc, ttf.StorageError):
+            outcome.put("stale vacuum")
+        else:
+            raise
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "kill_before",
+        "kill_after",
+        "lost_reply",
+        "vacuum",
+        "vacuum_loses",
+        "retry_fenced",
+        "create",
+        "uncertain",
+    ],
+)
+def test_s3_publication_interruption(root, fault):
+    """Pause one real writer at the HTTP boundary of its conditional PUT."""
+    import threading
+    from http.client import HTTPConnection
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlsplit
+
+    target = urlsplit(
+        os.getenv("AWS_ENDPOINT_URL_S3") or os.getenv("AWS_ENDPOINT") or ""
+    )
+    if target.scheme != "http" or target.hostname != "127.0.0.1" or not target.port:
+        pytest.skip("requires a loopback HTTP S3 test server")
+    if fault != "create":
+        create(root).append(batch([1]))
+    reached = threading.Event()
+    resume = threading.Event()
+    port = target.port
+
+    class Forward(BaseHTTPRequestHandler):
+        def forward(self):
+            data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if reached.is_set() and fault == "uncertain" and self.command == "GET":
+                self.send_error(403)
+                return
+            condition = "If-None-Match" if fault == "create" else "If-Match"
+            publish = (
+                self.command == "PUT"
+                and self.path.endswith("/_timeseries_log/CURRENT")
+                and condition in self.headers
+                and not reached.is_set()
+            )
+            if publish and fault in (
+                "kill_before",
+                "vacuum",
+                "create",
+                "vacuum_loses",
+                "retry_fenced",
+            ):
+                reached.set()
+                if not resume.wait(30) or fault == "kill_before":
+                    return
+            conn = HTTPConnection("127.0.0.1", port, timeout=15)
+            try:
+                conn.request(
+                    self.command, self.path, body=data, headers=dict(self.headers)
+                )
+                response = conn.getresponse()
+                payload = response.read()
+                if publish and fault in ("kill_after", "lost_reply", "uncertain"):
+                    assert response.status == 200
+                    reached.set()
+                    resume.wait(30)
+                    # Lose the real response. The client's repeated conditional
+                    # PUT can now fail because the first one actually committed.
+                    return
+                self.send_response_only(response.status)
+                for k, v in response.getheaders():
+                    if k.lower() not in ("connection", "transfer-encoding"):
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(payload)
+            finally:
+                conn.close()
+
+        do_GET = do_PUT = do_HEAD = forward
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Forward) as server:
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        ctx = multiprocessing.get_context("spawn")
+        outcome = ctx.Queue()
+        writer = ctx.Process(
+            target=_paused_writer, args=(root, endpoint, outcome, fault)
+        )
+        writer.start()
+        try:
+            assert reached.wait(30)
+            if fault.startswith("kill"):
+                writer.kill()
+                writer.join(timeout=10)
+            if fault == "create":
+                create(root).append(batch([3]))
+            elif fault == "vacuum":
+                report = ttf.TimeSeriesTable.open(root).vacuum(
+                    datetime.now(timezone.utc), apply=True
+                )
+                assert report.deleted_files > 0
+            else:
+                winner = ttf.TimeSeriesTable.open(root)
+                winner.append(batch([3]))
+                if fault == "retry_fenced":
+                    # The loser could ordinarily reuse its data file on retry.
+                    # Vacuum has now removed it and invalidated the old epoch.
+                    report = winner.vacuum(datetime.now(timezone.utc), apply=True)
+                    assert report.deleted_files > 0
+            resume.set()
+            writer.join(timeout=40)
+            if not fault.startswith("kill"):
+                assert writer.exitcode == 0
+                assert (
+                    outcome.get(timeout=10)
+                    == {
+                        "lost_reply": 3,
+                        "vacuum": "conflict",
+                        "create": "conflict",
+                        "uncertain": "uncertain",
+                        "vacuum_loses": "stale vacuum",
+                        "retry_fenced": "restart append",
+                    }[fault]
+                )
+            expected = {
+                "kill_before": [1, 3],
+                "kill_after": [1, 2, 3],
+                "lost_reply": [1, 2, 3],
+                "vacuum": [1],
+                "create": [3],
+                "uncertain": [1, 2, 3],
+                "vacuum_loses": [1, 3],
+                "retry_fenced": [1, 3],
+            }[fault]
+            current = ttf.TimeSeriesTable.open(root)
+            current.vacuum(datetime.now(timezone.utc), apply=True)
+            assert rows(root) == batch(expected).to_pydict()
+            assert len(current.history()) == len(expected) + 1
+        finally:
+            resume.set()
+            if writer.is_alive():
+                writer.kill()
+                writer.join()
+            server.shutdown()
+            thread.join()
