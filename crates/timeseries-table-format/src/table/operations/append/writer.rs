@@ -18,12 +18,14 @@ use std::{collections::BTreeMap, sync::Arc};
 /// set can grow even when row groups are small. Each commit starts with a fresh
 /// key set and skipped-row count.
 ///
-/// Pending rows are neither visible to other handles nor durable until commit
-/// succeeds. A process that stops before commit loses its pending rows. To
-/// recover, reopen the table and query coverage to find missing intervals.
-/// Crash recovery requires every concurrent writer to use the commit-lock
-/// implementation; upgrade all writers together. Keep `_timeseries_log/WRITE_LOCK`
-/// in place. The lock covers publication, not the lifetime of this writer.
+/// Readers see new rows when the writer publishes `CURRENT`. If the process
+/// stops during publication, reopen the table and check history and coverage
+/// before replaying any rows.
+///
+/// On local storage, upgrade all concurrent writers together and keep
+/// `_timeseries_log/WRITE_LOCK` in place. Crash recovery relies on every
+/// writer taking this lock during publication. S3 uses a conditional update
+/// of `CURRENT` instead.
 ///
 /// Dropping the writer closes its output and attempts synchronous cleanup.
 /// Files that cannot be removed remain unreferenced and are reported by
@@ -99,8 +101,8 @@ impl<'a> AppendWriter<'a> {
     /// batches. Empty batches create no output. A non-empty batch is encoded
     /// before this method returns, except rows skipped by the keep-existing policy.
     /// Keep-existing checks for duplicate new keys during each write. Reject and
-    /// keep-new check the completed segment at commit. Rows become visible and
-    /// durable on successful commit.
+    /// keep-new check the completed segment at commit. Readers see these rows
+    /// once the writer publishes the new table version.
     ///
     /// On failure all rows since the last commit are discarded. Supply those
     /// rows again to retry. Cancelling a keep-existing write while it opens the
@@ -178,16 +180,19 @@ impl<'a> AppendWriter<'a> {
     /// A pending segment can retry up to three times across compatible concurrent
     /// appends. On success this handle includes those concurrent appends.
     /// Retry backoff requires the current Tokio runtime's timer to be enabled.
-    /// Rows become visible and durable only when this method succeeds. Recovery
-    /// after a process stops is by reopening the table and querying coverage.
+    /// A commit can become visible before this call returns. For example, S3
+    /// can publish `CURRENT` even if the client loses the response.
     ///
     /// A definite failure discards the pending rows and leaves the writer idle.
     /// After a terminal conflict, end this writer, refresh the handle, and start
     /// a new one. Call [`Self::commit_with_retry`] with zero to disable retries,
     /// or with another budget to replace the default. Use zero if pending rows
     /// were computed from values read from this snapshot and require strict
-    /// version checking; retrying does not recompute input. An ambiguous outcome
-    /// preserves the finished file and reports its path, then closes the writer.
+    /// version checking. Retrying does not recompute input.
+    ///
+    /// An ambiguous outcome preserves the finished file and reports its path,
+    /// then closes the writer. Reopen the table and check history and coverage
+    /// before replaying the input. The commit may already be visible.
     /// Cancelling this method while a segment is pending also closes the writer;
     /// end it and refresh or reopen before writing again.
     pub async fn commit(&mut self) -> Result<Option<AppendReport>, TableError> {

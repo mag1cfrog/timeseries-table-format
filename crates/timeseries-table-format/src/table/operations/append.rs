@@ -1297,8 +1297,9 @@ impl TimeSeriesTable {
     /// declared schema before creating any artifacts. The writer mutably borrows
     /// this handle; use a second handle to read while it is open.
     ///
-    /// Pending rows are invisible and are not durable until commit succeeds.
-    /// After a process stops, reopen the table and query coverage to recover.
+    /// Pending rows become visible when the writer publishes the new version.
+    /// After an interruption, reopen the table and check history and coverage
+    /// before replaying the input.
     ///
     /// ```
     /// # use arrow::{array::RecordBatch, datatypes::SchemaRef};
@@ -1385,12 +1386,15 @@ impl TimeSeriesTable {
     /// and effective settings. Call `.committed_version` on the report when
     /// only the new table version is needed.
     ///
-    /// Upgrade all concurrent writers together: crash recovery uses the shared
-    /// `_timeseries_log/WRITE_LOCK` file, which must remain in place. An active
-    /// publisher returns [`crate::transaction_log::CommitError::CommitInProgress`]
-    /// to competitors. Confirmed version conflicts across compatible,
-    /// non-overlapping appends are retried up to three times. Success updates
-    /// this handle to include intervening appends. To require the original
+    /// On local storage, upgrade all concurrent writers together and keep
+    /// `_timeseries_log/WRITE_LOCK` in place for crash recovery. A competing
+    /// publisher receives [`crate::transaction_log::CommitError::CommitInProgress`].
+    /// S3 uses conditional writes to `CURRENT`. If publication is uncertain,
+    /// reopen the table and check history and coverage before replaying the input.
+    ///
+    /// The writer retries confirmed version conflicts up to three times for
+    /// compatible, non-overlapping appends. On success this handle includes
+    /// the intervening appends. To require the original
     /// snapshot version, wrap the source in [`AppendRequest`] and set
     /// [`AppendRequest::commit_retries`] to zero. Retrying preserves the input;
     /// use zero if it was computed from values read from this snapshot.
