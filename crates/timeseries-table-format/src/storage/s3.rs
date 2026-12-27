@@ -136,15 +136,28 @@ impl S3Location {
         Ok(self.state.scratch.get_or_init(|| dir).path())
     }
 
-    pub(super) fn staged(&self, path: &Path) -> StorageResult<bool> {
+    // Cloned locations share staging. Once CURRENT is visible, the writer may
+    // unlink its copy at any time. Open it directly and read through that handle,
+    // or let the caller use the published object if cleanup won the race.
+    pub(super) async fn read_staged<T: Send + 'static>(
+        &self,
+        path: &Path,
+        read: impl FnOnce(std::fs::File) -> io::Result<T> + Send + 'static,
+    ) -> StorageResult<Option<T>> {
         if self.state.scratch.get().is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         let (name, native) = normalize_relative_storage_path(path)?;
-        self.staging_root()?
-            .join(native)
-            .try_exists()
-            .map_err(|e| io_error(&name, e))
+        let local = self.staging_root()?.join(native);
+        tokio::task::spawn_blocking(move || match super::io::open_local_regular_file(&local) {
+            Ok(file) => read(file).map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        })
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result)
+        .map_err(|e| io_error(&name, e))
     }
 
     pub(super) fn read_only(&self) -> StorageError {

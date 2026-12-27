@@ -613,10 +613,11 @@ pub(crate) async fn open_parquet_reader(
     rel_path: &Path,
 ) -> StorageResult<Box<dyn AsyncFileReader>> {
     #[cfg(feature = "s3")]
-    if let StorageLocation::S3(s3) = location
-        && !s3.staged(rel_path)?
-    {
-        return s3.parquet_reader(rel_path).await;
+    if let StorageLocation::S3(s3) = location {
+        return match s3.read_staged(rel_path, Ok).await? {
+            Some(file) => Ok(Box::new(fs::File::from_std(file))),
+            None => s3.parquet_reader(rel_path).await,
+        };
     }
     let path = rel_path.display().to_string();
     let absolute_path = join_local(location, rel_path)?;
@@ -851,7 +852,7 @@ pub(crate) async fn write_atomic_with_publication(
     }
 }
 
-fn open_local_regular_file(path: &Path) -> io::Result<std::fs::File> {
+pub(super) fn open_local_regular_file(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     #[cfg(unix)]
     {
@@ -875,10 +876,11 @@ pub(crate) async fn open_regular_file(
     rel_path: &Path,
 ) -> StorageResult<std::fs::File> {
     #[cfg(feature = "s3")]
-    if let StorageLocation::S3(s3) = location
-        && !s3.staged(rel_path)?
-    {
-        return s3.seekable_file(rel_path).await;
+    if let StorageLocation::S3(s3) = location {
+        return match s3.read_staged(rel_path, Ok).await? {
+            Some(file) => Ok(file),
+            None => s3.seekable_file(rel_path).await,
+        };
     }
     let path = join_local(location, rel_path)?;
     let opened = tokio::task::spawn_blocking(move || open_local_regular_file(&path))
@@ -1032,8 +1034,21 @@ pub(crate) async fn read_all_bytes(
 ) -> StorageResult<Vec<u8>> {
     match location {
         #[cfg(feature = "s3")]
-        StorageLocation::S3(s3) if !s3.staged(rel_path)? => s3.read(rel_path, u64::MAX).await,
-        _ => {
+        StorageLocation::S3(s3) => {
+            let staged = s3
+                .read_staged(rel_path, |mut file| {
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes)?;
+                    Ok(bytes)
+                })
+                .await?;
+            match staged {
+                Some(bytes) => Ok(bytes),
+                None => s3.read(rel_path, u64::MAX).await,
+            }
+        }
+        StorageLocation::Local(_) => {
             let abs = join_local(location, rel_path)?;
             let path_str = rel_path.display().to_string();
 
@@ -1055,8 +1070,14 @@ pub(crate) async fn read_all_bytes(
 pub(crate) async fn file_size(location: &StorageLocation, rel_path: &Path) -> StorageResult<u64> {
     match location {
         #[cfg(feature = "s3")]
-        StorageLocation::S3(s3) if !s3.staged(rel_path)? => s3.size(rel_path).await,
-        _ => {
+        StorageLocation::S3(s3) => match s3
+            .read_staged(rel_path, |file| Ok(file.metadata()?.len()))
+            .await?
+        {
+            Some(size) => Ok(size),
+            None => s3.size(rel_path).await,
+        },
+        StorageLocation::Local(_) => {
             let abs = join_local(location, rel_path)?;
             let path_str = rel_path.display().to_string();
 
@@ -1080,9 +1101,10 @@ pub(crate) async fn regular_file_exists(
     rel_path: &Path,
 ) -> StorageResult<bool> {
     #[cfg(feature = "s3")]
-    if let StorageLocation::S3(s3) = location
-        && !s3.staged(rel_path)?
-    {
+    if let StorageLocation::S3(s3) = location {
+        if s3.read_staged(rel_path, |_| Ok(())).await?.is_some() {
+            return Ok(true);
+        }
         return match s3.size(rel_path).await {
             Ok(_) => Ok(true),
             Err(StorageError::NotFound { .. }) => Ok(false),

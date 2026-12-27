@@ -300,6 +300,58 @@ async fn an_unpublished_remote_sidecar_cannot_replace_a_missing_staged_output() 
     Ok(())
 }
 
+#[test]
+fn readers_can_open_published_objects_during_staging_cleanup() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?;
+    runtime.block_on(async {
+        let store = Arc::new(InMemory::new());
+        let writer = object_table(&store);
+        let reader = writer.clone();
+        let location = reader.storage();
+        let path = Path::new("data/published.parquet");
+        let key = Key::from("data/published.parquet");
+        // The conditional PUT succeeded but its response has not reached the writer.
+        store.put(&key, "published".into()).await?;
+        let local = writer.storage().staging_root()?.join(path);
+        std::fs::create_dir_all(local.parent().ok_or("parent")?)?;
+        std::fs::write(&local, b"published")?;
+
+        // Queue every local open behind one worker, then model the writer's
+        // confirmation and cleanup before any queued operation can start.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || {
+            wait.recv_timeout(std::time::Duration::from_secs(10))
+        });
+        let (parquet, file, bytes, len, exists, cleanup) = tokio::join!(
+            biased;
+            storage::open_parquet_reader(location, path),
+            storage::open_regular_file(location, path),
+            storage::read_all_bytes(location, path),
+            storage::file_size(location, path),
+            storage::regular_file_exists(location, path),
+            async move {
+                let result = std::fs::remove_file(local);
+                drop(release);
+                result
+            },
+        );
+        cleanup?;
+        assert_eq!(
+            worker.await?,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(parquet?.get_bytes(0..9).await?.as_ref(), b"published");
+        assert_eq!(file?.metadata()?.len(), 9);
+        assert_eq!(bytes?, b"published");
+        assert_eq!(len?, 9);
+        assert!(exists?);
+        Ok(())
+    })
+}
+
 #[tokio::test]
 async fn s3_fails_closed_on_invalid_current_or_missing_ancestry() -> TestResult {
     let store = Arc::new(InMemory::new());
