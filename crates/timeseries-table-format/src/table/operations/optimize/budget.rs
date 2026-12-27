@@ -1,7 +1,9 @@
 //! Cost estimates and admission checks for a sorted rewrite.
 
 use super::optimize_error::EstimateSnafu;
-use super::{OptimizeError, OptimizeReport, RewritePlan, TimeSeriesTable, add};
+use super::{
+    OptimizeError, OptimizeReport, RewritePlan, TimeSeriesTable, add, is_sorted_rewrite_output,
+};
 use crate::{
     formats::parquet::{EntityRewriteError, rewrite_spill_estimate},
     metadata::schema_compat::{SchemaCompatibilityError, require_table_schema},
@@ -24,7 +26,7 @@ pub struct OptimizePlan {
     /// Visible rows in all selected inputs.
     pub rows_to_rewrite: u64,
     /// Visible rows in mixed files and small single-entity files entering the
-    /// sorted layout, including masked singles selected for repacking.
+    /// sorted layout. Prior sorted outputs remain history even after masking.
     pub pending_rows: u64,
     /// Sum of source Parquet file sizes as a proxy for replacement bytes.
     pub estimated_rewrite_bytes: u64,
@@ -111,8 +113,8 @@ impl RewritePlan<'_> {
                 entities
                     .singles
                     .iter()
-                    .take(entities.pending_singles)
-                    .copied(),
+                    .copied()
+                    .filter(|source| !is_sorted_rewrite_output(source)),
             ) {
                 add("pending_rows", &mut plan.pending_rows, source.row_count)?;
             }

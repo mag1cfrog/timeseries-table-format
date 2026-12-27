@@ -304,6 +304,10 @@ fn entities_with_full_single_files<'a>(
         .collect()
 }
 
+fn is_sorted_rewrite_output(source: &SegmentMeta) -> bool {
+    Path::new(&source.path).starts_with(SORTED_ENTITY_REWRITE_DATA_DIR)
+}
+
 fn select_packable_singles<'a>(
     segments: &[&'a SegmentMeta],
     target_bytes: u64,
@@ -352,7 +356,6 @@ struct EntityPlan<'a> {
     mixed: Vec<PreparedEntitySource<'a>>,
     overlapping_sorted: Vec<&'a SegmentMeta>,
     singles: Vec<&'a SegmentMeta>,
-    pending_singles: usize,
     target: RewriteTarget<'a>,
 }
 
@@ -478,8 +481,7 @@ impl TimeSeriesTable {
                 .into_iter()
                 .partition(|source| {
                     // A mask can change which entities remain in a previously sorted file.
-                    source.deletion_vector.is_some()
-                        || !Path::new(&source.path).starts_with(SORTED_ENTITY_REWRITE_DATA_DIR)
+                    source.deletion_vector.is_some() || !is_sorted_rewrite_output(source)
                 })
         } else {
             (Vec::new(), Vec::new())
@@ -497,7 +499,6 @@ impl TimeSeriesTable {
             );
         }
 
-        let pending_singles = new_singles.len();
         let overlapping_sorted = if pack_entities {
             let incoming: BTreeSet<_> = prepared
                 .iter()
@@ -561,7 +562,6 @@ impl TimeSeriesTable {
             mixed: prepared,
             overlapping_sorted,
             singles,
-            pending_singles,
             target,
         }))
     }
@@ -2112,6 +2112,8 @@ mod tests {
             &[12.0, 13.0],
         )?;
         append_parquet_fixture(&mut table, path).await?;
+        let plan = table.plan_optimize_sorted().await?;
+        assert_eq!((plan.pending_rows, plan.rows_to_rewrite), (2, 2_050));
         let next = table.optimize_with_layout(true, target).await?;
         assert_eq!(next.source_segments_replaced, 2);
         assert_eq!(next.replacement_segments_written, 1);

@@ -186,6 +186,13 @@ def test_optimize_repacks_the_last_entity_in_a_masked_shared_file(tmp_path):
         on_existing="keep_new",
     )
 
+    # The surviving A row is still history even though the mask turned its
+    # shared file into a single-entity input.
+    deferred = table.optimize_sorted_with_budget(max_rewrite_amplification=1)
+    assert isinstance(deferred, ttf.OptimizePlan)
+    assert (deferred.pending_rows, deferred.rows_to_rewrite) == (1, 2)
+    assert table.version() == deferred.starting_version
+
     report = table.optimize()
 
     assert report.source_segments_replaced == 2
