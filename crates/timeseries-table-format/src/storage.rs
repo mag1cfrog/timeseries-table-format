@@ -153,8 +153,15 @@ impl StorageLocation {
                 .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.');
 
             if scheme_ok {
+                // The S3 parser never ran for unsupported spellings or builds
+                // without S3. The original URI may still contain credentials.
+                let path = if scheme.eq_ignore_ascii_case("s3") {
+                    "s3://"
+                } else {
+                    text
+                };
                 return Err(OtherIoSnafu {
-                    path: text.to_string(),
+                    path: path.to_string(),
                 }
                 .into_error(StorageBackendError::from(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
@@ -241,6 +248,21 @@ mod tests {
                 assert_eq!(source.kind(), io::ErrorKind::Unsupported);
             }
             other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejected_s3_roots_never_echo_credentials_even_without_s3_support() {
+        for scheme in ["s3", "S3"] {
+            for root in [
+                "user:private-value@bucket/path",
+                "bucket/path?signature=private-value",
+            ] {
+                let input = format!("{scheme}://{root}");
+                let error = StorageLocation::parse(&input).expect_err("invalid S3 URI");
+                assert!(!error.to_string().contains("private-value"));
+                assert!(!format!("{error:?}").contains("private-value"));
+            }
         }
     }
 
