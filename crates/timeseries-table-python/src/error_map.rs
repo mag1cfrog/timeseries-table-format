@@ -42,7 +42,7 @@ pub(crate) fn storage_error_to_py(py: Python<'_>, err: &CoreStorageError) -> PyE
     new_storage_py_error(py, msg, path_attr)
 }
 
-fn new_storage_py_error(py: Python<'_>, msg: String, path_attr: Option<&str>) -> PyErr {
+pub(crate) fn new_storage_py_error(py: Python<'_>, msg: String, path_attr: Option<&str>) -> PyErr {
     let py_err = StorageError::new_err(msg);
     let exc = py_err.value(py);
 

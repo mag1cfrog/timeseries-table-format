@@ -1,7 +1,7 @@
 # TimeSeriesTable reference
 
-`TimeSeriesTable` manages table lifecycle (create/open/append/add_columns/compact/optimize/vacuum) on the local
-filesystem.
+Use `TimeSeriesTable` to create, open, update and maintain tables on the local filesystem
+or [Amazon S3](../guides/s3.md).
 
 `entity_columns` is an ordered identity definition. A table may contain many identities, and one
 Parquet segment may contain rows for several identities. Different identities may use the same

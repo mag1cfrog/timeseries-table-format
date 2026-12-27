@@ -289,11 +289,30 @@ mod _native {
         py_error_with_table_root(py, table_root, message, py_err)
     }
 
+    // S3 credentials belong in the client's configuration. Invalid userinfo
+    // and signed URLs can otherwise end up in both the message and attributes.
+    fn diagnostic_root(root: &str) -> &str {
+        if let Some((scheme, rest)) = root.split_once("://")
+            && scheme.eq_ignore_ascii_case("s3")
+            && (rest.contains(['?', '#'])
+                || rest.split('/').next().is_some_and(|s| s.contains('@')))
+        {
+            return "s3://<redacted>";
+        }
+        root
+    }
+
     fn storage_error_to_py_with_root(
         py: Python<'_>,
         table_root: &str,
         err: timeseries_table_format::storage::StorageError,
     ) -> PyErr {
+        let root = diagnostic_root(table_root);
+        if root != table_root {
+            let message = "Expected s3://bucket/prefix without credentials, query or fragment";
+            let error = crate::error_map::new_storage_py_error(py, message.into(), Some(root));
+            return py_error_with_table_root(py, root, message.into(), error);
+        }
         let message = err.to_string();
         let py_err = storage_error_to_py(py, &err);
         py_error_with_table_root(py, table_root, message, py_err)
@@ -2078,13 +2097,14 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             };
 
             let invalid = |field: &str, reason: String| {
+                let table_root = diagnostic_root(&table_root);
                 let msg = format!(
                     "invalid {field} for index_type {index_type:?} \
                      (table_root={table_root}): {reason}"
                 );
                 let py_err = TimeseriesTableError::new_err(msg);
                 let exc = py_err.value(py);
-                let _ = exc.setattr("table_root", table_root.clone());
+                let _ = exc.setattr("table_root", table_root);
                 let _ = exc.setattr("index_type", index_type.clone());
                 py_err
             };
