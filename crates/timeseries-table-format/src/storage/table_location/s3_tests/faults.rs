@@ -1,7 +1,7 @@
-//! Exercise the S3 vacuum path without credentials or a network service.
+//! Inject faults at the object store boundary without credentials or a network service.
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use futures::{
@@ -27,18 +27,22 @@ enum Fault {
     Key,
     Request,
     RequestNotFound,
+    LoseReply,
+    LoseReplyAndRead,
+    VacuumBeforePublish,
 }
 
 #[derive(Debug)]
-struct VacuumStore {
+struct FaultStore {
     inner: InMemory,
     fault: Fault,
+    lost_reply: AtomicBool,
     batches: Arc<Mutex<Vec<usize>>>,
     active: AtomicUsize,
     peak: AtomicUsize,
 }
 
-impl VacuumStore {
+impl FaultStore {
     fn batch_sizes(&self) -> Vec<usize> {
         self.batches
             .lock()
@@ -54,10 +58,11 @@ fn sidecar(i: usize) -> Key {
 async fn fixture(
     fault: Fault,
     count: usize,
-) -> std::result::Result<(Arc<VacuumStore>, TimeSeriesTable), Box<dyn std::error::Error>> {
-    let store = Arc::new(VacuumStore {
+) -> std::result::Result<(Arc<FaultStore>, TimeSeriesTable), Box<dyn std::error::Error>> {
+    let store = Arc::new(FaultStore {
         inner: InMemory::new(),
         fault,
+        lost_reply: AtomicBool::new(false),
         batches: Arc::default(),
         active: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
@@ -76,15 +81,21 @@ fn injected() -> object_store::Error {
     }
 }
 
-impl std::fmt::Display for VacuumStore {
+impl std::fmt::Display for FaultStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("vacuum test")
+        f.write_str("S3 fault injection")
     }
 }
 
 #[async_trait::async_trait]
-impl ObjectStore for VacuumStore {
+impl ObjectStore for FaultStore {
     async fn get_opts(&self, path: &Key, opts: GetOptions) -> Result<GetResult> {
+        if matches!(self.fault, Fault::LoseReplyAndRead)
+            && self.lost_reply.load(Ordering::Acquire)
+            && path.as_ref() == "_timeseries_log/CURRENT"
+        {
+            return Err(injected());
+        }
         if opts.head && path.as_ref().starts_with("_coverage/") {
             let count = self.active.fetch_add(1, Ordering::Relaxed) + 1;
             self.peak.fetch_max(count, Ordering::Relaxed);
@@ -142,6 +153,34 @@ impl ObjectStore for VacuumStore {
     }
 
     async fn put_opts(&self, path: &Key, data: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        if path.as_ref() == "_timeseries_log/CURRENT"
+            && matches!(opts.mode, object_store::PutMode::Update(_))
+        {
+            match self.fault {
+                Fault::LoseReply | Fault::LoseReplyAndRead => {
+                    self.inner.put_opts(path, data, opts).await?;
+                    self.lost_reply.store(true, Ordering::Release);
+                    return Err(injected());
+                }
+                Fault::VacuumBeforePublish => {
+                    // Run a second client after upload but before the writer's conditional PUT.
+                    let vacuum_error = |source| object_store::Error::Generic {
+                        store: "competing vacuum",
+                        source: Box::new(source),
+                    };
+                    let table = TimeSeriesTable::open(object_table(&Arc::new(self.inner.clone())))
+                        .await
+                        .map_err(vacuum_error)?;
+                    let report = table
+                        .vacuum(chrono::Utc::now(), VacuumMode::Apply)
+                        .await
+                        .map_err(vacuum_error)?;
+                    assert!(report.artifacts.iter().any(|a| a.path.ends_with(".parquet")
+                        && a.disposition == VacuumArtifactDisposition::Deleted));
+                }
+                _ => {}
+            }
+        }
         self.inner.put_opts(path, data, opts).await
     }
     async fn put_multipart_opts(
@@ -160,6 +199,77 @@ impl ObjectStore for VacuumStore {
     async fn copy_opts(&self, from: &Key, to: &Key, opts: CopyOptions) -> Result<()> {
         self.inner.copy_opts(from, to, opts).await
     }
+}
+
+fn single_row() -> arrow::error::Result<arrow::record_batch::RecordBatch> {
+    use arrow::array::{Float64Array, StringArray, TimestampMillisecondArray};
+    arrow::record_batch::RecordBatch::try_from_iter([
+        (
+            "ts",
+            Arc::new(TimestampMillisecondArray::from(vec![1_000])) as arrow::array::ArrayRef,
+        ),
+        ("symbol", Arc::new(StringArray::from(vec!["A"]))),
+        ("price", Arc::new(Float64Array::from(vec![1.5]))),
+    ])
+}
+
+#[tokio::test]
+async fn lost_reply_preserves_the_committed_row_even_when_resolution_fails() -> TestResult {
+    use super::{collect_scan_rows, utc_datetime};
+    use crate::{table::AppendError, transaction_log::CommitError};
+
+    for fault in [Fault::LoseReply, Fault::LoseReplyAndRead] {
+        let (store, mut table) = fixture(fault, 0).await?;
+        let result = table.append(single_row()?).await;
+        assert!(store.lost_reply.load(Ordering::Acquire));
+        if matches!(fault, Fault::LoseReply) {
+            assert_eq!(result?.committed_version, 2);
+        } else {
+            let Err(TableError::Append { source }) = result else {
+                panic!("expected an ambiguous append, got {result:?}");
+            };
+            let AppendError::CommitAmbiguous { source, .. } = *source else {
+                panic!("expected an ambiguous append, got {source}");
+            };
+            assert!(matches!(*source, CommitError::PublicationUncertain { .. }));
+            assert_eq!(table.state().version, 1);
+        }
+        let fresh = TimeSeriesTable::open(object_table(&Arc::new(store.inner.clone()))).await?;
+        assert_eq!(fresh.state().version, 2);
+        let start = utc_datetime(1970, 1, 1, 0, 0, 0);
+        let end = utc_datetime(1970, 1, 1, 0, 1, 0);
+        assert_eq!(
+            collect_scan_rows(&fresh, start, end).await?,
+            [(1_000, "A".into(), 1.5)]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn vacuum_invalidates_an_inflight_append_without_advancing_the_version() -> TestResult {
+    use crate::{table::AppendError, transaction_log::CommitError};
+
+    let (store, mut table) = fixture(Fault::VacuumBeforePublish, 0).await?;
+    let error = table.append(single_row()?).await.expect_err("stale writer");
+    assert!(error.to_string().contains("vacuum"));
+    let TableError::Append { source } = error else {
+        panic!("expected an append conflict, got {error}");
+    };
+    assert!(matches!(
+        *source,
+        AppendError::Commit {
+            source: CommitError::Conflict {
+                expected: 1,
+                found: 1,
+                ..
+            }
+        }
+    ));
+    let fresh = TimeSeriesTable::open(object_table(&store)).await?;
+    assert_eq!(fresh.state().version, 1);
+    assert!(fresh.state().segments.is_empty());
+    Ok(())
 }
 
 #[tokio::test]

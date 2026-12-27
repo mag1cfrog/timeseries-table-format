@@ -14,7 +14,7 @@ use crate::{
     },
 };
 
-mod vacuum;
+mod faults;
 
 #[cfg(unix)]
 #[test]
