@@ -34,5 +34,6 @@ name = "_native"
 
 [features]
 default = []
+s3 = ["timeseries-table-format/s3"]
 test-utils = []
 ipc-zstd = ["arrow-ipc/zstd"]

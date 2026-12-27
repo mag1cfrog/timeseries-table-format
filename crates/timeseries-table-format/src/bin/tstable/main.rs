@@ -28,7 +28,7 @@ use timeseries_table_format::{
         index::{IndexKind, IndexSpec, TimeIndexGranularity},
         table::TableMeta,
     },
-    storage::TableLocation,
+    storage::{StorageLocation, TableLocation},
     table::{
         OptimizeReport, TimeSeriesTable, VacuumArtifactReason, VacuumError, VacuumMode,
         VacuumReport,
@@ -326,8 +326,11 @@ fn parse_table_root(path: &Path) -> CliResult<TableLocation> {
     match path.to_string_lossy() {
         std::borrow::Cow::Borrowed(text) => TableLocation::parse(text).context(StorageSnafu),
         std::borrow::Cow::Owned(text) => {
-            // Validate the scheme using text, then open the original filesystem path.
-            TableLocation::parse(&text).context(StorageSnafu)?;
+            // Only a local path can preserve the original non-UTF-8 bytes.
+            let location = TableLocation::parse(&text).context(StorageSnafu)?;
+            if !matches!(location.storage(), StorageLocation::Local(_)) {
+                return Err(CliError::NonUtf8TableUri);
+            }
             Ok(TableLocation::local(path))
         }
     }
@@ -824,6 +827,21 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, feature = "s3"))]
+    #[test]
+    fn invalid_utf8_in_an_s3_uri_never_falls_back_to_a_local_path() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let uri = Path::new(OsStr::from_bytes(b"s3://bucket/key\xff"));
+        assert!(matches!(
+            parse_table_root(uri),
+            Err(CliError::NonUtf8TableUri)
+        ));
+        let local = Path::new(OsStr::from_bytes(b"./key\xff"));
+        let parsed = parse_table_root(local).expect("valid local path");
+        assert!(matches!(parsed.storage(), StorageLocation::Local(path) if path == local));
+    }
 
     #[test]
     fn vacuum_resolves_both_seven_day_cutoffs_before_opening_the_table() {

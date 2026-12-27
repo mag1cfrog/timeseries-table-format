@@ -126,7 +126,7 @@ def test_create_twice_includes_root(tmp_path):
 
 
 def test_open_rejects_unsupported_scheme_includes_root():
-    root = "s3://bucket/path"
+    root = "unsupported://bucket/path"
 
     with pytest.raises(ttf.StorageError) as excinfo:
         ttf.TimeSeriesTable.open(root)
@@ -137,7 +137,7 @@ def test_open_rejects_unsupported_scheme_includes_root():
 
 
 def test_create_rejects_unsupported_scheme_includes_root():
-    root = "s3://bucket/path"
+    root = "unsupported://bucket/path"
 
     with pytest.raises(ttf.StorageError) as excinfo:
         ttf.TimeSeriesTable.create(

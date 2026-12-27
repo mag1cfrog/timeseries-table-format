@@ -738,6 +738,7 @@ impl TimeSeriesTable {
         let mut compaction_files = CompactionFiles::default();
         let result: Result<OptimizeOutcome, OptimizeError> = async {
             let starting_version = self.state.version;
+            self.log.ensure_writable()?;
             let plan = self.plan_rewrites(pack_entities, target_bytes).await?;
             if budget != OptimizeBudget::default() {
                 let estimate = plan.estimate(self).await?;

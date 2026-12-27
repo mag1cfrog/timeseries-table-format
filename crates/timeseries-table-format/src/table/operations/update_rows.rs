@@ -11,7 +11,7 @@ use super::{
 use crate::{
     coverage::io::CoverageSidecarError,
     metadata::protocol::TableProtocolError,
-    storage::{StorageError, StorageLocation},
+    storage::StorageError,
     table::{TableError, TimeSeriesTable},
     transaction_log::{CommitError, LogAction, checked_next_version},
 };
@@ -146,6 +146,7 @@ impl TimeSeriesTable {
             if expected_version == 0 {
                 return Err(UpdateRowsError::ZeroVersion);
             }
+            self.log.ensure_writable()?;
             self.ensure_write_compatible()?;
             if self.state.version != expected_version {
                 return Err(UpdateRowsError::SnapshotMismatch {
@@ -186,7 +187,9 @@ impl TimeSeriesTable {
 
     fn update_snapshot_input_missing(&self, error: &UpdateRowsError) -> bool {
         let missing_segment = |path: &std::path::Path, source: &std::io::Error| {
-            let StorageLocation::Local(root) = self.location().storage();
+            let Ok(root) = self.location().storage().local_root() else {
+                return false;
+            };
             source.kind() == std::io::ErrorKind::NotFound
                 && path.strip_prefix(root).is_ok_and(|relative| {
                     self.state

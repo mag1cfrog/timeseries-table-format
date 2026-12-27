@@ -64,7 +64,7 @@ use crate::{
         segments::SegmentMeta,
         table::TableKind,
     },
-    storage::{StorageLocation, TableLocation, ensure_canonical_relative_storage_path},
+    storage::{TableLocation, ensure_canonical_relative_storage_path},
     transaction_log::TableState,
 };
 #[cfg(test)]
@@ -134,6 +134,13 @@ pub enum KeyViolation {
 #[snafu(module)]
 #[non_exhaustive]
 pub enum PrepareError {
+    /// The table backend cannot stage keyed updates.
+    #[snafu(context(false), display("Update preparation storage: {source}"))]
+    Storage {
+        /// Original storage failure.
+        #[snafu(backtrace)]
+        source: crate::storage::StorageError,
+    },
     /// Invalid column selection, schema, or value.
     #[snafu(display("Invalid update input: {reason}"))]
     InvalidInput {
@@ -585,7 +592,7 @@ async fn prepare_with_budget(
         return Err(invalid("keyed updates require a time-series snapshot"));
     };
     let schema = SourceSchema::new(state, index, source.schema(), columns)?;
-    let StorageLocation::Local(root) = location.storage();
+    let root = location.storage().local_root()?;
     let mut scratch = Scratch::create(root)?;
     let mut segments: Vec<_> = state.segments.values().cloned().collect();
     segments.sort_unstable_by(|a, b| a.path.cmp(&b.path));

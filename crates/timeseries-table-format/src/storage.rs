@@ -30,12 +30,13 @@
 //!
 //! # Adding a backend
 //!
-//! Only local storage is supported today. A new backend must preserve the
+//! Local storage supports reads and writes. The optional S3 backend reads
+//! existing tables. A writable backend must preserve the
 //! contracts callers rely on: exclusive creation, commit/recovery coordination,
 //! publication outcome reporting, durability and cancellation-safe cleanup.
 //! Unsupported capabilities must fail explicitly, never return a no-op guard or
 //! silently weaken a guarantee. Local locks, renames and directory syncs do not
-//! supply those guarantees for an object store; adding S3 requires its own safe
+//! supply those guarantees for an object store. S3 writes need their own safe
 //! coordination and publication strategy behind this boundary.
 mod error;
 pub use error::*;
@@ -44,6 +45,11 @@ pub(crate) mod layout;
 
 mod io;
 pub(crate) use io::*;
+
+#[cfg(feature = "s3")]
+mod s3;
+#[cfg(feature = "s3")]
+pub use s3::S3Location;
 
 mod table_location;
 pub use table_location::*;
@@ -84,14 +90,17 @@ pub enum StorageLocation {
     /// Complete interrupted or concurrent initial root setup durably before
     /// adopting an existing root; storage cannot infer its history from existence.
     Local(PathBuf),
-    // Future:
-    // S3 { bucket: string, prefix: string },
+    /// Read-only Amazon S3 bucket and table prefix.
+    #[cfg(feature = "s3")]
+    S3(S3Location),
 }
 
 impl std::fmt::Display for StorageLocation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Local(root) => root.display().fmt(formatter),
+            #[cfg(feature = "s3")]
+            Self::S3(root) => formatter.write_str(&root.uri),
         }
     }
 }
@@ -103,8 +112,12 @@ impl StorageLocation {
     }
 
     /// Parse a user-facing table location into a StorageLocation.
-    /// v0.1: only local filesystem paths are supported.
+    /// With the `s3` feature, `s3://bucket/prefix` opens a read-only table.
     pub fn parse(text: &str) -> StorageResult<Self> {
+        #[cfg(feature = "s3")]
+        if let Some(root) = text.strip_prefix("s3://") {
+            return S3Location::parse(root).map(Self::S3);
+        }
         if text.trim().is_empty() {
             return Err(OtherIoSnafu {
                 path: "<empty table location>".to_string(),
@@ -155,6 +168,23 @@ impl StorageLocation {
 
         Ok(StorageLocation::local(text))
     }
+
+    /// Check backend write support before inspecting input or replaying history.
+    pub(crate) fn ensure_writable(&self) -> StorageResult<()> {
+        match self {
+            Self::Local(_) => Ok(()),
+            #[cfg(feature = "s3")]
+            Self::S3(root) => Err(root.read_only()),
+        }
+    }
+
+    pub(crate) fn local_root(&self) -> StorageResult<&std::path::Path> {
+        match self {
+            Self::Local(root) => Ok(root),
+            #[cfg(feature = "s3")]
+            Self::S3(root) => Err(root.read_only()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -181,8 +211,8 @@ mod tests {
 
     #[test]
     fn parse_rejects_unsupported_scheme() {
-        let err =
-            StorageLocation::parse("s3://bucket/path").expect_err("expected unsupported scheme");
+        let err = StorageLocation::parse("unknown://bucket/path")
+            .expect_err("expected unsupported scheme");
         match err {
             StorageError::OtherIo {
                 source: StorageBackendError::Filesystem { source },
@@ -198,11 +228,7 @@ mod tests {
     fn parse_accepts_local_path() -> TestResult {
         let loc = StorageLocation::parse("/tmp/table")?;
         assert_eq!(loc.to_string(), "/tmp/table");
-        match loc {
-            StorageLocation::Local(p) => {
-                assert_eq!(p, PathBuf::from("/tmp/table"));
-            }
-        }
+        assert_eq!(loc.local_root()?, std::path::Path::new("/tmp/table"));
         Ok(())
     }
 }

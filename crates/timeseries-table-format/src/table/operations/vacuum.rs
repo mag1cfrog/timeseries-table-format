@@ -821,6 +821,7 @@ impl TimeSeriesTable {
             if older_than > Utc::now() {
                 return Err(VacuumError::FutureCutoff { older_than });
             }
+            self.location().storage().ensure_writable()?;
             let oldest = self.log.load_oldest_retained_version().await?;
             let mut unobserved_versions = Vec::new();
             let (versions, mut retained) = retained_paths(

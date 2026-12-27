@@ -108,7 +108,7 @@ def test_register_tstable_invalid_root_raises(tmp_path, make_root):
 
 
 def test_register_tstable_rejects_unsupported_scheme_with_root():
-    root = "s3://bucket/path"
+    root = "unsupported://bucket/path"
 
     with pytest.raises(ttf.StorageError) as excinfo:
         ttf.Session().register_tstable("prices", root)

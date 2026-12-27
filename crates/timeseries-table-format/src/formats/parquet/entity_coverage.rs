@@ -347,7 +347,7 @@ pub(crate) async fn compute_selected_entity_coverage(
         .await
         .map_err(|source| SegmentCoverageError::Storage {
             path: path.clone(),
-            source,
+            source: Box::new(source),
         })?;
     let metadata = ArrowReaderMetadata::load_async(&mut file, ArrowReaderOptions::default())
         .await
@@ -438,7 +438,7 @@ pub(crate) async fn compute_selected_entity_coverage(
                 .await
                 .map_err(|source| SegmentCoverageError::Storage {
                     path: path.clone(),
-                    source,
+                    source: Box::new(source),
                 })?;
             let reader = ParquetRecordBatchStreamBuilder::new_with_metadata(file, metadata)
                 .with_projection(mask)

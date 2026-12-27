@@ -52,7 +52,7 @@ impl<'a> AppendWriter<'a> {
         mut telemetry: AppendTelemetry,
     ) -> Result<Self, AppendError> {
         let preparation = (|| {
-            table.ensure_write_compatible().map_err(AppendError::from)?;
+            table.check_append_support()?;
             options.validate()?;
             checked_next_version(table.state.version).map_err(AppendError::from)?;
             table.build_append_schema_alignment(Arc::clone(&schema))

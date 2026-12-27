@@ -68,6 +68,7 @@ impl TimeSeriesTable {
     /// retrying; do not assume the commit was rolled back.
     pub async fn add_columns(&mut self, columns: Vec<LogicalField>) -> Result<u64, TableError> {
         let result: Result<u64, AddColumnsError> = async {
+            self.log.ensure_writable()?;
             self.ensure_write_compatible()?;
             let next = self.state.table_meta.with_added_columns(columns)?;
             let version = self

@@ -1282,9 +1282,13 @@ impl TimeSeriesTable {
     /// Higher-level wrappers can call this before inspecting or converting an
     /// append input. [`Self::append`] repeats the check before writing.
     pub fn ensure_append_supported(&self) -> Result<(), TableError> {
-        self.ensure_write_compatible()
-            .map_err(AppendError::from)
+        self.check_append_support()
             .context(crate::table::error::AppendSnafu)
+    }
+
+    fn check_append_support(&self) -> Result<(), AppendError> {
+        self.location().storage().ensure_writable()?;
+        self.ensure_write_compatible().map_err(AppendError::from)
     }
 
     /// Start a caller-driven append writer with default physical settings and reject overlaps.
@@ -1478,7 +1482,7 @@ impl TimeSeriesTable {
     {
         let telemetry = AppendTelemetry::for_current_subscriber();
         let preparation = (|| {
-            self.ensure_write_compatible().map_err(AppendError::from)?;
+            self.check_append_support()?;
 
             let commit_metadata = source.take_commit_metadata();
             crate::transaction_log::log_store::validate_commit_metadata_size(&commit_metadata)
@@ -5429,9 +5433,11 @@ mod tests {
             .table_coverage
             .as_ref()
             .expect("snapshot pointer present");
-        let snapshot_abs = match &location.as_ref() {
-            StorageLocation::Local(root) => root.join(&ptr.coverage_path),
-        };
+        let snapshot_abs = location
+            .as_ref()
+            .local_root()
+            .expect("local test table")
+            .join(&ptr.coverage_path);
 
         tokio::fs::remove_file(&snapshot_abs).await?;
 
@@ -5489,9 +5495,11 @@ mod tests {
             .table_coverage
             .as_ref()
             .expect("snapshot pointer present");
-        let snapshot_abs = match &location.as_ref() {
-            StorageLocation::Local(root) => root.join(&ptr.coverage_path),
-        };
+        let snapshot_abs = location
+            .as_ref()
+            .local_root()
+            .expect("local test table")
+            .join(&ptr.coverage_path);
 
         tokio::fs::write(&snapshot_abs, b"garbage").await?;
 
@@ -5661,9 +5669,11 @@ mod tests {
             .expect("at least one segment");
         table.state = state;
 
-        let corrupt_abs = match &location.as_ref() {
-            StorageLocation::Local(root) => root.join(&corrupt_cov_path),
-        };
+        let corrupt_abs = location
+            .as_ref()
+            .local_root()
+            .expect("local test table")
+            .join(&corrupt_cov_path);
         tokio::fs::write(&corrupt_abs, b"not a coverage bitmap").await?;
 
         let err = table

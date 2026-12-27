@@ -79,6 +79,7 @@ pub enum CheckpointError {
 
 impl TransactionLogStore {
     pub(crate) async fn write_checkpoint(&self) -> Result<u64, CheckpointError> {
+        self.location().storage().ensure_writable()?;
         let (state, first_unknown_action) = self.replay_full_history().await?;
         state
             .table_meta

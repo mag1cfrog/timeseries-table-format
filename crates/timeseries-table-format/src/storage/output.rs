@@ -302,6 +302,8 @@ pub(crate) async fn open_new_output_sink(
     rel_path: &Path,
 ) -> StorageResult<OutputSink> {
     match location {
+        #[cfg(feature = "s3")]
+        StorageLocation::S3(s3) => Err(s3.read_only()),
         StorageLocation::Local(_) => Ok(OutputSink {
             inner: OutputSinkInner::Local(LocalSink::open_new(location, rel_path).await?),
         }),
@@ -346,6 +348,8 @@ pub(crate) async fn open_output_sink_with_lock(
     lock: Option<&PublicationLock>,
 ) -> StorageResult<OutputSink> {
     match location {
+        #[cfg(feature = "s3")]
+        StorageLocation::S3(s3) => Err(s3.read_only()),
         StorageLocation::Local(_) => {
             let sink = LocalSink::open(location, rel_path, lock).await?;
             Ok(OutputSink {
@@ -381,6 +385,8 @@ impl OutputLocation {
         let storage = StorageLocation::parse(trimmed)?;
 
         match &storage {
+            #[cfg(feature = "s3")]
+            StorageLocation::S3(s3) => Err(s3.read_only()),
             StorageLocation::Local(_) => {
                 let path = PathBuf::from(trimmed);
                 let rel_path = path.file_name().ok_or_else(|| {

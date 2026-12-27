@@ -13,6 +13,7 @@ categories = ["database", "data-structures"]
 
 [features]
 default = ["datafusion"]
+s3 = ["dep:object_store", "object_store/aws", "dep:tempfile"]
 datafusion = [
     "dep:async-trait",
     "dep:chrono-tz",
@@ -66,6 +67,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 snafu = { workspace = true }
 tabled = { workspace = true, optional = true }
+tempfile = { version = "3", optional = true }
 terminal_size = { version = "0.4.4", optional = true }
 tokio = { version = "1.48.0", features = ["fs", "io-util", "rt", "time"] }
 tracing = { workspace = true }
@@ -73,7 +75,6 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 uuid = { version = "1.24.0", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
-tempfile = { version = "3", optional = true }
 libc = "0.2"
 rustix = { version = "1.1", optional = true, features = ["fs"] }
 

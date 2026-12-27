@@ -11,6 +11,9 @@ pub type CliResult<T> = std::result::Result<T, CliError>;
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum CliError {
+    #[snafu(display("Table URIs must use valid UTF-8"))]
+    NonUtf8TableUri,
+
     #[snafu(display("Failed to initialize CLI diagnostics: {reason}"))]
     DiagnosticsInitialization { reason: String },
 

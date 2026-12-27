@@ -120,6 +120,7 @@ impl TimeSeriesTable {
             tracing::Span::current().record("index_kind", index.kind.name());
 
             let log = TransactionLogStore::new(location);
+            log.ensure_writable()?;
             let current_version = log
                 .load_current_version()
                 .await
@@ -176,7 +177,7 @@ mod tests {
     use super::*;
     use crate::{
         metadata::protocol::TABLE_PROTOCOL_VERSION,
-        storage::{StorageLocation, layout},
+        storage::layout,
         table::test_util::{
             TestResult, TraceCapture, assert_capture_excludes, assert_debug_span, captured_span,
             make_basic_table_meta,
@@ -240,7 +241,7 @@ mod tests {
             TABLE_PROTOCOL_VERSION
         );
         assert!(table.state().segments.is_empty());
-        let StorageLocation::Local(root) = table.location().storage();
+        let root = table.location().storage().local_root()?;
         assert!(root.join(layout::log_rel_dir()).is_dir());
         assert_eq!(
             tokio::fs::read_to_string(root.join(layout::current_rel_path()))

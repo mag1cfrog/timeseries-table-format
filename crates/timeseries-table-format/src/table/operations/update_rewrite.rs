@@ -51,7 +51,7 @@ use crate::{
         table::TableKind,
     },
     storage::{
-        self, FileCleanupGuard, StorageError, StorageLocation, TableLocation,
+        self, FileCleanupGuard, StorageError, TableLocation,
         layout::{SORTED_MAINTENANCE_DATA_DIR, UPDATE_REWRITE_DATA_DIR},
     },
     transaction_log::TableState,
@@ -280,7 +280,7 @@ fn reader_builder(
     bytes: Arc<AtomicU64>,
 ) -> Result<(ParquetRecordBatchReaderBuilder<MeasuredParquetFile>, u64)> {
     storage::ensure_canonical_relative_storage_path(path)?;
-    let StorageLocation::Local(root) = location.as_ref();
+    let root = location.storage().local_root()?;
     let absolute = root.join(path);
     let io_error = |source| RewriteError::Io {
         path: absolute.clone(),

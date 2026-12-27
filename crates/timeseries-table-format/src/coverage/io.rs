@@ -265,7 +265,7 @@ mod tests {
             EntityIdentity,
             serde::{coverage_from_bytes, entity_coverage_to_bytes},
         },
-        storage::{StorageBackendError, StorageLocation},
+        storage::StorageBackendError,
     };
     use tempfile::TempDir;
 
@@ -308,9 +308,11 @@ mod tests {
             .expect("overwrite");
 
         // Read back and verify it matches the second write
-        let abs = match &loc.as_ref() {
-            StorageLocation::Local(root) => root.join(rel),
-        };
+        let abs = loc
+            .as_ref()
+            .local_root()
+            .expect("local test table")
+            .join(rel);
         let bytes = std::fs::read(abs).expect("read file");
         let restored = coverage_from_bytes(&bytes).expect("deserialize");
         assert_eq!(cov2.present(), restored.present());
@@ -404,9 +406,11 @@ mod tests {
         let rel = Path::new("_coverage/table/corrupt.roar");
 
         // Write garbage bytes to the expected path
-        let abs = match &loc.as_ref() {
-            StorageLocation::Local(root) => root.join(rel),
-        };
+        let abs = loc
+            .as_ref()
+            .local_root()
+            .expect("local test table")
+            .join(rel);
         std::fs::create_dir_all(abs.parent().unwrap()).expect("create dirs");
         std::fs::write(&abs, b"not a bitmap").expect("write corrupt");
 
@@ -438,9 +442,11 @@ mod tests {
 
         let (_tmp, loc) = temp_location();
         let rel = Path::new("_coverage/table/denied.roar");
-        let absolute = match loc.as_ref() {
-            StorageLocation::Local(root) => root.join(rel),
-        };
+        let absolute = loc
+            .as_ref()
+            .local_root()
+            .expect("local test table")
+            .join(rel);
         std::fs::create_dir_all(absolute.parent().unwrap()).expect("create dirs");
         std::fs::write(&absolute, coverage_to_bytes(&Coverage::empty()).unwrap())
             .expect("write sidecar");

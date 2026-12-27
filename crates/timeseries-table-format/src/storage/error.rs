@@ -6,6 +6,17 @@ use snafu::{Backtrace, prelude::*};
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 pub enum StorageBackendError {
+    /// An object-store request failed.
+    #[cfg(feature = "s3")]
+    #[snafu(display("Object store error: {source}"))]
+    ObjectStore {
+        /// Original client failure.
+        source: Box<object_store::Error>,
+    },
+    /// The backend cannot safely perform the requested operation.
+    #[cfg(feature = "s3")]
+    #[snafu(display("S3 tables are read-only"))]
+    ReadOnly,
     /// Local filesystem operation failed.
     #[snafu(display("Filesystem error: {source}"))]
     Filesystem {

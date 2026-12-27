@@ -201,7 +201,7 @@ fn batch(start: i64, rows: usize, payload: usize, entities: usize) -> TestResult
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?)
 }
 fn read_all(location: &TableLocation, path: &str) -> TestResult<RecordBatch> {
-    let StorageLocation::Local(root) = location.as_ref();
+    let root = location.storage().local_root()?;
     let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(root.join(path))?)?;
     let schema = reader.schema().clone();
     let batches = reader

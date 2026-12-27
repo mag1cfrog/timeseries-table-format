@@ -1,0 +1,200 @@
+//! Read existing tables through the S3 API. Keep the bucket and prefix in
+//! the client so every consumer, including DataFusion, uses table-relative keys.
+
+use std::{fmt, io, ops::Range, path::Path, sync::Arc};
+
+use bytes::Bytes;
+use futures::{TryStreamExt, future::BoxFuture};
+use object_store::{
+    GetOptions, GetRange, ObjectStore, ObjectStoreExt, aws::AmazonS3Builder, path::Path as Key,
+    prefix::PrefixStore,
+};
+use parquet::{
+    arrow::{arrow_reader::ArrowReaderOptions, async_reader::AsyncFileReader},
+    errors::{ParquetError, Result as ParquetResult},
+    file::metadata::{ParquetMetaData, ParquetMetaDataReader},
+};
+use snafu::IntoError;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+use super::{
+    NotFoundSnafu, OtherIoSnafu, StorageBackendError, StorageError, StorageResult,
+    ensure_canonical_relative_storage_path, normalize_relative_storage_path,
+};
+
+/// Read-only S3 location parsed by [super::StorageLocation::parse].
+#[derive(Clone)]
+pub struct S3Location {
+    pub(super) uri: String,
+    pub(super) store: Arc<dyn ObjectStore>,
+    #[cfg(feature = "datafusion")]
+    pub(super) registration: uuid::Uuid,
+}
+
+impl fmt::Debug for S3Location {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.uri)
+    }
+}
+
+fn remote_error(path: &str, error: object_store::Error) -> StorageError {
+    let missing = matches!(error, object_store::Error::NotFound { .. });
+    let source = StorageBackendError::ObjectStore {
+        source: Box::new(error),
+    };
+    if missing {
+        NotFoundSnafu { path }.into_error(source)
+    } else {
+        OtherIoSnafu { path }.into_error(source)
+    }
+}
+
+fn io_error(path: &str, error: io::Error) -> StorageError {
+    OtherIoSnafu { path }.into_error(error.into())
+}
+
+fn key(path: &Path) -> StorageResult<Key> {
+    let (canonical, _) = normalize_relative_storage_path(path)?;
+    Key::parse(&canonical).map_err(|e| remote_error(&canonical, e.into()))
+}
+
+impl S3Location {
+    pub(super) fn parse(root: &str) -> StorageResult<Self> {
+        let (bucket, prefix) = root.split_once('/').unwrap_or((root, ""));
+        let prefix = prefix.strip_suffix('/').unwrap_or(prefix);
+        if !(3..=63).contains(&bucket.len())
+            || !bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+            || bucket.starts_with(['.', '-'])
+            || bucket.ends_with(['.', '-'])
+            || bucket.contains("..")
+            || root.contains(['?', '#', '%'])
+            || root.contains("//")
+        {
+            return Err(io_error(
+                "s3://",
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected s3://bucket or s3://bucket/prefix",
+                ),
+            ));
+        }
+        if !prefix.is_empty() {
+            ensure_canonical_relative_storage_path(prefix)?;
+        }
+        let prefix = Key::parse(prefix).map_err(|e| remote_error("s3://", e.into()))?;
+        let uri = format!("s3://{}", root.trim_end_matches('/'));
+        let store = AmazonS3Builder::from_env()
+            .with_bucket_name(bucket)
+            .build()
+            .map_err(|e| remote_error(&uri, e))?;
+        Ok(Self {
+            uri,
+            store: Arc::new(PrefixStore::new(store, prefix)),
+            #[cfg(feature = "datafusion")]
+            registration: uuid::Uuid::new_v4(),
+        })
+    }
+
+    pub(super) fn read_only(&self) -> StorageError {
+        OtherIoSnafu { path: &self.uri }.into_error(StorageBackendError::ReadOnly)
+    }
+
+    pub(super) async fn size(&self, path: &Path) -> StorageResult<u64> {
+        let key = key(path)?;
+        self.store
+            .head(&key)
+            .await
+            .map(|m| m.size)
+            .map_err(|e| remote_error(key.as_ref(), e))
+    }
+
+    pub(super) async fn read(&self, path: &Path, limit: u64) -> StorageResult<Vec<u8>> {
+        let key = key(path)?;
+        let options = GetOptions {
+            range: (limit < u64::MAX).then_some(GetRange::Bounded(0..limit)),
+            ..Default::default()
+        };
+        let result = self
+            .store
+            .get_opts(&key, options)
+            .await
+            .map_err(|e| remote_error(key.as_ref(), e))?;
+        result
+            .bytes()
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(|e| remote_error(key.as_ref(), e))
+    }
+
+    // Checkpoint decoding uses blocking, seekable reads. Stream the snapshot
+    // into an anonymous file so its size does not dictate peak memory.
+    pub(super) async fn seekable_file(&self, path: &Path) -> StorageResult<std::fs::File> {
+        let key = key(path)?;
+        let remote = |e| remote_error(key.as_ref(), e);
+        let local = |e| io_error(key.as_ref(), e);
+        let mut stream = self.store.get(&key).await.map_err(remote)?.into_stream();
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(local)?);
+        while let Some(chunk) = stream.try_next().await.map_err(remote)? {
+            file.write_all(&chunk).await.map_err(local)?;
+        }
+        file.flush().await.map_err(local)?;
+        file.rewind().await.map_err(local)?;
+        Ok(file.into_std().await)
+    }
+
+    pub(super) async fn parquet_reader(
+        &self,
+        path: &Path,
+    ) -> StorageResult<Box<dyn AsyncFileReader>> {
+        Ok(Box::new(RangeReader {
+            store: self.store.clone(),
+            key: key(path)?,
+            size: self.size(path).await?,
+        }))
+    }
+}
+
+struct RangeReader {
+    store: Arc<dyn ObjectStore>,
+    key: Key,
+    size: u64,
+}
+
+impl AsyncFileReader for RangeReader {
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
+        Box::pin(async move {
+            self.store
+                .get_range(&self.key, range)
+                .await
+                .map_err(|e| ParquetError::External(Box::new(e)))
+        })
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, ParquetResult<Vec<Bytes>>> {
+        Box::pin(async move {
+            self.store
+                .get_ranges(&self.key, &ranges)
+                .await
+                .map_err(|e| ParquetError::External(Box::new(e)))
+        })
+    }
+
+    fn get_metadata<'a>(
+        &'a mut self,
+        options: Option<&'a ArrowReaderOptions>,
+    ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
+        Box::pin(async move {
+            let size = self.size;
+            let meta = ParquetMetaDataReader::new()
+                .with_arrow_reader_options(options)
+                .load_and_finish(self, size)
+                .await?;
+            Ok(Arc::new(meta))
+        })
+    }
+}

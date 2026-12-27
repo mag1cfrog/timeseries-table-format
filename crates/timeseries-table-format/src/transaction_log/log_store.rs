@@ -144,6 +144,13 @@ impl TransactionLogStore {
         &self.location
     }
 
+    pub(crate) fn ensure_writable(&self) -> Result<(), CommitError> {
+        self.location
+            .storage()
+            .ensure_writable()
+            .map_err(|source| CommitError::Storage { source })
+    }
+
     fn commit_rel_path(version: u64) -> PathBuf {
         storage::layout::commit_rel_path(version)
     }

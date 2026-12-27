@@ -34,7 +34,7 @@ impl TableLocation {
     }
 
     /// Parse a user-facing table location into a TableLocation.
-    /// v0.1: only local filesystem paths are supported.
+    /// Accepts local paths and, with the `s3` feature, read-only S3 URIs.
     pub fn parse(spec: &str) -> StorageResult<Self> {
         StorageLocation::parse(spec).map(TableLocation)
     }
@@ -49,7 +49,17 @@ impl TableLocation {
         &self,
         runtime: &RuntimeEnv,
     ) -> datafusion::error::Result<(ObjectStoreUrl, ObjectStorePath)> {
-        let StorageLocation::Local(root) = self.storage();
+        #[cfg(feature = "s3")]
+        if let StorageLocation::S3(s3) = self.storage() {
+            // Isolate clients even if two handles use different endpoints for the same bucket.
+            let url = ObjectStoreUrl::parse(format!("tstable://{}", s3.registration))?;
+            runtime.register_object_store(url.as_ref(), s3.store.clone());
+            return Ok((url, ObjectStorePath::default()));
+        }
+        let root = self
+            .storage()
+            .local_root()
+            .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
         let root = std::path::absolute(super::path_or_current_dir(root))?;
         if let Ok(prefix) = ObjectStorePath::from_absolute_path(&root) {
             return Ok((ObjectStoreUrl::local_filesystem(), prefix));
@@ -192,3 +202,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "s3"))]
+mod s3_tests;
