@@ -64,11 +64,11 @@ pub use storage::TableLocation;
 pub use table::{
     AddColumnsError, AppendCommitReport, AppendError, AppendReport, AppendWriter,
     AppendWriterOptions, CheckpointError, CompactError, CompactReport, CoverageQueryError,
-    CreateTableError, ExistingRowPolicy, KeepExistingAppendReport, OpenTableError, OptimizeError,
-    OptimizeReport, ScanError, TableError, TableStateAccessError, TimeSeriesTable, UpdateKey,
-    UpdateKeyValue, UpdateKeyViolation, UpdatePreparationError, UpdateRewriteError,
-    UpdateRowsError, UpdateRowsReport, VacuumArtifact, VacuumArtifactDisposition,
-    VacuumArtifactReason, VacuumError, VacuumMode, VacuumReport,
+    CreateTableError, ExistingRowPolicy, KeepExistingAppendReport, OpenTableError, OptimizeBudget,
+    OptimizeError, OptimizeOutcome, OptimizePlan, OptimizeReport, ScanError, TableError,
+    TableStateAccessError, TimeSeriesTable, UpdateKey, UpdateKeyValue, UpdateKeyViolation,
+    UpdatePreparationError, UpdateRewriteError, UpdateRowsError, UpdateRowsReport, VacuumArtifact,
+    VacuumArtifactDisposition, VacuumArtifactReason, VacuumError, VacuumMode, VacuumReport,
     append::{AppendRequest, IntoRecordBatchReader, ParquetCompression},
 };
 

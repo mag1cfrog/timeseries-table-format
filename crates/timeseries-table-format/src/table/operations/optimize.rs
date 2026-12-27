@@ -1,5 +1,8 @@
 //! Entity-layout optimization for time-series tables.
 
+mod budget;
+pub use budget::{OptimizeBudget, OptimizeOutcome, OptimizePlan};
+
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
@@ -11,8 +14,9 @@ use crate::{
     batch_schema::MissingColumnPolicy,
     coverage::{EntityCoverage, EntityIdentity, io::CoverageSidecarError},
     formats::parquet::{
-        ENTITY_REWRITE_TARGET_BYTES, EntityRewriteError, RewriteFileGuards, RewriteTarget,
-        cleanup_rewrite_files, prepare_entity_source, rewrite_masked_segment, stage_entity_rewrite,
+        ENTITY_REWRITE_TARGET_BYTES, EntityRewriteError, PreparedEntitySource, RewriteFileGuards,
+        RewriteTarget, cleanup_rewrite_files, prepare_entity_source, rewrite_masked_segment,
+        stage_entity_rewrite,
     },
     metadata::{
         index::IndexValueError, protocol::TableProtocolError,
@@ -22,7 +26,7 @@ use crate::{
     table::{
         TableError, TimeSeriesTable,
         compaction::{
-            CompactError, plan_compaction_for_segments,
+            CompactError, CompactionPlan, plan_compaction_for_segments,
             staging::{CompactionFiles, stage_plan},
         },
     },
@@ -208,14 +212,13 @@ impl OptimizeReport {
     }
 }
 
-fn optimization_candidates(state: &TableState) -> Result<Vec<SegmentMeta>, IndexValueError> {
+fn optimization_candidates(state: &TableState) -> Result<Vec<&SegmentMeta>, IndexValueError> {
     Ok(state
         .segments_sorted_by_index()?
         .into_iter()
         .filter(|segment| {
             segment.entity_layout == SegmentEntityLayout::Mixed || segment.deletion_vector.is_some()
         })
-        .cloned()
         .collect())
 }
 
@@ -313,7 +316,6 @@ fn select_packable_singles<'a>(
         .collect()
 }
 
-#[cfg(test)]
 fn invalid_plan(reason: impl Into<String>) -> OptimizeError {
     OptimizeError::InvalidStagedPlan {
         reason: reason.into(),
@@ -338,46 +340,127 @@ fn rollback_optimization(
     }
 }
 
-impl TimeSeriesTable {
-    async fn stage_optimization_compaction(
-        &self,
-        removed: &mut Vec<SegmentMeta>,
-        compaction_files: &mut CompactionFiles,
-    ) -> Result<Vec<SegmentMeta>, OptimizeError> {
-        let rewritten: HashSet<_> = removed
-            .iter()
-            .map(|segment| segment.path.as_str())
-            .collect();
-        let plan = plan_compaction_for_segments(
-            self.state
-                .segments
-                .values()
-                .filter(|source| !rewritten.contains(source.path.as_str())),
-            None,
-        )?;
-        let staged = stage_plan(self, &plan).await.map_err(|error| match error {
-            CompactError::Commit { source } => OptimizeError::from(source),
-            other => OptimizeError::from(other),
-        })?;
-        *compaction_files = staged.files;
-        let mut added = Vec::with_capacity(staged.groups.len());
-        for group in staged.groups {
-            removed.extend(group.inputs.iter().map(|&source| source.clone()));
-            added.push(group.output);
-        }
-        Ok(added)
-    }
+struct EntityPlan<'a> {
+    mixed: Vec<PreparedEntitySource<'a>>,
+    overlapping_sorted: Vec<&'a SegmentMeta>,
+    singles: Vec<&'a SegmentMeta>,
+    pending_singles: usize,
+    target: RewriteTarget<'a>,
+}
 
-    async fn stage_optimized_entities(
+impl<'a> EntityPlan<'a> {
+    fn sources(&self) -> impl Iterator<Item = &'a SegmentMeta> + '_ {
+        self.mixed
+            .iter()
+            .map(|item| item.source)
+            .chain(self.overlapping_sorted.iter().copied())
+            .chain(self.singles.iter().copied())
+    }
+}
+
+/// Disjoint source groups in staging order. A mask on a source already selected
+/// for packing or compaction is applied by that rewrite.
+struct RewritePlan<'a> {
+    candidate_count: u64,
+    entities: Option<EntityPlan<'a>>,
+    compaction: CompactionPlan<'a>,
+    masked: Vec<&'a SegmentMeta>,
+}
+
+impl<'a> RewritePlan<'a> {
+    fn sources(&self) -> impl Iterator<Item = &'a SegmentMeta> + '_ {
+        self.entities
+            .iter()
+            .flat_map(EntityPlan::sources)
+            .chain(
+                self.compaction
+                    .iter()
+                    .flat_map(|group| group.inputs.iter().copied()),
+            )
+            .chain(self.masked.iter().copied())
+    }
+}
+
+impl TimeSeriesTable {
+    async fn plan_rewrites(
         &self,
-        removed: &mut Vec<SegmentMeta>,
-        rewrite_files: &mut RewriteFileGuards,
-        materialized: &mut HashSet<EntityIdentity>,
         pack_entities: bool,
         target_bytes: usize,
-    ) -> Result<Vec<SegmentMeta>, OptimizeError> {
-        if !pack_entities && removed.is_empty() {
-            return Ok(Vec::new());
+    ) -> Result<RewritePlan<'_>, OptimizeError> {
+        self.ensure_write_compatible()
+            .map_err(OptimizeError::from)?;
+
+        // A global table can still run optimize after its last deletion vector is cleared.
+        if self.index.entity_columns.is_empty()
+            && !self
+                .state
+                .table_meta
+                .required_reader_features()
+                .contains(crate::metadata::protocol::DELETION_VECTORS_FEATURE)
+        {
+            let table_root = self.location().as_ref().to_string();
+            return Err(OptimizeError::NotApplicable { table_root });
+        }
+
+        let starting_version = self.state.version;
+        self.log.check_current_version(starting_version).await?;
+        let candidates = optimization_candidates(&self.state)?;
+        let candidate_count = count("candidate_source_segments", candidates.len())?;
+        tracing::Span::current().record("candidate_source_segments", candidate_count);
+
+        let (mixed, mut masked): (Vec<_>, Vec<_>) = candidates
+            .into_iter()
+            .partition(|source| source.entity_layout == SegmentEntityLayout::Mixed);
+        if candidate_count != 0 {
+            starting_version
+                .checked_add(1)
+                .ok_or_else(|| OptimizeError::CountOverflow {
+                    field: "committed_version",
+                    backtrace: Backtrace::capture(),
+                })?;
+        }
+
+        let entities = self
+            .plan_entities(&mixed, pack_entities, target_bytes)
+            .await?;
+        let mut selected: HashSet<_> = entities
+            .iter()
+            .flat_map(EntityPlan::sources)
+            .map(|s| s.path.as_str())
+            .collect();
+        let compaction = if self.index.entity_columns.is_empty() {
+            Vec::new()
+        } else {
+            plan_compaction_for_segments(
+                self.state
+                    .segments
+                    .values()
+                    .filter(|s| !selected.contains(s.path.as_str())),
+                None,
+            )?
+        };
+        selected.extend(
+            compaction
+                .iter()
+                .flat_map(|group| group.inputs.iter().map(|s| s.path.as_str())),
+        );
+        masked.retain(|s| !selected.contains(s.path.as_str()));
+        Ok(RewritePlan {
+            candidate_count,
+            entities,
+            compaction,
+            masked,
+        })
+    }
+
+    async fn plan_entities<'a>(
+        &'a self,
+        mixed: &[&'a SegmentMeta],
+        pack_entities: bool,
+        target_bytes: usize,
+    ) -> Result<Option<EntityPlan<'a>>, OptimizeError> {
+        if !pack_entities && mixed.is_empty() {
+            return Ok(None);
         }
         let segments = self.state.segments_sorted_by_index()?;
         let mut dedicated_entities = HashSet::new();
@@ -393,19 +476,20 @@ impl TimeSeriesTable {
         } else {
             (Vec::new(), Vec::new())
         };
-        if removed.is_empty() && new_singles.is_empty() {
-            return Ok(Vec::new());
+        if mixed.is_empty() && new_singles.is_empty() {
+            return Ok(None);
         }
         let schema = crate::metadata::schema_compat::require_table_schema(&self.state.table_meta)?;
         let policy = MissingColumnPolicy::from_table_requirements(&self.state.table_meta);
         let mut prepared = Vec::new();
-        for source in &*removed {
+        for source in mixed {
             prepared.push(
                 prepare_entity_source(self.location(), schema, &self.index, source, policy, true)
                     .await?,
             );
         }
 
+        let pending_singles = new_singles.len();
         let overlapping_sorted = if pack_entities {
             let incoming: BTreeSet<_> = prepared
                 .iter()
@@ -434,8 +518,8 @@ impl TimeSeriesTable {
                         .is_some()
                 })
                 .collect();
-            if removed.is_empty() && overlapping.is_empty() && incoming.len() < 2 {
-                return Ok(Vec::new());
+            if mixed.is_empty() && overlapping.is_empty() && incoming.len() < 2 {
+                return Ok(None);
             }
             // A Single left by a prior sorted rewrite can share again when its entity has new rows.
             let singles_with_new_rows = sorted_singles.into_iter().filter(|source| {
@@ -457,13 +541,39 @@ impl TimeSeriesTable {
                 target_bytes as u64,
             )
         };
-        for source in &overlapping_sorted {
+        let target = if pack_entities {
+            RewriteTarget::Sorted {
+                target_bytes,
+                dedicated_entities,
+            }
+        } else {
+            RewriteTarget::Single(target_bytes)
+        };
+        Ok(Some(EntityPlan {
+            mixed: prepared,
+            overlapping_sorted,
+            singles,
+            pending_singles,
+            target,
+        }))
+    }
+
+    async fn stage_optimized_entities(
+        &self,
+        plan: EntityPlan<'_>,
+        rewrite_files: &mut RewriteFileGuards,
+        materialized: &mut HashSet<EntityIdentity>,
+    ) -> Result<Vec<SegmentMeta>, OptimizeError> {
+        let schema = crate::metadata::schema_compat::require_table_schema(&self.state.table_meta)?;
+        let policy = MissingColumnPolicy::from_table_requirements(&self.state.table_meta);
+        let mut prepared = plan.mixed;
+        for source in plan.overlapping_sorted {
             prepared.push(
                 prepare_entity_source(self.location(), schema, &self.index, source, policy, true)
                     .await?,
             );
         }
-        for source in &singles {
+        for source in plan.singles {
             prepared.push(
                 prepare_entity_source(self.location(), schema, &self.index, source, policy, true)
                     .await
@@ -477,20 +587,10 @@ impl TimeSeriesTable {
             &self.index,
             &prepared,
             rewrite_files,
-            if pack_entities {
-                RewriteTarget::Sorted {
-                    target_bytes,
-                    dedicated_entities,
-                }
-            } else {
-                RewriteTarget::Single(target_bytes)
-            },
+            plan.target,
         )
         .await?;
-        drop(prepared);
         materialized.extend(staged.materialized_identities);
-        removed.extend(overlapping_sorted.into_iter().cloned());
-        removed.extend(singles.into_iter().cloned());
         Ok(staged
             .replacements
             .into_iter()
@@ -529,6 +629,65 @@ impl TimeSeriesTable {
             .await
     }
 
+    /// Preview the next sorted optimization without creating files or committing.
+    ///
+    /// Planning reads mixed source metadata and coverage, and the Parquet footers
+    /// of inputs being packed. Index inspection can scan mixed files without
+    /// usable statistics. Execution replans against the handle's current snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a table error for stale handles, incompatible tables, invalid
+    /// inputs, or unreadable metadata needed for the estimate.
+    pub async fn plan_optimize_sorted(&self) -> Result<OptimizePlan, TableError> {
+        let result: Result<_, OptimizeError> = async {
+            self.plan_rewrites(true, ENTITY_REWRITE_TARGET_BYTES)
+                .await?
+                .estimate(self)
+                .await
+        }
+        .await;
+        match result {
+            Ok(plan) => Ok(plan),
+            Err(error) => Err(self.classify_optimize_error(error).await)
+                .context(crate::table::error::OptimizeSnafu),
+        }
+    }
+
+    /// Run [sorted optimization](Self::optimize_sorted) only if all limits fit.
+    ///
+    /// Returns [OptimizeOutcome::Deferred] with the current estimate when a
+    /// limit is exceeded, leaving the table and its files unchanged. An empty
+    /// plan completes as a no-op even when all limits are zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [Self::plan_optimize_sorted] and [Self::optimize_sorted].
+    pub async fn optimize_sorted_with_budget(
+        &mut self,
+        budget: OptimizeBudget,
+    ) -> Result<OptimizeOutcome, TableError> {
+        self.run_optimization(true, ENTITY_REWRITE_TARGET_BYTES, budget)
+            .await
+    }
+
+    async fn optimize_with_layout(
+        &mut self,
+        pack_entities: bool,
+        target_bytes: usize,
+    ) -> Result<OptimizeReport, TableError> {
+        match self
+            .run_optimization(pack_entities, target_bytes, OptimizeBudget::default())
+            .await?
+        {
+            OptimizeOutcome::Completed(report) => Ok(report),
+            OptimizeOutcome::Deferred(_) => {
+                Err(invalid_plan("unrestricted optimization was deferred"))
+                    .context(crate::table::error::OptimizeSnafu)
+            }
+        }
+    }
+
     #[tracing::instrument(
         name = "table.optimize",
         target = "timeseries_table_format::table::optimize",
@@ -546,67 +705,45 @@ impl TimeSeriesTable {
             outcome = tracing::field::Empty
         )
     )]
-    async fn optimize_with_layout(
+    async fn run_optimization(
         &mut self,
         pack_entities: bool,
         target_bytes: usize,
-    ) -> Result<OptimizeReport, TableError> {
+        budget: OptimizeBudget,
+    ) -> Result<OptimizeOutcome, TableError> {
         let mut rewrite_files = Vec::new();
         let mut compaction_files = CompactionFiles::default();
-        let result: Result<OptimizeReport, OptimizeError> = async {
-            self.ensure_write_compatible()
-                .map_err(OptimizeError::from)?;
-
-            // A global table can still run optimize after its last deletion vector is cleared.
-            if self.index.entity_columns.is_empty()
-                && !self
-                    .state
-                    .table_meta
-                    .required_reader_features()
-                    .contains(crate::metadata::protocol::DELETION_VECTORS_FEATURE)
-            {
-                let table_root = self.location().as_ref().to_string();
-                return Err(OptimizeError::NotApplicable { table_root });
-            }
-
+        let result: Result<OptimizeOutcome, OptimizeError> = async {
             let starting_version = self.state.version;
-            self.log.check_current_version(starting_version).await?;
-            let candidates = optimization_candidates(&self.state)?;
-            let candidate_count = count("candidate_source_segments", candidates.len())?;
-            tracing::Span::current().record("candidate_source_segments", candidate_count);
-
-            let (mut removed, mut masked): (Vec<_>, Vec<_>) = candidates
-                .into_iter()
-                .partition(|source| source.entity_layout == SegmentEntityLayout::Mixed);
-            if candidate_count != 0 {
-                starting_version
-                    .checked_add(1)
-                    .ok_or_else(|| OptimizeError::CountOverflow {
-                        field: "committed_version",
-                        backtrace: Backtrace::capture(),
-                    })?;
+            let plan = self.plan_rewrites(pack_entities, target_bytes).await?;
+            if budget != OptimizeBudget::default() {
+                let estimate = plan.estimate(self).await?;
+                if budget.exceeded_by(&estimate) {
+                    return Ok(OptimizeOutcome::Deferred(estimate));
+                }
             }
-
+            let candidate_count = plan.candidate_count;
+            let removed: Vec<_> = plan.sources().cloned().collect();
             let mut identities = HashSet::new();
-            let mut added = self
-                .stage_optimized_entities(
-                    &mut removed,
-                    &mut rewrite_files,
-                    &mut identities,
-                    pack_entities,
-                    target_bytes,
-                )
-                .await?;
-            if !self.index.entity_columns.is_empty() {
-                added.extend(
-                    self.stage_optimization_compaction(&mut removed, &mut compaction_files)
-                        .await?,
-                );
+            let mut added = match plan.entities {
+                Some(entities) => {
+                    self.stage_optimized_entities(entities, &mut rewrite_files, &mut identities)
+                        .await?
+                }
+                None => Vec::new(),
+            };
+            if !plan.compaction.is_empty() {
+                let staged =
+                    stage_plan(self, &plan.compaction)
+                        .await
+                        .map_err(|error| match error {
+                            CompactError::Commit { source } => OptimizeError::from(source),
+                            other => OptimizeError::from(other),
+                        })?;
+                compaction_files = staged.files;
+                added.extend(staged.groups.into_iter().map(|group| group.output));
             }
-            // Compaction already materialized any masked inputs it consumed.
-            let compacted_paths: HashSet<_> = removed.iter().map(|s| s.path.as_str()).collect();
-            masked.retain(|source| !compacted_paths.contains(source.path.as_str()));
-            for source in masked {
+            for source in plan.masked {
                 let schema =
                     crate::metadata::schema_compat::require_table_schema(&self.state.table_meta)?;
                 let mut files = Vec::new();
@@ -614,7 +751,7 @@ impl TimeSeriesTable {
                     self.location(),
                     schema,
                     &self.index,
-                    &source,
+                    source,
                     MissingColumnPolicy::from_table_requirements(&self.state.table_meta),
                     &mut files,
                     &mut identities,
@@ -626,7 +763,6 @@ impl TimeSeriesTable {
                         source: Box::new(source),
                     })?,
                 );
-                removed.push(source);
             }
             let mut report = OptimizeReport::no_op(starting_version);
             report.no_op = removed.is_empty();
@@ -667,7 +803,7 @@ impl TimeSeriesTable {
             span.record("rows_written", report.rows_written);
             if report.no_op {
                 self.log.check_current_version(starting_version).await?;
-                return Ok(report);
+                return Ok(OptimizeOutcome::Completed(report));
             }
             let mut updated_meta = None;
             if !self.state.table_meta.declares_sorted_entity_segments()
@@ -708,43 +844,27 @@ impl TimeSeriesTable {
             if let Some(meta) = updated_meta {
                 self.state.table_meta = meta;
             }
-            Ok(report)
+            Ok(OptimizeOutcome::Completed(report))
         }
         .await;
         let result = match result {
             Err(OptimizeError::Commit { source }) if source.may_have_committed() => {
                 Err(OptimizeError::Commit { source })
             }
-            Err(error) => {
-                let conflict = match &error {
-                    OptimizeError::MixedSegmentRewrite { source }
-                    | OptimizeError::MaskedSegmentRewrite { source }
-                        if !matches!(source.as_ref(), EntityRewriteError::Cleanup { .. }) =>
-                    {
-                        self.expired_rewrite_conflict(source.as_ref()).await
-                    }
-                    OptimizeError::Compaction { source }
-                        if matches!(source.as_ref(), CompactError::EntitySource { .. }) =>
-                    {
-                        self.expired_rewrite_conflict(source.as_ref()).await
-                    }
-                    OptimizeError::CoverageSidecar { source } => {
-                        self.expired_rewrite_conflict(source.as_ref()).await
-                    }
-                    _ => None,
-                };
-                Err(rollback_optimization(
-                    &mut rewrite_files,
-                    &mut compaction_files,
-                    conflict.map(OptimizeError::from).unwrap_or(error),
-                ))
-            }
+            Err(error) => Err(rollback_optimization(
+                &mut rewrite_files,
+                &mut compaction_files,
+                self.classify_optimize_error(error).await,
+            )),
             ok => ok,
         };
 
         let span = tracing::Span::current();
         match &result {
-            Ok(report) => {
+            Ok(OptimizeOutcome::Deferred(_)) => {
+                span.record("outcome", "deferred");
+            }
+            Ok(OptimizeOutcome::Completed(report)) => {
                 span.record("committed_version", report.committed_version);
                 span.record("no_op", report.no_op);
                 if report.no_op {
@@ -778,10 +898,32 @@ impl TimeSeriesTable {
         }
         result.context(crate::table::error::OptimizeSnafu)
     }
+    async fn classify_optimize_error(&self, error: OptimizeError) -> OptimizeError {
+        let conflict = match &error {
+            OptimizeError::MixedSegmentRewrite { source }
+            | OptimizeError::MaskedSegmentRewrite { source }
+                if !matches!(source.as_ref(), EntityRewriteError::Cleanup { .. }) =>
+            {
+                self.expired_rewrite_conflict(source.as_ref()).await
+            }
+            OptimizeError::Compaction { source }
+                if matches!(source.as_ref(), CompactError::EntitySource { .. }) =>
+            {
+                self.expired_rewrite_conflict(source.as_ref()).await
+            }
+            OptimizeError::CoverageSidecar { source } => {
+                self.expired_rewrite_conflict(source.as_ref()).await
+            }
+            _ => None,
+        };
+        conflict.map(OptimizeError::from).unwrap_or(error)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    mod budget_tests;
+
     use std::error::Error as _;
 
     use super::*;
@@ -1013,7 +1155,7 @@ mod tests {
         let paths = optimization_candidates(&state)
             .expect("valid segment bounds")
             .into_iter()
-            .map(|segment| segment.path)
+            .map(|segment| segment.path.clone())
             .collect::<Vec<_>>();
 
         assert_eq!(paths, ["data/mixed.parquet", "data/mixed-late.parquet"]);
@@ -1033,7 +1175,7 @@ mod tests {
             optimization_candidates(state)
                 .expect("valid segment bounds")
                 .into_iter()
-                .map(|segment| segment.path)
+                .map(|segment| segment.path.clone())
                 .collect::<Vec<_>>()
         };
 

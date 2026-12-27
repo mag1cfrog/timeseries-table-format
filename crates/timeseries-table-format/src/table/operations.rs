@@ -24,7 +24,7 @@ pub use compact::CompactReport;
 pub use coverage::CoverageQueryError;
 pub use create::CreateTableError;
 pub use open::OpenTableError;
-pub use optimize::{OptimizeError, OptimizeReport};
+pub use optimize::{OptimizeBudget, OptimizeError, OptimizeOutcome, OptimizePlan, OptimizeReport};
 pub use scan::ScanError;
 pub use state_access::TableStateAccessError;
 pub use update_prepare::{

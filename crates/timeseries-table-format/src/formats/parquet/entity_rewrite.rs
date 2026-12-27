@@ -304,6 +304,43 @@ pub(crate) fn cleanup_rewrite_files(files: &mut RewriteFileGuards) -> Vec<Storag
     errors
 }
 
+async fn rewrite_metadata(
+    location: &TableLocation,
+    source_path: &str,
+) -> Result<ArrowReaderMetadata, EntityRewriteError> {
+    let mut metadata_file = open_parquet_reader(location.as_ref(), Path::new(source_path))
+        .await
+        .map_err(|source| EntityRewriteError::Storage { source })?;
+    ArrowReaderMetadata::load_async(&mut metadata_file, ArrowReaderOptions::default())
+        .await
+        .map_err(|source| EntityRewriteError::Parquet {
+            path: source_path.to_string(),
+            source,
+            backtrace: Backtrace::capture(),
+        })
+}
+
+/// A partition can coexist with its children or with the runs produced while
+/// sorting it. Allow two copies even when the input may fit in the row cache.
+/// Parquet's uncompressed sizes still reflect encodings such as dictionaries.
+pub(crate) async fn rewrite_spill_estimate(
+    location: &TableLocation,
+    path: &str,
+) -> Result<u64, EntityRewriteError> {
+    let metadata = rewrite_metadata(location, path).await?;
+    let mut bytes = 0_u64;
+    for group in metadata.metadata().row_groups() {
+        let size = u64::try_from(group.total_byte_size())
+            .map_err(|_| invalid_input(format!("negative row group size in {path}")))?;
+        bytes = bytes
+            .checked_add(size)
+            .ok_or_else(|| invalid_input(format!("row group size overflow in {path}")))?;
+    }
+    bytes
+        .checked_mul(2)
+        .ok_or_else(|| invalid_input(format!("spill size overflow in {path}")))
+}
+
 async fn visible_rewrite_batches(
     location: &TableLocation,
     source: &SegmentMeta,
@@ -317,17 +354,7 @@ async fn visible_rewrite_batches(
 > {
     let source_path = source.path.as_str();
     let source_rel = Path::new(source_path);
-    let mut metadata_file = open_parquet_reader(location.as_ref(), source_rel)
-        .await
-        .map_err(|source| EntityRewriteError::Storage { source })?;
-    let metadata =
-        ArrowReaderMetadata::load_async(&mut metadata_file, ArrowReaderOptions::default())
-            .await
-            .map_err(|source| EntityRewriteError::Parquet {
-                path: source_path.to_string(),
-                source,
-                backtrace: Backtrace::capture(),
-            })?;
+    let metadata = rewrite_metadata(location, source_path).await?;
     if let Some(alignment) = alignment {
         validate_file_metadata(alignment.output_schema(), metadata.schema()).map_err(|source| {
             EntityRewriteError::SegmentSchemaValidation {
@@ -340,7 +367,6 @@ async fn visible_rewrite_batches(
         || metadata.schema().clone(),
         |alignment| alignment.output_schema().clone(),
     );
-    drop(metadata_file);
 
     let source_file = open_parquet_reader(location.as_ref(), source_rel)
         .await
