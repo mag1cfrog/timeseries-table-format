@@ -397,3 +397,47 @@ async fn shell_interactive_parses_entity_columns() -> TestResult<()> {
 
     Ok(())
 }
+
+#[cfg(feature = "s3")]
+#[test]
+fn shell_does_not_offer_to_create_an_inaccessible_s3_table() -> TestResult {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+    let service = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}", service.local_addr()?);
+    let (connected, received) = std::sync::mpsc::channel();
+    let handler = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut socket, _) = service.accept()?;
+        let _ = connected.send(());
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut headers = BufReader::new(&socket).lines();
+        assert!(
+            headers
+                .next()
+                .transpose()?
+                .is_some_and(|line| line.contains("_timeseries_log/CURRENT"))
+        );
+        for line in headers {
+            if line?.is_empty() {
+                break;
+            }
+        }
+        socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    });
+    let output = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("tstable"))
+        .timeout(Duration::from_secs(10))
+        .args(["shell", "--table", "s3://example/test"])
+        .env("AWS_ENDPOINT_URL_S3", endpoint)
+        .env("AWS_SKIP_SIGNATURE", "true")
+        .env("AWS_ALLOW_HTTP", "true")
+        .env("AWS_REGION", "us-east-1")
+        .output()?;
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("creating new table"));
+    received.recv_timeout(Duration::from_secs(1))?;
+    handler.join().unwrap()?;
+    Ok(())
+}

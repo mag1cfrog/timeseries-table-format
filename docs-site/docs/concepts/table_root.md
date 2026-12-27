@@ -42,7 +42,10 @@ paths, including symlinks.
 
 ## Files vacuum can remove
 
-Vacuum starts its scans at `data/` and `_coverage/`, following either path if it is a symlink.
+On S3, vacuum also checks `_timeseries_log/commits/` for expired, unpublished attempts.
+It keeps the full chain of published commits.
+
+Local vacuum starts its scans at `data/` and `_coverage/`, following either path if it is a symlink.
 During each scan it skips symlink entries. For example, if `data/_managed/append` links to
 a directory outside the table, vacuum leaves the old Parquet files there after compaction
 and omits them from its report.
@@ -68,9 +71,10 @@ files. Keep user-owned append sources outside these reserved paths.
 
 ## Checkpoint files
 
-After the Rust API publishes a checkpoint at version 2, `_timeseries_log/checkpoints/LATEST`
+On a local table, after the Rust API publishes a checkpoint at version 2, `_timeseries_log/checkpoints/LATEST`
 contains `2` and the corresponding file is `0000000002.checkpoint.parquet` in the same
-directory. Python reads the checkpoint automatically when opening the table, then reads
+directory. Native S3 tables use `<version>-<commit-uuid>` in `LATEST` to identify the exact
+commit behind the checkpoint. Python reads the checkpoint automatically when opening the table, then reads
 any later commits through `_timeseries_log/CURRENT`. Keep the checkpoint files and the
 transaction log together when copying a table root.
 

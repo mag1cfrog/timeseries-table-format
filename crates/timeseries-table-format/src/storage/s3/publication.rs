@@ -67,6 +67,13 @@ fn commit_key(version: u64, id: Uuid) -> Key {
     ))
 }
 
+// S3 accepts up to 10,000 parts of at most 5 GiB each. Size the upload
+// before reserving a key so even very large segments fit in one upload.
+fn upload_part_size(size: u64) -> Option<usize> {
+    let bytes = size.div_ceil(10_000).max(8 * 1024 * 1024);
+    (bytes <= 5 * 1024 * 1024 * 1024 && bytes <= isize::MAX as u64).then_some(bytes as usize)
+}
+
 fn rejected(error: &object_store::Error) -> bool {
     matches!(
         error,
@@ -156,6 +163,34 @@ impl S3Location {
             .and_then(|(h, _)| (h.format == 1).then_some(h.oldest)))
     }
 
+    // Validate even on cache hits. A warm handle may have observed each
+    // version as CURRENT without ever following the links between them.
+    fn check_link(&self, version: u64, link: Link) -> StorageResult<Option<Uuid>> {
+        if link.version != version || version.checked_sub(1) != Some(link.base_version) {
+            return Err(invalid(&self.uri, "invalid S3 commit ancestry"));
+        }
+        match link.parent {
+            None if version == 1 => Ok(None),
+            Some(parent) if version > 1 && !parent.is_nil() => {
+                self.remember(version - 1, parent)?;
+                Ok(Some(parent))
+            }
+            _ => Err(invalid(&self.uri, "invalid S3 commit parent")),
+        }
+    }
+
+    pub(crate) fn validate_commit(
+        &self,
+        version: u64,
+        record: &serde_json::Value,
+    ) -> StorageResult<()> {
+        if !self.state.legacy.load(Ordering::Acquire) {
+            let link = Link::deserialize(record).map_err(|e| invalid(&self.uri, e))?;
+            self.check_link(version, link)?;
+        }
+        Ok(())
+    }
+
     // Walk backwards from the nearest known descendant. Replay requests
     // versions in ascending order, so each link needs discovery at most once.
     async fn resolve(&self, target: u64) -> StorageResult<Uuid> {
@@ -179,14 +214,10 @@ impl S3Location {
             let bytes = self.read(Path::new(path.as_ref()), u64::MAX).await?;
             let link: Link =
                 serde_json::from_slice(&bytes).map_err(|e| invalid(path.as_ref(), e))?;
-            if link.version != version || link.base_version != version - 1 {
-                return Err(invalid(path.as_ref(), "invalid S3 commit ancestry"));
-            }
-            id = link
-                .parent
+            id = self
+                .check_link(version, link)?
                 .ok_or_else(|| invalid(path.as_ref(), "missing S3 commit parent"))?;
             version -= 1;
-            self.remember(version, id)?;
         }
         Ok(id)
     }
@@ -286,6 +317,26 @@ impl S3Location {
         Ok(files)
     }
 
+    // A numeric version alone cannot distinguish competing S3 commits.
+    // Copied local tables keep their original decimal LATEST pointer.
+    pub(crate) async fn checkpoint_version(
+        &self,
+        contents: &str,
+        current: u64,
+    ) -> StorageResult<Option<u64>> {
+        let text = contents.trim();
+        if self.state.legacy.load(Ordering::Acquire) {
+            return Ok(text.parse().ok().filter(|v| (1..=current).contains(v)));
+        }
+        let Some((number, id)) = text.split_once('-') else {
+            return Ok(None);
+        };
+        let Some(version) = number.parse().ok().filter(|v| (1..=current).contains(v)) else {
+            return Ok(None);
+        };
+        Ok((Uuid::parse_str(id).ok() == Some(self.resolve(version).await?)).then_some(version))
+    }
+
     // LATEST is only an accelerator. Require exactly the pointer that the
     // checkpoint writer validated so a slower writer cannot move it backwards.
     pub(crate) async fn advance_checkpoint(
@@ -300,7 +351,7 @@ impl S3Location {
         }
         self.put_pointer(
             &path,
-            format!("{version}\n").into_bytes(),
+            format!("{version}-{}\n", self.resolve(version).await?).into_bytes(),
             pointer.map(|(_, tag)| tag),
         )
         .await?;
@@ -372,7 +423,13 @@ impl S3Location {
         }
 
         let outcome = match self.replace_head(&head, tag).await {
-            Ok(()) => Publication::Committed,
+            Ok(()) => match self.remember(head.version, head.commit) {
+                Ok(()) => Publication::Committed,
+                Err(source) => Publication::Uncertain {
+                    path: path.to_string(),
+                    source,
+                },
+            },
             Err(source) => {
                 // Even a 412 can be a retry of a successful PUT whose response
                 // was lost. Only a different committed identity proves a loss.
@@ -460,8 +517,9 @@ impl S3Location {
             .await
             .map_err(|e| io_error(name, e))?;
         let size = input.metadata().await.map_err(|e| io_error(name, e))?.len();
-        const CHUNK: usize = 8 * 1024 * 1024;
-        let multipart = size > CHUNK as u64;
+        let chunk = upload_part_size(size)
+            .ok_or_else(|| invalid(name, "file exceeds S3 multipart upload limits"))?;
+        let multipart = size > chunk as u64;
         let mut buf = Vec::new();
         if !multipart {
             input
@@ -480,7 +538,7 @@ impl S3Location {
             let result = async {
                 let mut remaining = size;
                 while remaining != 0 {
-                    let len = remaining.min(CHUNK as u64) as usize;
+                    let len = remaining.min(chunk as u64) as usize;
                     let mut part = vec![0; len];
                     input
                         .read_exact(&mut part)
@@ -500,4 +558,16 @@ impl S3Location {
         }
         Ok(())
     }
+}
+
+#[test]
+fn part_sizes_respect_s3_upload_limits() {
+    let small = 8 * 1024 * 1024;
+    let boundary = 10_000 * small;
+    assert_eq!(upload_part_size(boundary), Some(small as usize));
+    assert_eq!(upload_part_size(boundary + 1), Some(small as usize + 1));
+    let limit = (5_u64 * 1024 * 1024 * 1024).min(isize::MAX as u64);
+    assert_eq!(upload_part_size(10_000 * limit), Some(limit as usize));
+    assert_eq!(upload_part_size(10_000 * limit + 1), None);
+    assert_eq!(upload_part_size(u64::MAX), None);
 }

@@ -69,8 +69,8 @@ pub enum SegmentCoverageError {
         /// The path to the segment file that could not be read.
         path: String,
         /// The underlying storage error that caused this failure.
-        #[snafu(source(from(StorageError, Box::new)), backtrace)]
-        source: Box<StorageError>,
+        #[snafu(source, backtrace)]
+        source: StorageError,
     },
 
     /// Parquet format violation or metadata read error.
@@ -430,7 +430,7 @@ pub(crate) async fn compute_selected_global_coverage(
         .await
         .map_err(|source| SegmentCoverageError::Storage {
             path: path.clone(),
-            source: Box::new(source),
+            source,
         })?;
     let metadata = ArrowReaderMetadata::load_async(&mut file, ArrowReaderOptions::default())
         .await
@@ -480,7 +480,7 @@ pub(crate) async fn compute_selected_global_coverage(
                 .await
                 .map_err(|source| SegmentCoverageError::Storage {
                     path: path.clone(),
-                    source: Box::new(source),
+                    source,
                 })?;
             let reader = ParquetRecordBatchStreamBuilder::new_with_metadata(file, metadata)
                 .with_projection(mask)
@@ -1290,7 +1290,10 @@ mod tests {
 
         assert!(matches!(
             err,
-            SegmentCoverageError::Storage { source, .. } if matches!(*source, StorageError::NotFound { .. })
+            SegmentCoverageError::Storage {
+                source: StorageError::NotFound { .. },
+                ..
+            }
         ));
         Ok(())
     }

@@ -77,8 +77,7 @@ impl TimeSeriesTable {
     /// Create a new time-series table at the given location.
     ///
     /// This validates the requested metadata, verifies that the target has no
-    /// commits, publishes the initial metadata commit, and rebuilds the state
-    /// returned to the caller.
+    /// commits, publishes the initial metadata commit, and returns that snapshot.
     /// Existing roots follow the namespace durability contract documented on
     /// [`crate::storage::StorageLocation::Local`].
     #[tracing::instrument(
@@ -143,10 +142,14 @@ impl TimeSeriesTable {
             tracing::Span::current().record("committed_version", new_version);
             debug_assert_eq!(new_version, 1);
 
-            let state = log
-                .rebuild_table_state()
-                .await
-                .map_err(CreateTableError::from)?;
+            // The committed snapshot is known. A second read could fail after
+            // successful publication or return a concurrent writer's version.
+            let state = crate::transaction_log::TableState {
+                version: new_version,
+                table_meta,
+                segments: Default::default(),
+                table_coverage: None,
+            };
             let table = Self { log, state, index };
             tracing::info!(
                 name: "table.create",

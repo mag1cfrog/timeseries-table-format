@@ -175,12 +175,13 @@ impl TransactionLogStore {
         let current = self.load_current_version().await?;
         store.ensure_writable()?;
         let latest = if let Some(contents) = pointer.as_deref() {
-            let published = parse_checkpoint_version(contents, current).ok_or_else(|| {
-                CheckpointError::InvalidLatest {
+            let published = store
+                .checkpoint_version(contents, current)
+                .await?
+                .ok_or_else(|| CheckpointError::InvalidLatest {
                     contents: contents.to_owned(),
                     current,
-                }
-            })?;
+                })?;
             if published > version {
                 return Err(CheckpointError::Superseded {
                     selected: version,
@@ -227,7 +228,7 @@ impl TransactionLogStore {
         let location = self.location().as_ref();
         let latest = layout::latest_checkpoint_rel_path();
         if storage::regular_file_exists(location, &latest).await? {
-            // A decimal u64 uses at most 20 digits. Leave room for surrounding whitespace.
+            // A u64, separator, commit UUID and newline fit within 64 bytes.
             return storage::read_bounded_string(location, &latest, 64)
                 .await
                 .map(Some);
@@ -248,8 +249,18 @@ impl TransactionLogStore {
         let Some(contents) = pointer else {
             return Ok((None, current));
         };
-        let version = parse_checkpoint_version(&contents, current)
-            .ok_or(CommitError::InvalidCheckpointPointer { contents, current })?;
+        #[cfg(feature = "s3")]
+        let version = if let Some(store) = self.location().storage().conditional_store() {
+            store
+                .checkpoint_version(&contents, current)
+                .await
+                .map_err(|source| CommitError::Storage { source })?
+        } else {
+            parse_checkpoint_version(&contents, current)
+        };
+        #[cfg(not(feature = "s3"))]
+        let version = parse_checkpoint_version(&contents, current);
+        let version = version.ok_or(CommitError::InvalidCheckpointPointer { contents, current })?;
         let file = storage::open_regular_file(
             self.location().as_ref(),
             &layout::checkpoint_rel_path(version),

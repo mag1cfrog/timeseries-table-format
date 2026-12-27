@@ -278,7 +278,7 @@ enum Command {
         #[arg(long)]
         table: Option<PathBuf>,
 
-        /// Optional history file path
+        /// Local history file path. S3 tables have no history file by default.
         #[arg(long)]
         history: Option<PathBuf>,
 

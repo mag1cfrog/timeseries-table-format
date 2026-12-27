@@ -273,12 +273,13 @@ later commits exist. `--apply` records any missing observations that still prote
 The later of the preparation time and the recorded observation starts the predecessor's retention window. See [Snapshot retention](https://mag1cfrog.github.io/timeseries-table-format/concepts/table_root/#snapshot-retention).
 
 Both modes keep files modified at or after the cutoff and files outside the reserved path shapes.
-Apply takes the commit lock and rechecks retained references if the table advanced during planning.
-It checks each candidate's size and modification time before deleting it. Choose a window
+Local apply takes the commit lock and rechecks references if the table advanced during planning.
+On S3, apply conditionally updates `CURRENT` and stops if a concurrent commit invalidates the plan.
+Both backends recheck size and modification time. S3 also checks the ETag. Choose a window
 long enough for active readers and writers to finish. Once vacuum removes a file, a scan
 using an older snapshot can fail even though the commit is still listed in history.
 
-Vacuum scans regular files under `data/` and `_coverage/`. See the
+Vacuum scans `data/` and `_coverage/`. On S3 it also checks unpublished commit attempts. See the
 [reserved paths](https://mag1cfrog.github.io/timeseries-table-format/concepts/table_root/#files-vacuum-can-remove)
 to check which filenames are eligible or where to keep your own append sources.
 
@@ -293,15 +294,16 @@ escaped. The reason values are:
 |--------|---------|
 | `referenced_by_commit` | `referenced_by_commit_version` is the first retained snapshot with a matching file reference. If vacuum cannot distinguish hard links, the snapshot may use a different name for the same file. |
 | `within_retention` | The file is not older than the cutoff |
-| `changed_since_planning` | The file's size or modification time differed from planning |
+| `changed_since_planning` | The size, modification time or S3 ETag changed after planning |
 | `unrecognized_artifact` | The file is inside a scanned directory but its path is not reserved |
 | `unreferenced` | An expired managed file has no retained reference |
 | `invalid_or_unreadable_parquet` | An expired unreferenced Parquet file has no readable valid footer |
 
 If apply mode stops on a deletion error, the CLI prints a partial report before exiting nonzero.
-Files marked `deleted` were completed before the failure. Files still marked `removable` were not
-deleted and can be retried. `already_absent` means vacuum found a candidate missing before
-deletion; its last observed size is counted in `already_absent_bytes`, not `deleted_bytes`.
+The report marks all confirmed deletions as `deleted`, including successes in a partially
+failed S3 batch. If a response was lost, some `removable` objects may already be gone.
+Run a fresh preview with the same cutoff before retrying. For a candidate missing at
+recheck, `already_absent_bytes` includes its last observed size.
 
 If apply publishes `OLDEST_RETAINED` and then fails to sync the log directory, the CLI exits
 before printing a report or deleting files. Earlier snapshots may already be unavailable.
@@ -401,7 +403,7 @@ index column, index type, index granularity, optional timestamp timezone, and en
 | Flag | Description |
 |------|-------------|
 | `--table` | Path to a table; prompts if omitted |
-| `--history` | Path to command history file |
+| `--history` | Local command history file. Defaults to `.ts_table_history` in a local table root. S3 sessions save history only when you supply this path. |
 | `--backend` | Query backend; currently `data-fusion` only |
 
 **Shell commands:**

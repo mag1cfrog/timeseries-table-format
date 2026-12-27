@@ -262,6 +262,13 @@ impl TransactionLogStore {
                 backtrace: Backtrace::capture(),
             })?;
 
+        #[cfg(feature = "s3")]
+        if let Some(store) = self.location.storage().conditional_store() {
+            store
+                .validate_commit(version, &value)
+                .map_err(|source| CommitError::Storage { source })?;
+        }
+
         for metadata in value
             .get("actions")
             .and_then(serde_json::Value::as_array)

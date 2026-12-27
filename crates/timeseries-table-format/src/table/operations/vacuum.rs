@@ -75,7 +75,7 @@ pub enum VacuumArtifactReason {
     },
     /// The file modification time is at or after the required cutoff.
     WithinRetention,
-    /// The file's size or modification time differed from the planned metadata.
+    /// The size, modification time or S3 ETag changed after planning.
     ChangedSincePlanning,
     /// The file is below a scanned directory but does not have a reserved managed shape.
     UnrecognizedArtifact,
@@ -127,7 +127,8 @@ pub struct VacuumReport {
     pub older_than: DateTime<Utc>,
     /// Requested vacuum behavior.
     pub mode: VacuumMode,
-    /// One artifact per directory entry below `data/` and `_coverage/`.
+    /// One artifact per directory entry below `data/` and `_coverage/`, plus
+    /// unpublished commit attempts on S3.
     /// When scan paths overlap, a table-managed path takes precedence.
     pub artifacts: Vec<VacuumArtifact>,
     /// Number of files considered by this invocation.
@@ -269,7 +270,7 @@ pub enum VacuumError {
     /// Removing one selected file failed.
     #[snafu(display("Failed to delete vacuum candidate {path}: {source}"))]
     Delete {
-        /// Canonical table-relative path selected for deletion.
+        /// First failed path, or the first path of a failed S3 request.
         path: String,
         /// Complete storage failure.
         #[snafu(source(from(StorageError, Box::new)), backtrace)]
@@ -653,7 +654,12 @@ async fn recheck_candidate(
     // LIST can expose subsecond timestamps that HEAD rounds to seconds.
     // Compare S3 object validators and keep the original cutoff precision.
     let changed = match e_tag {
-        Some(expected) => fresh.e_tag.as_deref() != Some(expected),
+        Some(expected) => {
+            fresh.e_tag.as_deref() != Some(expected)
+                || (modified_at != artifact.modified_at
+                    && (modified_at.timestamp_subsec_nanos() != 0
+                        || modified_at.timestamp() != artifact.modified_at.timestamp()))
+        }
         None => fresh.e_tag.is_some() || modified_at != artifact.modified_at,
     };
     if fresh.size_bytes != artifact.size_bytes || changed {

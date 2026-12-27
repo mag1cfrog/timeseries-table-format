@@ -738,7 +738,7 @@ mod tests {
                 source: Box::new(AppendError::GeneratedSegmentCoverage {
                     source: Box::new(SegmentCoverageError::Storage {
                         path: "data/segment.parquet".to_string(),
-                        source: Box::new(invalid_location_error()),
+                        source: invalid_location_error(),
                     }),
                 }),
             },

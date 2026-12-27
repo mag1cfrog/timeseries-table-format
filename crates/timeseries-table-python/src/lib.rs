@@ -853,7 +853,7 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
         /// name:
         ///     SQL table name to register under.
         /// table_root:
-        ///     Filesystem directory containing the table (created by `TimeSeriesTable.create`).
+        ///     Local directory or S3 URI containing the table.
         ///
         /// Notes
         /// -----
@@ -1985,7 +1985,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         now.trunc_subsecs(6) - TimeDelta::days(i64::from(CoreTable::DEFAULT_VACUUM_RETENTION_DAYS))
     }
 
-    /// Local filesystem time-series table rooted at `table_root`.
+    /// Time-series table rooted at a local directory or an S3 URI.
     ///
     /// Use `TimeSeriesTable` for table lifecycle operations (create/open/append Arrow data). For SQL
     /// querying across one or more registered tables, use `Session`.
@@ -2032,7 +2032,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// Parameters
         /// ----------
         /// table_root:
-        ///     Filesystem directory where the table will be created.
+        ///     Local directory or S3 URI where the table will be created.
         /// index_column:
         ///     Name of the ascending ordered-index column.
         /// index_type:
@@ -2768,8 +2768,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         ///
         /// An explicit cutoff must be timezone-aware and must not be in the future. Files modified at
         /// or after it are retained. Choose a window long enough for active readers and writers.
-        /// Apply rechecks file size and modification time before deletion. It preserves
-        /// transaction-log files and commit history.
+        /// Apply rechecks size and modification time, plus the ETag on S3. Vacuum preserves
+        /// published history. On S3 it can also remove expired, unpublished commit attempts.
         ///
         /// Parameters
         /// ----------
@@ -2790,7 +2790,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// TimeseriesTableError
         ///     If retained history cannot be validated or storage access fails. Exceptions include
         ///     a `table_root` attribute. A deletion failure raises `VacuumApplyError`, whose
-        ///     `partial_report` records deletions completed before the failure.
+        ///     `partial_report` records confirmed deletions, including successes in a partially
+        ///     failed S3 batch. Run a fresh preview if the outcome of a request is unknown.
         /// TypeError
         ///     If an explicit cutoff is not a timezone-aware `datetime.datetime`.
         /// ValueError

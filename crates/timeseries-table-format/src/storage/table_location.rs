@@ -1,11 +1,40 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "datafusion")]
-use datafusion::execution::{object_store::ObjectStoreUrl, runtime_env::RuntimeEnv};
+use datafusion::execution::{
+    object_store::{ObjectStoreRegistry, ObjectStoreUrl},
+    runtime_env::RuntimeEnv,
+};
 #[cfg(feature = "datafusion")]
 use object_store::{local::LocalFileSystem, path::Path as ObjectStorePath};
 
 use crate::storage::{StorageError, StorageLocation, StorageResult};
+
+/// Keep a private registration alive as long as any physical scan needs it.
+/// Replacing a provider must not invalidate plans that are already running.
+#[cfg(feature = "datafusion")]
+#[derive(Debug)]
+pub(crate) struct ScanStore {
+    pub(crate) url: ObjectStoreUrl,
+    pub(crate) prefix: ObjectStorePath,
+    registry: Option<std::sync::Arc<dyn ObjectStoreRegistry>>,
+}
+
+#[cfg(feature = "datafusion")]
+impl ScanStore {
+    pub(crate) fn is_private(&self) -> bool {
+        self.registry.is_some()
+    }
+}
+
+#[cfg(feature = "datafusion")]
+impl Drop for ScanStore {
+    fn drop(&mut self) {
+        if let Some(registry) = &self.registry {
+            let _ = registry.deregister_store(self.url.as_ref());
+        }
+    }
+}
 
 /// Table root location with table-scoped semantics.
 ///
@@ -48,13 +77,17 @@ impl TableLocation {
     pub(crate) fn scan_object_store(
         &self,
         runtime: &RuntimeEnv,
-    ) -> datafusion::error::Result<(ObjectStoreUrl, ObjectStorePath)> {
+    ) -> datafusion::error::Result<ScanStore> {
         #[cfg(feature = "s3")]
         if let StorageLocation::S3(s3) = self.storage() {
             // Isolate clients even if two handles use different endpoints for the same bucket.
-            let url = ObjectStoreUrl::parse(format!("tstable://{}", s3.registration))?;
+            let url = ObjectStoreUrl::parse(format!("tstable://{}", uuid::Uuid::new_v4()))?;
             runtime.register_object_store(url.as_ref(), s3.store.clone());
-            return Ok((url, ObjectStorePath::default()));
+            return Ok(ScanStore {
+                url,
+                prefix: ObjectStorePath::default(),
+                registry: Some(runtime.object_store_registry.clone()),
+            });
         }
         let root = self
             .storage()
@@ -62,7 +95,11 @@ impl TableLocation {
             .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
         let root = std::path::absolute(super::path_or_current_dir(root))?;
         if let Ok(prefix) = ObjectStorePath::from_absolute_path(&root) {
-            return Ok((ObjectStoreUrl::local_filesystem(), prefix));
+            return Ok(ScanStore {
+                url: ObjectStoreUrl::local_filesystem(),
+                prefix,
+                registry: None,
+            });
         }
 
         // Roots containing e.g. `..` or non-UTF-8 bytes need a store with table-relative keys.
@@ -71,7 +108,11 @@ impl TableLocation {
         let url = ObjectStoreUrl::parse(format!("tstable://{id}"))?;
         let store = LocalFileSystem::new_with_prefix(root)?;
         runtime.register_object_store(url.as_ref(), std::sync::Arc::new(store));
-        Ok((url, ObjectStorePath::default()))
+        Ok(ScanStore {
+            url,
+            prefix: ObjectStorePath::default(),
+            registry: None,
+        })
     }
 }
 

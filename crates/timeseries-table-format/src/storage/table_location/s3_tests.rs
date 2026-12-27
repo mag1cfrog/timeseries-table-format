@@ -16,6 +16,20 @@ use crate::{
 
 mod vacuum;
 
+#[cfg(unix)]
+#[test]
+fn s3_staging_directory_is_private() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let location = object_table(&Arc::new(InMemory::new()));
+    let root = location.storage().staging_root()?;
+    assert_eq!(root.metadata()?.permissions().mode() & 0o077, 0);
+    std::fs::remove_dir(root)?;
+    assert!(location.storage().staging_root().is_err());
+    assert!(!root.exists());
+    Ok(())
+}
+
 #[test]
 fn s3_rejects_invalid_roots() {
     for uri in [
@@ -74,8 +88,6 @@ async fn s3_replays_after_checkpoint_and_reads_only_from_the_table_prefix() -> T
         uri: "s3://test-bucket/tables/one".to_owned(),
         store,
         state: Arc::default(),
-        #[cfg(feature = "datafusion")]
-        registration: uuid::Uuid::new_v4(),
     }));
     let remote = TimeSeriesTable::open(location.clone()).await?;
     assert_eq!(remote.state(), local.state());
@@ -130,8 +142,6 @@ fn object_table(store: &Arc<impl object_store::ObjectStore>) -> TableLocation {
         uri: "s3://test-bucket/live".into(),
         store: store.clone(),
         state: Arc::default(),
-        #[cfg(feature = "datafusion")]
-        registration: uuid::Uuid::new_v4(),
     }))
 }
 
@@ -210,5 +220,155 @@ async fn s3_fails_closed_on_invalid_current_or_missing_ancestry() -> TestResult 
         )))
         .await?;
     assert!(TimeSeriesTable::open(object_table(&store)).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_history_cannot_hide_a_replaced_parent_from_vacuum() -> TestResult {
+    use crate::{table::VacuumMode, transaction_log::TransactionLogStore};
+    let store = Arc::new(InMemory::new());
+    let location = object_table(&store);
+    let table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
+    let log = TransactionLogStore::new(location);
+    let original = Key::from("_timeseries_log/CURRENT");
+    let head: serde_json::Value =
+        serde_json::from_slice(&store.get(&original).await?.bytes().await?)?;
+    let first = Key::from(format!(
+        "_timeseries_log/commits/0000000001-{}.json",
+        head["commit"].as_str().unwrap()
+    ));
+    let other_id = uuid::Uuid::new_v4();
+    let other = Key::from(format!(
+        "_timeseries_log/commits/0000000001-{other_id}.json"
+    ));
+    store
+        .put(&other, store.get(&first).await?.bytes().await?.into())
+        .await?;
+    log.commit_with_expected_version(1, vec![]).await?;
+    let current = store.get(&original).await?.bytes().await?;
+    let head: serde_json::Value = serde_json::from_slice(&current)?;
+    let second = Key::from(format!(
+        "_timeseries_log/commits/0000000002-{}.json",
+        head["commit"].as_str().unwrap()
+    ));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&store.get(&second).await?.bytes().await?)?;
+    record["parent"] = serde_json::json!(other_id);
+    store
+        .put(&second, serde_json::to_vec(&record)?.into())
+        .await?;
+
+    // A fresh handle follows B. A handle which already observed A must
+    // refuse to classify B as an orphan, even with both versions cached.
+    TimeSeriesTable::open(object_table(&store)).await?;
+    assert!(
+        table
+            .vacuum(chrono::Utc::now(), VacuumMode::Apply)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.get(&original).await?.bytes().await?, current);
+    store.head(&first).await?;
+    store.head(&other).await?;
+    TimeSeriesTable::open(object_table(&store)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_rejects_unrelated_or_missing_parent() -> TestResult {
+    use crate::transaction_log::TransactionLogStore;
+    let store = Arc::new(InMemory::new());
+    let location = object_table(&store);
+    let table = TimeSeriesTable::create(location.clone(), make_basic_table_meta()).await?;
+    table.write_checkpoint().await?;
+    let log = TransactionLogStore::new(location);
+    log.commit_with_expected_version(1, vec![]).await?;
+    TimeSeriesTable::open(object_table(&store)).await?;
+    let current = store
+        .get(&Key::from("_timeseries_log/CURRENT"))
+        .await?
+        .bytes()
+        .await?;
+    let head: serde_json::Value = serde_json::from_slice(&current)?;
+    let key = Key::from(format!(
+        "_timeseries_log/commits/0000000002-{}.json",
+        head["commit"].as_str().unwrap()
+    ));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&store.get(&key).await?.bytes().await?)?;
+    for parent in [
+        serde_json::Value::Null,
+        serde_json::json!(uuid::Uuid::new_v4()),
+    ] {
+        record["parent"] = parent;
+        store.put(&key, serde_json::to_vec(&record)?.into()).await?;
+        assert!(TimeSeriesTable::open(object_table(&store)).await.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_reads_only_requested_commits_from_the_handle_snapshot() -> TestResult {
+    use crate::transaction_log::TransactionLogStore;
+    let store = Arc::new(InMemory::new());
+    let table = TimeSeriesTable::create(object_table(&store), make_basic_table_meta()).await?;
+    let log = TransactionLogStore::new(object_table(&store));
+    log.commit_with_expected_version(1, vec![]).await?;
+    // A newer version and CURRENT may be unavailable to the old handle.
+    store.delete(&Key::from("_timeseries_log/CURRENT")).await?;
+    assert_eq!(table.history(Some(1)).await?[0].version, 1);
+    Ok(())
+}
+
+#[cfg(feature = "datafusion")]
+#[tokio::test]
+async fn query_plan_keeps_its_own_store_until_it_is_dropped() -> TestResult {
+    use datafusion::{physical_plan::collect, prelude::SessionContext};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let session = SessionContext::new();
+    let tmp = TempDir::new()?;
+    let file = tmp.path().join("input.parquet");
+    let mut plans = Vec::new();
+    for price in [10.0, 20.0] {
+        let store = Arc::new(InMemory::new());
+        let mut table =
+            TimeSeriesTable::create(object_table(&store), make_basic_table_meta()).await?;
+        write_test_parquet(
+            &file,
+            true,
+            false,
+            &[TestRow {
+                ts_millis: 1000,
+                symbol: "ABC",
+                price,
+            }],
+        )?;
+        table
+            .append(ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&file)?)?.build()?)
+            .await?;
+        let provider = crate::TsTableProvider::try_new(Arc::new(table))?;
+        session.register_table("events", Arc::new(provider))?;
+        let plan = session
+            .sql("select price from events")
+            .await?
+            .create_physical_plan()
+            .await?;
+        session.deregister_table("events")?;
+        plans.push((price, plan, Arc::downgrade(&store)));
+    }
+    for (price, plan, store) in plans {
+        let batches = collect(plan, session.task_ctx()).await?;
+        let values = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap();
+        assert_eq!(values.value(0), price);
+        assert!(
+            store.upgrade().is_none(),
+            "session retained a dropped scan's store"
+        );
+    }
     Ok(())
 }

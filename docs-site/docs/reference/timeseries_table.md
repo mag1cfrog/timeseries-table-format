@@ -386,9 +386,10 @@ print(report.deleted_files, report.deleted_bytes)
 ```
 
 The cutoff is exclusive. Files modified at or after it are retained, and a future cutoff raises
-`ValueError`. Both modes retain unrecognized files. Apply holds the table commit lock while checking
-for newly published references and deleting candidates. It keeps files whose size or modification
-time changed during planning. Choose a window long enough for active readers and writers to finish.
+`ValueError`. Both modes retain unrecognized files. Local apply holds the commit lock through deletion.
+[S3 apply](../guides/s3.md#reclaim-storage) conditionally updates `CURRENT` before deletion.
+Apply rechecks file size and modification time, plus the ETag on S3.
+Choose a window long enough for active readers and writers to finish.
 A handle or scan that still uses an older snapshot can lose access to its files after vacuum.
 
 The table layout lists the [reserved paths](../concepts/table_root.md#files-vacuum-can-remove)
@@ -401,7 +402,7 @@ A change from 5 to 8 expires versions 5 through 7, even when vacuum deletes zero
 
 `VacuumReport.artifacts` lists regular files under `data/` and `_coverage/`. If both scans reach
 the same directory entry, vacuum counts it once and reports its table-managed path when available.
-Separate hard links count as separate entries.
+Separate hard links count as separate entries. S3 reports also include unpublished commit attempts.
 Each artifact has a disposition (`retained`, `removable`, `deleted`, or `already_absent`) and a
 reason. `already_absent` means vacuum found a candidate missing before deletion; its last observed
 size is counted in `already_absent_bytes`, not `deleted_bytes`. The report also provides matching
@@ -413,10 +414,8 @@ still uses it, the field reports 3 once version 3 is the oldest retained snapsho
 If vacuum cannot tell which hard link a snapshot uses, it keeps each possible match.
 The reported version may use a different name for the same file.
 
-Apply mode can remove some files before a later deletion fails. In that case,
-`VacuumApplyError.partial_report` records the completed deletions and the remaining candidates;
-`VacuumApplyError.path` identifies the file that failed. The exception is also a `StorageError`,
-so existing storage-error handlers continue to catch it.
+If deletion fails, [`VacuumApplyError`](exceptions.md) includes a partial report.
+After a lost S3 response, run a new preview with the same cutoff to see what remains.
 
 **Recovering from a directory sync failure on Unix.** If apply publishes `OLDEST_RETAINED`
 and then fails to sync the log directory, Python raises

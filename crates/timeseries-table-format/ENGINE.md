@@ -65,13 +65,13 @@ Log actions:
 
 ## Table lifecycle
 ### Create
-`TimeSeriesTable::create` validates `TableMeta`, writes the initial
-`UpdateTableMeta` commit, then rebuilds `TableState`.
+`TimeSeriesTable::create` validates `TableMeta`, publishes the initial
+`UpdateTableMeta` commit and returns its version 1 snapshot.
 
 ### Open
 
 `TimeSeriesTable::open` restores the latest published checkpoint and replays subsequent
-commits through `CURRENT`. For example, if `LATEST` contains `2` and `CURRENT` contains
+commits through `CURRENT`. For example, on a local table, if `LATEST` contains `2` and `CURRENT` contains
 `5`, the reader loads checkpoint 2 and commits 3 through 5. With no `LATEST` pointer,
 replay starts at commit 1. An invalid pointer, a missing or unreadable published
 checkpoint, or a missing subsequent commit causes the read to fail. Empty logs return

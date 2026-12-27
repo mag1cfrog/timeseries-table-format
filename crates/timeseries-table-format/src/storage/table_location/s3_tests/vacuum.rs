@@ -22,6 +22,7 @@ use crate::table::{
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     ChangedAndMissing,
+    SameContents,
     Head,
     Key,
     Request,
@@ -94,6 +95,11 @@ impl ObjectStore for VacuumStore {
                     self.inner.put(path, "new".into()).await?;
                 }
                 Fault::ChangedAndMissing if path == &sidecar(1) => self.inner.delete(path).await?,
+                Fault::SameContents => {
+                    let mut result = self.inner.get_opts(path, opts).await?;
+                    result.meta.last_modified += chrono::Duration::seconds(30);
+                    return Ok(result);
+                }
                 Fault::Head if path == &sidecar(1) => return Err(injected()),
                 _ => {}
             }
@@ -231,5 +237,19 @@ async fn failed_recheck_or_request_never_claims_unconfirmed_deletes() -> TestRes
             store.inner.head(&sidecar(i)).await?;
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn keeps_a_newer_object_even_when_size_and_etag_match() -> TestResult {
+    let (store, table) = fixture(Fault::SameContents, 1).await?;
+    let report = table.vacuum(chrono::Utc::now(), VacuumMode::Apply).await?;
+    assert_eq!(
+        report.artifacts[0].reason,
+        VacuumArtifactReason::ChangedSincePlanning
+    );
+    assert_eq!(report.retained_files, 1);
+    assert!(store.batch_sizes().is_empty());
+    store.inner.head(&sidecar(0)).await?;
     Ok(())
 }

@@ -31,8 +31,6 @@ pub struct S3Location {
     pub(super) uri: String,
     pub(super) state: Arc<publication::State>,
     pub(super) store: Arc<dyn ObjectStore>,
-    #[cfg(feature = "datafusion")]
-    pub(super) registration: uuid::Uuid,
 }
 
 impl fmt::Debug for S3Location {
@@ -42,14 +40,13 @@ impl fmt::Debug for S3Location {
 }
 
 fn remote_error(path: &str, error: object_store::Error) -> StorageError {
-    let missing = matches!(error, object_store::Error::NotFound { .. });
-    let source = StorageBackendError::ObjectStore {
-        source: Box::new(error),
-    };
-    if missing {
-        NotFoundSnafu { path }.into_error(source)
+    // object_store's conversion retains the client error and maps missing keys
+    // to NotFound without growing every public error that embeds StorageError.
+    let error = io::Error::from(error);
+    if error.kind() == io::ErrorKind::NotFound {
+        NotFoundSnafu { path }.into_error(error.into())
     } else {
-        OtherIoSnafu { path }.into_error(source)
+        io_error(path, error)
     }
 }
 
@@ -97,27 +94,54 @@ impl S3Location {
             uri,
             state: Arc::default(),
             store: Arc::new(PrefixStore::new(store, prefix)),
-            #[cfg(feature = "datafusion")]
-            registration: uuid::Uuid::new_v4(),
         })
     }
 
     pub(super) fn staging_root(&self) -> StorageResult<&Path> {
         self.ensure_writable()?;
         if let Some(dir) = self.state.scratch.get() {
+            // A temp cleaner may remove the directory between writes. Never
+            // recreate it with the process umask or follow a replacement link.
+            let metadata = dir
+                .path()
+                .symlink_metadata()
+                .map_err(|e| io_error(&self.uri, e))?;
+            if !metadata.is_dir() {
+                return Err(io_error(
+                    &self.uri,
+                    io::Error::other("S3 staging directory was replaced"),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o077 != 0 {
+                    return Err(io_error(
+                        &self.uri,
+                        io::Error::other("S3 staging directory is not private"),
+                    ));
+                }
+            }
             return Ok(dir.path());
         }
-        let dir = tempfile::tempdir().map_err(|e| io_error(&self.uri, e))?;
+        // Staged data and sidecars may contain plaintext in a shared temp directory.
+        let builder = &mut tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir().map_err(|e| io_error(&self.uri, e))?;
         // A concurrent initializer can win. Dropping our unused directory is safe.
         Ok(self.state.scratch.get_or_init(|| dir).path())
     }
 
     pub(super) fn staged(&self, path: &Path) -> StorageResult<bool> {
-        let Some(dir) = self.state.scratch.get() else {
+        if self.state.scratch.get().is_none() {
             return Ok(false);
-        };
+        }
         let (name, native) = normalize_relative_storage_path(path)?;
-        dir.path()
+        self.staging_root()?
             .join(native)
             .try_exists()
             .map_err(|e| io_error(&name, e))
