@@ -822,9 +822,8 @@ async fn delete_remote_candidates(
         for (artifact, result) in ready.into_iter().zip(results) {
             match result {
                 Ok(()) => artifact.disposition = VacuumArtifactDisposition::Deleted,
-                Err(StorageError::NotFound { .. }) => {
-                    artifact.disposition = VacuumArtifactDisposition::AlreadyAbsent
-                }
+                // A single-key batch can receive a request-level 404. Only
+                // the earlier HEAD can establish that the key was absent.
                 Err(source) => {
                     failure.get_or_insert_with(|| (artifact.path.clone(), source));
                 }

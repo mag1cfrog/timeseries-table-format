@@ -26,6 +26,7 @@ enum Fault {
     Head,
     Key,
     Request,
+    RequestNotFound,
 }
 
 #[derive(Debug)]
@@ -116,6 +117,15 @@ impl ObjectStore for VacuumStore {
         batches.push(0);
         let counts = self.batches.clone();
         let fault = self.fault;
+        if matches!(fault, Fault::RequestNotFound) {
+            return stream::once(async {
+                Err(object_store::Error::NotFound {
+                    path: sidecar(0).to_string(),
+                    source: "DeleteObjects returned HTTP 404".into(),
+                })
+            })
+            .boxed();
+        }
         if matches!(fault, Fault::Request) {
             // S3 returns just one error when the request itself fails.
             return stream::once(async { Err(injected()) }).boxed();
@@ -208,8 +218,12 @@ async fn reports_successes_after_a_failed_key_and_stops_before_next_batch() -> T
 
 #[tokio::test]
 async fn failed_recheck_or_request_never_claims_unconfirmed_deletes() -> TestResult {
-    for fault in [Fault::Head, Fault::Request] {
-        let (store, table) = fixture(fault, 3).await?;
+    for (fault, count) in [
+        (Fault::Head, 3),
+        (Fault::Request, 3),
+        (Fault::RequestNotFound, 1),
+    ] {
+        let (store, table) = fixture(fault, count).await?;
         let Err(TableError::Vacuum { source }) =
             table.vacuum(chrono::Utc::now(), VacuumMode::Apply).await
         else {
@@ -229,11 +243,12 @@ async fn failed_recheck_or_request_never_claims_unconfirmed_deletes() -> TestRes
         );
         assert_eq!(
             store.batch_sizes().len(),
-            usize::from(matches!(fault, Fault::Request))
+            usize::from(!matches!(fault, Fault::Head))
         );
         assert_eq!(partial_report.deleted_files, 0);
-        assert_eq!(partial_report.removable_files, 3);
-        for i in 0..3 {
+        assert_eq!(partial_report.removable_files, count);
+        assert_eq!(partial_report.already_absent_files, 0);
+        for i in 0..count {
             store.inner.head(&sidecar(i)).await?;
         }
     }
