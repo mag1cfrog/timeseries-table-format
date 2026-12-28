@@ -632,8 +632,10 @@ class TimeSeriesTable:
 
         Empty valid input is a version-checked no-op. Nonempty equal-value assignments
         still commit. Errors leave this handle unchanged. Reopen and reconcile ambiguous
-        outcomes before retrying; they do not guarantee rollback. Newly planned SQL queries
-        see updated values without re-registration. Vacuum keeps the original files while their snapshot is retained.
+        outcomes before retrying. An ambiguous outcome does not guarantee rollback.
+        SQL registrations that follow new commits see updates on the next scan.
+        Fixed versions keep their original values. Vacuum keeps the original files
+        while their snapshot is retained.
         """
         ...
 
@@ -648,8 +650,8 @@ class TimeSeriesTable:
 
         Historical rows read as null without rewriting data or coverage. Later appends
         may omit nullable payload fields; all keys and the types/nullability of supplied
-        fields remain required. Re-register SQL tables with `Session.register_tstable`
-        after each addition.
+        fields remain required. Re-register with `Session.register_tstable` to query
+        the new columns. Fixed versions keep their original schema.
 
         Uses this handle's version without refreshing or retrying. Reopen and reconcile
         before retrying a stale or ambiguous operation. An ambiguous outcome does not

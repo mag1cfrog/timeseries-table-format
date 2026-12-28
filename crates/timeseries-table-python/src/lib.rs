@@ -2641,7 +2641,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// Consumes the source once with the GIL released. Empty valid input is a
         /// version-checked no-op; nonempty equal-value input still commits. Affected
         /// immutable files are replaced atomically. Vacuum keeps the originals while
-        /// their snapshot is retained. Newly planned SQL queries see updated values without re-registration.
+        /// their snapshot is retained. SQL registrations that follow new commits
+        /// see updates on the next scan. Fixed versions keep their original values.
         ///
         /// Errors raised inside the operation include table_root. Invalid schemas
         /// use SchemaMismatchError. Key violations use TimeseriesTableError with
@@ -2713,8 +2714,9 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         ///
         /// Historical rows read as null; no data or coverage files are rewritten.
         /// Later appends may omit nullable payload fields, but must supply all
-        /// keys and preserve provided-field types/nullability. Re-register SQL
-        /// tables with `Session.register_tstable` after each schema change.
+        /// keys and preserve provided-field types/nullability. Re-register with
+        /// `Session.register_tstable` to query the new columns. Fixed versions
+        /// keep their original schema.
         ///
         /// Uses this handle's version without refreshing or retrying. Definite
         /// validation/conflict failures leave the handle unchanged. Reopen and

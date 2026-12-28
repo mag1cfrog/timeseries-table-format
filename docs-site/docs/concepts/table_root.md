@@ -74,9 +74,13 @@ files. Keep user-owned append sources outside these reserved paths.
 On a local table, after the Rust API publishes a checkpoint at version 2, `_timeseries_log/checkpoints/LATEST`
 contains `2` and the corresponding file is `0000000002.checkpoint.parquet` in the same
 directory. Native S3 tables use `<version>-<commit-uuid>` in `LATEST` to identify the exact
-commit behind the checkpoint. Python reads the checkpoint automatically when opening the table, then reads
-any later commits through `_timeseries_log/CURRENT`. Keep the checkpoint files and the
-transaction log together when copying a table root.
+commit behind the checkpoint. Keep the checkpoint files and the transaction log
+together when copying a table root.
+
+By default, Python opens the latest version and replays commits after the checkpoint
+through `_timeseries_log/CURRENT`. When you [open a historical version](../guides/time_travel.md),
+replay stops at the requested commit. If the published checkpoint is newer than
+that version, the reader skips it and starts at commit 1.
 
 On local storage, the commit writer and checkpoint writer each reserve a file named `WRITE_LOCK.pending.tmp`
 beside their respective `WRITE_LOCK`. If a writer stops before renaming its temporary file,
@@ -89,7 +93,8 @@ On local storage, an applied vacuum writes the oldest retained version to
 `6` means versions 1 through 5 have expired. Their commits still appear in history.
 Tables start at version 1 and need no retention file until the boundary advances.
 
-When `CURRENT` advances, readers see the new snapshot and all its file replacements together.
+When `CURRENT` advances, readers following the latest version see the new snapshot
+and all its file replacements together. Fixed snapshots stay on their selected version.
 For versions after the first, the writer then records the observed UTC time in a file such as
 `0000000002.published`. A slow commit therefore gives the files it replaces their full
 retention window. Vacuum compares the cutoff with the later of the commit's preparation
