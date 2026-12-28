@@ -333,25 +333,18 @@ mod _native {
     }
 
     fn parse_table_root(root: &Bound<'_, PyString>) -> PyResult<TableLocation> {
-        // Parse URIs as Unicode. Python's filesystem encoding is only for local paths.
+        // Existing clients always use UTF-8 for ordinary strings, regardless of
+        // locale. Changing that mapping can silently redirect reads and writes.
         match root.to_str() {
-            Ok(text) => {
-                let location = TableLocation::parse(text)
-                    .map_err(|err| storage_error_to_py_with_root(root.py(), text, err))?;
-                if !text.is_ascii()
-                    && matches!(
-                        location.storage(),
-                        timeseries_table_format::storage::StorageLocation::Local(_)
-                    )
-                {
-                    return Ok(TableLocation::local(root.extract::<OsString>()?));
-                }
-                Ok(location)
-            }
+            Ok(text) => TableLocation::parse(text)
+                .map_err(|err| storage_error_to_py_with_root(root.py(), text, err)),
             Err(err) => {
-                // Python can represent otherwise undecodable bytes with surrogateescape.
+                // Only local paths can contain bytes escaped by Python. Never
+                // interpret a malformed URI as a directory on the local disk.
                 let path = root.extract::<OsString>()?;
-                if !std::path::Path::new(&path).is_absolute() {
+                if !std::path::Path::new(&path).is_absolute()
+                    && root.to_string_lossy().contains("://")
+                {
                     return Err(err);
                 }
                 Ok(TableLocation::local(path))
@@ -360,21 +353,25 @@ mod _native {
     }
 
     fn resolved_local_root(py: Python<'_>, path: &std::path::Path) -> PyResult<Py<PyString>> {
-        // Even valid UTF-8 bytes can name a different file under another locale.
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
-            let bytes = PyBytes::new(py, path.as_os_str().as_bytes());
-            let root = py
-                .import("os")?
-                .call_method1("fsdecode", (bytes,))?
-                .cast_into::<PyString>()?;
-            if root.extract::<OsString>()? != path.as_os_str() {
-                return Err(PyValueError::new_err(
-                    "Resolved snapshot root cannot round-trip through the filesystem encoding",
-                ));
+            let bytes = path.as_os_str().as_bytes();
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                let root = PyString::new(py, text);
+                if root
+                    .extract::<OsString>()
+                    .is_ok_and(|s| s == path.as_os_str())
+                {
+                    return Ok(root.unbind());
+                }
             }
-            Ok(root.unbind())
+            // Preserve the exact bytes if UTF-8 and the filesystem disagree.
+            // Both Python's os.fsencode and parse_table_root recover this path.
+            Ok(PyBytes::new(py, bytes)
+                .call_method1("decode", ("ascii", "surrogateescape"))?
+                .cast_into::<PyString>()?
+                .unbind())
         }
         #[cfg(not(unix))]
         {
@@ -2410,7 +2407,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 )?;
                 let table_root = match inner.location().storage() {
                     timeseries_table_format::storage::StorageLocation::Local(path)
-                        if path.as_os_str() != table_root.bind(py).extract::<OsString>()? =>
+                        if !path.as_os_str().is_ascii()
+                            || path.as_os_str() != table_root.bind(py).extract::<OsString>()? =>
                     {
                         resolved_local_root(py, path)?
                     }

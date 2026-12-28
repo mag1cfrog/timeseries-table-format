@@ -176,6 +176,11 @@ def test_snapshot_resolves_root_symlink_once(tmp_path):
     assert Path(snap.root()).samefile(tmp_path / "first")
 
 
+def test_surrogate_escaped_uri_is_never_a_local_path():
+    with pytest.raises(UnicodeError):
+        ttf.TimeSeriesTable.open("s3://bucket/prices-\udcfe", version=2)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="requires non-UTF-8 filenames")
 def test_resolved_snapshot_root_preserves_filesystem_bytes(tmp_path):
     target = tmp_path / os.fsdecode(b"prices-\xfe")
@@ -218,6 +223,7 @@ def test_snapshot_paths_do_not_collide_in_non_utf8_locale(tmp_path):
             r"""
 import os
 import sys
+import pyarrow as pa
 import timeseries_table_format as ttf
 
 assert sys.getfilesystemencoding() != "utf-8"
@@ -228,6 +234,26 @@ for tick, suffix in [(10, b"\xfe"), (20, b"\xc3\xbe")]:
     assert session.sql("select tick from prices").to_pydict() == {"tick": [tick]}
     assert os.fsencode(snap.root()) == os.getcwdb() + b"/prices-" + suffix
     assert ttf.TimeSeriesTable.open(snap.root(), version=2).root() == snap.root()
+    assert ttf.TimeSeriesTable.open(snap.root()).version() == 2
+    relative = os.path.relpath(snap.root())
+    assert ttf.TimeSeriesTable.open(relative, version=2).root() == snap.root()
+    session.register_tstable("relative_prices", relative, version=2)
+    assert session.sql("select tick from relative_prices").to_pydict() == {"tick": [tick]}
+
+# Older clients always interpreted ordinary strings as UTF-8, even under
+# Latin-1. Upgrading must not direct those reads or writes to the other table.
+legacy = "prices-\u00fe"
+session.register_tstable("live", legacy)
+assert session.sql("select tick from live").to_pydict() == {"tick": [20]}
+writer = ttf.TimeSeriesTable.open(legacy)
+writer.append(pa.table({"tick": [21], "symbol": ["A"]}))
+assert ttf.TimeSeriesTable.open("alias20").version() == 3
+assert ttf.TimeSeriesTable.open("alias10").version() == 2
+assert ttf.TimeSeriesTable.open(legacy, version=2).root() == snap.root()
+ttf.TimeSeriesTable.create(
+    table_root="new-\u00fe", index_column="tick", index_type="int64", index_granularity=1
+)
+assert os.path.isdir(b"new-\xc3\xbe")
 """,
         ],
         cwd=tmp_path,

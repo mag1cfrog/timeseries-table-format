@@ -227,6 +227,11 @@ See [Query a historical version](../guides/time_travel.md).
 `root()` returns the absolute local directory resolved at open or the S3 URI.
 Pass `root()` and `version()` to `Session.register_tstable` to query that snapshot.
 
+On Unix, the Python API continues to interpret ordinary path strings as UTF-8
+even under a different locale. If a filename cannot round-trip that way,
+`root()` uses Python's `surrogateescape` convention to preserve the original
+bytes. Pass the returned string directly to `open` or `register_tstable`.
+
 ::: timeseries_table_format.TableSnapshot
     options:
       members: true
