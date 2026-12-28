@@ -10,7 +10,7 @@ mod tokio_runner;
 mod _native {
 
     use std::collections::{BTreeMap, BTreeSet};
-    use std::ffi::{c_char, c_void};
+    use std::ffi::{OsStr, OsString, c_char, c_void};
     use std::sync::{Arc, Mutex};
 
     use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
@@ -46,7 +46,7 @@ mod _native {
 
     use timeseries_table_format::{
         AppendReport as CoreAppendReport, AppendRequest, CompactReport as CoreCompactReport,
-        ParquetCompression,
+        ParquetCompression, TableLocation,
         datafusion::{TsTableProvider, default_session_config},
         table::{
             OptimizeBudget, OptimizeOutcome, OptimizePlan as CoreOptimizePlan,
@@ -261,17 +261,17 @@ mod _native {
 
     fn py_error_with_table_root(
         py: Python<'_>,
-        table_root: &str,
+        table_root: &OsStr,
         message: String,
         py_err: PyErr,
     ) -> PyErr {
         let exc = py_err.value(py);
 
-        if let Err(e) = exc.setattr("table_root", table_root.to_string()) {
+        if let Err(e) = exc.setattr("table_root", table_root) {
             return e;
         }
 
-        let msg = format!("{message} (table_root={table_root})");
+        let msg = format!("{message} (table_root={})", table_root.to_string_lossy());
         if let Err(e) = exc.setattr("args", (msg,)) {
             return e;
         }
@@ -281,7 +281,7 @@ mod _native {
 
     fn table_error_to_py_with_root(
         py: Python<'_>,
-        table_root: &str,
+        table_root: &OsStr,
         entity_columns: &[String],
         err: timeseries_table_format::table::TableError,
     ) -> PyErr {
@@ -312,11 +312,30 @@ mod _native {
         if root != table_root {
             let message = "Expected s3://bucket/prefix without credentials, query or fragment";
             let error = crate::error_map::new_storage_py_error(py, message.into(), Some(root));
-            return py_error_with_table_root(py, root, message.into(), error);
+            return py_error_with_table_root(py, root.as_ref(), message.into(), error);
         }
         let message = err.to_string();
         let py_err = storage_error_to_py(py, &err);
-        py_error_with_table_root(py, table_root, message, py_err)
+        py_error_with_table_root(py, table_root.as_ref(), message, py_err)
+    }
+
+    fn parse_read_root(root: &Bound<'_, PyString>) -> PyResult<(TableLocation, OsString)> {
+        match root.extract::<String>() {
+            Ok(text) => {
+                let location = TableLocation::parse(&text)
+                    .map_err(|err| storage_error_to_py_with_root(root.py(), &text, err))?;
+                Ok((location, text.into()))
+            }
+            Err(err) => {
+                // A resolved symlink can contain non-UTF-8 bytes. Round-trip Python's
+                // filesystem encoding only for absolute paths, never for URIs.
+                let path = root.extract::<OsString>()?;
+                if !std::path::Path::new(&path).is_absolute() {
+                    return Err(err);
+                }
+                Ok((TableLocation::local(&path), path))
+            }
+        }
     }
 
     /// Own the imported stream behind callbacks that always provide an error message.
@@ -898,10 +917,9 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
             &self,
             py: Python<'_>,
             name: String,
-            table_root: String,
+            table_root: &Bound<'_, PyString>,
             version: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<()> {
-            use timeseries_table_format::storage::TableLocation;
             use timeseries_table_format::table::TimeSeriesTable;
 
             if name.is_empty() {
@@ -909,8 +927,7 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
             }
 
             let version = version.map(|v| parse_version(v, "version")).transpose()?;
-            let location = TableLocation::parse(&table_root)
-                .map_err(|err| storage_error_to_py_with_root(py, &table_root, err))?;
+            let (location, table_root_for_err) = parse_read_root(table_root)?;
 
             let name_for_df = name.clone();
 
@@ -919,7 +936,6 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
             let tables = &self.tables;
 
             // For better error messages / attributes
-            let table_root_for_err = table_root.clone();
             let name_for_err = name.clone();
 
             tokio_runner::run_blocking_map_err(
@@ -1944,7 +1960,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
     fn vacuum_error_to_py_with_root(
         py: Python<'_>,
-        table_root: &str,
+        table_root: &OsStr,
         entity_columns: &[String],
         error: timeseries_table_format::table::TableError,
     ) -> PyErr {
@@ -2034,7 +2050,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
     fn read_history(
         py: Python<'_>,
-        root: &str,
+        root: &OsStr,
         spec: &timeseries_table_format::IndexSpec,
         future: impl Future<
             Output = Result<
@@ -2089,13 +2105,13 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
     #[pyclass(frozen)]
     struct TableSnapshot {
         inner: timeseries_table_format::TableSnapshot,
-        table_root: String,
+        table_root: OsString,
     }
 
     #[pymethods]
     impl TableSnapshot {
         /// Return the resolved absolute local path or S3 URI for re-registration.
-        fn root(&self) -> &str {
+        fn root(&self) -> &OsStr {
             &self.table_root
         }
 
@@ -2134,7 +2150,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
     #[pyclass]
     struct TimeSeriesTable {
         inner: timeseries_table_format::table::TimeSeriesTable,
-        table_root: String,
+        table_root: OsString,
     }
 
     impl TimeSeriesTable {
@@ -2211,7 +2227,6 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             use crate::tokio_runner;
 
             use std::num::NonZeroU64;
-            use timeseries_table_format::storage::TableLocation;
             use timeseries_table_format::table::TableError;
             use timeseries_table_format::transaction_log::{
                 IndexKind, IndexSpec, TableMeta, TimeIndexGranularity,
@@ -2303,12 +2318,10 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             };
             let meta = TableMeta::new_time_series(index);
 
-            let table_root_for_err = table_root.clone();
             let location = TableLocation::parse(&table_root)
-                .map_err(|err| storage_error_to_py_with_root(py, &table_root_for_err, err))?;
+                .map_err(|err| storage_error_to_py_with_root(py, &table_root, err))?;
             let rt = tokio_runner::global_runtime()?;
 
-            let table_root_for_err_cp = table_root_for_err.clone();
             let inner = tokio_runner::run_blocking_map_err(
                 py,
                 rt.as_ref(),
@@ -2319,12 +2332,12 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
                     Ok::<_, TableError>(table)
                 },
-                move |py, err| table_error_to_py_with_root(py, &table_root_for_err_cp, &[], err),
+                |py, err| table_error_to_py_with_root(py, table_root.as_ref(), &[], err),
             )?;
 
             Ok(Self {
                 inner,
-                table_root: table_root_for_err,
+                table_root: table_root.into(),
             })
         }
 
@@ -2335,12 +2348,11 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         fn open<'py>(
             _cls: &Bound<'py, PyType>,
             py: Python<'py>,
-            table_root: String,
+            table_root: &Bound<'py, PyString>,
             version: Option<&Bound<'py, PyAny>>,
         ) -> PyResult<Bound<'py, PyAny>> {
             let version = version.map(|v| parse_version(v, "version")).transpose()?;
-            let location = timeseries_table_format::TableLocation::parse(&table_root)
-                .map_err(|err| storage_error_to_py_with_root(py, &table_root, err))?;
+            let (location, table_root) = parse_read_root(table_root)?;
             let rt = tokio_runner::global_runtime()?;
             let map_error =
                 |py: Python<'_>, err| table_error_to_py_with_root(py, &table_root, &[], err);
@@ -2353,13 +2365,9 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 )?;
                 let table_root = match inner.location().storage() {
                     timeseries_table_format::storage::StorageLocation::Local(path)
-                        if path.as_os_str() != table_root.as_str() =>
+                        if path.as_os_str() != table_root =>
                     {
-                        path.to_str()
-                            .ok_or_else(|| {
-                                PyValueError::new_err("Resolved snapshot root must be valid UTF-8")
-                            })?
-                            .to_owned()
+                        path.as_os_str().to_owned()
                     }
                     _ => table_root,
                 };
@@ -2375,8 +2383,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         }
 
         /// Return the table root path.
-        fn root(&self) -> String {
-            self.table_root.clone()
+        fn root(&self) -> &OsStr {
+            &self.table_root
         }
 
         /// Return the current table version.

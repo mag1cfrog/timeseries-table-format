@@ -174,3 +174,25 @@ def test_snapshot_resolves_root_symlink_once(tmp_path):
     alias.symlink_to("second", target_is_directory=True)
     assert snap.history(1)[0].commit_metadata == {"source": "first"}
     assert Path(snap.root()).samefile(tmp_path / "first")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires non-UTF-8 filenames")
+def test_resolved_snapshot_root_preserves_filesystem_bytes(tmp_path):
+    target = tmp_path / os.fsdecode(b"prices-\xfe")
+    target.mkdir()
+    alias = tmp_path / "prices"
+    alias.symlink_to(target, target_is_directory=True)
+    table = create(str(alias))
+    table.append(pa.table({"tick": [1], "symbol": ["A"]}))
+
+    snap = ttf.TimeSeriesTable.open(str(alias), version=2)
+    alias.unlink()
+    assert os.fsencode(snap.root()) == os.fsencode(target.resolve())
+    assert ttf.TimeSeriesTable.open(snap.root(), version=2).root() == snap.root()
+    assert ttf.TimeSeriesTable.open(snap.root()).root() == snap.root()
+    session = ttf.Session()
+    session.register_tstable("prices", snap.root(), version=2)
+    assert session.sql("select tick from prices").to_pydict() == {"tick": [1]}
+    with pytest.raises(ttf.VersionNotFoundError) as exc:
+        ttf.TimeSeriesTable.open(snap.root(), version=3)
+    assert getattr(exc.value, "table_root") == snap.root()
