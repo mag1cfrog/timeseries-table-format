@@ -208,11 +208,24 @@ A fixed-version registration continues to read its original schema. See
       members: true
       show_source: false
 
+<a id="timeseries_table_format.TimeSeriesTable.open"></a>
+
+## TimeSeriesTable.open
+
+`TimeSeriesTable.open(table_root, *, version=None)` accepts a local directory
+or an S3 URI. Omit `version` to open the latest published `TimeSeriesTable`.
+You can write through this handle if the backend supports writes.
+
+Pass a positive integer to open a read-only [TableSnapshot](#tablesnapshot).
+Versions start at 1. An expired version raises `SnapshotExpiredError`.
+A version above the latest commit raises `VersionNotFoundError`.
+See [Query a historical version](../guides/time_travel.md).
+
 ## TableSnapshot
 
-`TimeSeriesTable.open(table_root, version=N)` returns a read-only snapshot.
-Its `history()` ends at version `N`. Omit `version` to open a writable table
-on a backend that supports writes. See [Query a historical version](../guides/time_travel.md).
+`history()` lists commits through the selected version, newest first.
+`root()` returns the absolute local directory resolved at open or the S3 URI.
+Pass `root()` and `version()` to `Session.register_tstable` to query that snapshot.
 
 ::: timeseries_table_format.TableSnapshot
     options:

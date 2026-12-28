@@ -6,14 +6,17 @@ or S3 table. Version numbers start at 1 and belong to a single table.
 
 ## Save the version you query
 
-Open the table and pass its version when registering it for SQL. A writer
-can publish a new version between those two steps. Specifying the version
-keeps the query on the snapshot you recorded.
+Resolve the local directory before opening the table. Save both `root` and
+`version` with your results so a change to the working directory or a symlink
+won't redirect a later run. For S3, use the full `s3://` URI as `root` and
+skip `Path.resolve()`.
 
 ```python
+from pathlib import Path
+
 import timeseries_table_format as ttf
 
-root = "prices"
+root = str(Path("prices").resolve(strict=True))
 table = ttf.TimeSeriesTable.open(root)
 version = table.version()
 session = ttf.Session()
@@ -21,17 +24,16 @@ session.register_tstable("baseline", root, version=version)
 prices = session.sql("SELECT * FROM baseline ORDER BY symbol, ts")
 ```
 
-If you just appended the data, you can use the append report's
-`committed_version`. To find a previous run, inspect `table.history()` for
-the batch identifier you saved in `commit_metadata`.
+Passing `version` keeps the query on the recorded snapshot even if a writer
+commits between opening the table and registering it. After an append, call
+`table.version()` on the same handle. This also works when `keep_existing`
+skips every row and creates no new version. To find a previous run, look in
+`table.history()` for the batch identifier you saved in `commit_metadata`.
 
 ## Compare two versions
 
-After a correction, reopen the saved version. The read-only `TableSnapshot`
-exposes its root, version, index specification and commit history. For a local
-table, `saved.root()` returns the absolute directory resolved when you opened
-the snapshot. Save that path with the version if you use relative paths or
-symlinks. Register each version under a different SQL name to compare its rows.
+After a correction, reopen the saved root and version. Register the snapshot
+and the current table under different SQL names to compare their rows.
 
 ```python
 saved = ttf.TimeSeriesTable.open(root, version=version)
