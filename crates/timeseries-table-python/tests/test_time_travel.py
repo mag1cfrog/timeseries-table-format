@@ -1,4 +1,8 @@
+import os
+import subprocess
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -25,7 +29,7 @@ def test_fixed_registration_preserves_rows_and_schema_across_writes(tmp_path):
     )
     old = ttf.TimeSeriesTable.open(root, version=2)
     assert isinstance(old, ttf.TableSnapshot)
-    assert old.root() == root
+    assert Path(old.root()).samefile(root)
     assert old.index_spec() == table.index_spec()
     assert not any(
         hasattr(old, op)
@@ -118,3 +122,55 @@ def test_failed_registration_keeps_original_and_vacuum_expires_it(tmp_path):
             request()
         assert (expired.value.version, expired.value.oldest) == (2, 3)
     assert ttf.TimeSeriesTable.open(root, version=3).version() == 3
+
+
+def test_snapshot_keeps_its_table_after_chdir(tmp_path):
+    for directory, price in [("first", 10), ("second", 20)]:
+        table = create(str(tmp_path / directory / "prices"))
+        table.append(
+            pa.table({"tick": [1], "symbol": ["A"], "price": [price]}),
+            commit_metadata={"source": directory},
+        )
+    # Keep process-wide working directory changes out of the test runner.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import timeseries_table_format as ttf
+
+session = ttf.Session()
+snap = ttf.TimeSeriesTable.open("prices", version=2)
+session.register_tstable("fixed", "prices", version=2)
+os.chdir("../second")
+assert snap.history(limit=1)[0].commit_metadata == {"source": "first"}
+assert os.path.isabs(snap.root())
+session.register_tstable("reopened", snap.root(), version=snap.version())
+session.register_tstable("live", "prices")
+assert session.sql(
+    "SELECT fixed.price AS f, reopened.price AS r, live.price AS l "
+    "FROM fixed CROSS JOIN reopened CROSS JOIN live"
+).to_pydict() == {"f": [10], "r": [10], "l": [20]}
+""",
+        ],
+        cwd=tmp_path / "first",
+        check=True,
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires directory symlinks")
+def test_snapshot_resolves_root_symlink_once(tmp_path):
+    for directory in ["first", "second"]:
+        table = create(str(tmp_path / directory))
+        table.append(
+            pa.table({"tick": [1], "symbol": ["A"]}),
+            commit_metadata={"source": directory},
+        )
+    alias = tmp_path / "alias"
+    alias.symlink_to("first", target_is_directory=True)
+    snap = ttf.TimeSeriesTable.open(str(alias), version=2)
+    alias.unlink()
+    alias.symlink_to("second", target_is_directory=True)
+    assert snap.history(1)[0].commit_metadata == {"source": "first"}
+    assert Path(snap.root()).samefile(tmp_path / "first")

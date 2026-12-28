@@ -45,6 +45,7 @@ impl TimeSeriesTable {
 
     /// Open a read-only snapshot at a published version, starting at 1.
     ///
+    /// Local roots resolve to their absolute directory at open, including symlinks.
     /// The version stays fixed even if it was the latest when opened. Opening a
     /// snapshot does not prevent vacuum from expiring it. An expired version
     /// returns [`crate::TableStateAccessError::SnapshotExpired`]. A version ahead
@@ -74,15 +75,22 @@ impl TimeSeriesTable {
         requested: Option<u64>,
     ) -> Result<Self, TableError> {
         let result: Result<Self, TableError> = async {
-            let log = TransactionLogStore::new(location);
             let span = tracing::Span::current();
-            if let Some(version) = requested {
+            let log = if let Some(version) = requested {
                 span.record("table_version", version);
                 if version == 0 {
                     return Err(OpenTableError::InvalidVersion).context(OpenSnafu);
                 }
+                let location = location
+                    .resolve_snapshot_root()
+                    .await
+                    .map_err(|source| OpenTableError::from(CommitError::Storage { source }))
+                    .context(OpenSnafu)?;
+                let log = TransactionLogStore::new(location);
                 Self::ensure_version_retained(&log, version).await?;
+                log
             } else {
+                let log = TransactionLogStore::new(location);
                 // Probe CURRENT before any checkpoint paths. The CLI distinguishes
                 // an empty root from an inaccessible table using this read.
                 let current = log
@@ -94,7 +102,8 @@ impl TimeSeriesTable {
                 if current == 0 {
                     return Err(OpenTableError::EmptyTable).context(OpenSnafu);
                 }
-            }
+                log
+            };
 
             // Replay reads CURRENT after the checkpoint pointer so a concurrent
             // publisher cannot make a valid checkpoint appear too new.

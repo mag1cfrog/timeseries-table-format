@@ -28,8 +28,10 @@ the batch identifier you saved in `commit_metadata`.
 ## Compare two versions
 
 After a correction, reopen the saved version. The read-only `TableSnapshot`
-exposes its root, version, index specification and commit history. Register
-each version under a different SQL name to compare its rows.
+exposes its root, version, index specification and commit history. For a local
+table, `saved.root()` returns the absolute directory resolved when you opened
+the snapshot. Save that path with the version if you use relative paths or
+symlinks. Register each version under a different SQL name to compare its rows.
 
 ```python
 saved = ttf.TimeSeriesTable.open(root, version=version)

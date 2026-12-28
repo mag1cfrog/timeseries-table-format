@@ -2094,7 +2094,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
     #[pymethods]
     impl TableSnapshot {
-        /// Return the local path or S3 URI.
+        /// Return the resolved absolute local path or S3 URI for re-registration.
         fn root(&self) -> &str {
             &self.table_root
         }
@@ -2351,6 +2351,18 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                     CoreTable::open_at_version(location, version),
                     map_error,
                 )?;
+                let table_root = match inner.location().storage() {
+                    timeseries_table_format::storage::StorageLocation::Local(path)
+                        if path.as_os_str() != table_root.as_str() =>
+                    {
+                        path.to_str()
+                            .ok_or_else(|| {
+                                PyValueError::new_err("Resolved snapshot root must be valid UTF-8")
+                            })?
+                            .to_owned()
+                    }
+                    _ => table_root,
+                };
                 return Ok(Bound::new(py, TableSnapshot { inner, table_root })?.into_any());
             }
             let inner = tokio_runner::run_blocking_map_err(
