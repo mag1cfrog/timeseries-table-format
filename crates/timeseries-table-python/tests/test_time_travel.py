@@ -181,6 +181,18 @@ def test_surrogate_escaped_uri_is_never_a_local_path():
         ttf.TimeSeriesTable.open("s3://bucket/prices-\udcfe", version=2)
 
 
+def test_table_handles_keep_only_the_string_value_of_a_root(tmp_path):
+    class Root(str):
+        def __str__(self):
+            return "different directory"
+
+    root = Root(str(tmp_path))
+    for handle in (create(root), ttf.TimeSeriesTable.open(root)):
+        # A subclass can hold a reference back to the untracked native handle.
+        assert type(handle.root()) is str
+        assert handle.root() == str(tmp_path)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="requires non-UTF-8 filenames")
 def test_resolved_snapshot_root_preserves_filesystem_bytes(tmp_path):
     target = tmp_path / os.fsdecode(b"prices-\xfe")

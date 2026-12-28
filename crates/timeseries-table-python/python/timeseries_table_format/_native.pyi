@@ -347,10 +347,14 @@ class Session:
             Local directory or S3 URI containing the table.
         version:
             Keep queries on this retained version. Omit to track new commits.
+            A boolean or non-integer version raises TypeError. An integer
+            outside 1 through 2**64 - 1 raises ValueError.
 
         Notes
         -----
         If `name` is already registered, it is replaced atomically (with rollback on failure).
+        An expired version raises SnapshotExpiredError. A version above the
+        latest commit raises VersionNotFoundError.
         """
         ...
 
@@ -398,6 +402,7 @@ class Session:
         DataFusion infers placeholder types from context when possible (e.g. in `WHERE` clauses).
         If you use placeholders in a `SELECT` projection without type context, you may need an
         explicit cast, e.g. `SELECT CAST($1 AS BIGINT) AS x`.
+        Planning a scan of an expired fixed version raises SnapshotExpiredError.
         """
         ...
 
@@ -423,6 +428,7 @@ class Session:
         Unlike `Session.sql(...)`, this does not materialize the full result eagerly.
         Iterate batches incrementally or call `reader.read_all()` if you want a
         `pyarrow.Table`.
+        Planning a scan of an expired fixed version raises SnapshotExpiredError.
         """
         ...
 

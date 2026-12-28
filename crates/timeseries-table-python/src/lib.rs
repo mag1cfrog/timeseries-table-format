@@ -332,6 +332,20 @@ mod _native {
         )
     }
 
+    // A str subclass can reference the table handle. Store only its string value
+    // so the native handle cannot keep an uncollectable Python cycle alive.
+    fn owned_table_root(root: &Bound<'_, PyString>) -> PyResult<Py<PyString>> {
+        if root.is_exact_instance_of::<PyString>() {
+            return Ok(root.clone().unbind());
+        }
+        Ok(root
+            .py()
+            .get_type::<PyString>()
+            .call_method1("__str__", (root,))?
+            .cast_into::<PyString>()?
+            .unbind())
+    }
+
     fn parse_table_root(root: &Bound<'_, PyString>) -> PyResult<TableLocation> {
         // Existing clients always use UTF-8 for ordinary strings, regardless of
         // locale. Changing that mapping can silently redirect reads and writes.
@@ -947,8 +961,14 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
         ///
         /// Raises
         /// ------
+        /// TypeError:
+        ///     If a supplied version is a boolean or not an integer.
         /// ValueError:
-        ///     If `name` is empty.
+        ///     If `name` is empty or the version is outside 1..=2**64-1.
+        /// SnapshotExpiredError:
+        ///     If vacuum has expired the requested version.
+        /// VersionNotFoundError:
+        ///     If the requested version exceeds the latest commit.
         /// TimeseriesTableError:
         ///     If opening the table fails. The exception includes a `table_root` attribute.
         /// DataFusionError:
@@ -1207,8 +1227,10 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
         /// ------
         /// ImportError:
         ///     If `pyarrow` cannot be imported.
+        /// SnapshotExpiredError:
+        ///     If a fixed version has expired when planning the scan.
         /// DataFusionError:
-        ///     If the SQL fails to plan or execute.
+        ///     For other SQL planning or execution failures.
         /// TypeError, ValueError:
         ///     If `params` has an invalid shape or contains unsupported value types.
         /// OverflowError:
@@ -1449,8 +1471,10 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
         /// ------
         /// ImportError:
         ///     If `pyarrow` cannot be imported.
+        /// SnapshotExpiredError:
+        ///     If a fixed version has expired when planning the scan.
         /// DataFusionError:
-        ///     If the SQL fails to plan or execute.
+        ///     For other SQL planning or execution failures.
         /// RuntimeError:
         ///     If the result schema cannot be exported via Arrow C Stream.
         /// TypeError, ValueError:
@@ -2366,6 +2390,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             let meta = TableMeta::new_time_series(index);
 
             let location = parse_table_root(table_root)?;
+            let table_root = owned_table_root(table_root)?;
             let rt = tokio_runner::global_runtime()?;
 
             let inner = tokio_runner::run_blocking_map_err(
@@ -2378,17 +2403,18 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
                     Ok::<_, TableError>(table)
                 },
-                |py, err| table_error_to_py_with_root(py, table_root.as_unbound(), &[], err),
+                |py, err| table_error_to_py_with_root(py, &table_root, &[], err),
             )?;
 
-            Ok(Self {
-                inner,
-                table_root: table_root.clone().unbind(),
-            })
+            Ok(Self { inner, table_root })
         }
 
         /// Open the latest table or a read-only TableSnapshot at a retained version.
         /// The version starts at 1. Vacuum can expire an open snapshot.
+        ///
+        /// A boolean or non-integer version raises TypeError. An integer outside
+        /// 1..=2**64-1 raises ValueError. An expired version raises SnapshotExpiredError
+        /// and a version above the latest commit raises VersionNotFoundError.
         #[classmethod]
         #[pyo3(signature = (table_root, *, version=None))]
         fn open<'py>(
@@ -2399,7 +2425,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         ) -> PyResult<Bound<'py, PyAny>> {
             let version = version.map(|v| parse_version(v, "version")).transpose()?;
             let location = parse_table_root(table_root)?;
-            let table_root = table_root.clone().unbind();
+            let table_root = owned_table_root(table_root)?;
             let rt = tokio_runner::global_runtime()?;
             let map_error =
                 |py: Python<'_>, err| table_error_to_py_with_root(py, &table_root, &[], err);
