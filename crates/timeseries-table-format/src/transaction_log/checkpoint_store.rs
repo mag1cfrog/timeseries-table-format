@@ -238,6 +238,7 @@ impl TransactionLogStore {
 
     pub(super) async fn load_checkpoint_for_replay(
         &self,
+        requested: Option<u64>,
     ) -> Result<(Option<TableState>, u64), CommitError> {
         // A published checkpoint is immutable. Reading LATEST first lets CURRENT
         // advance concurrently without making a newly published checkpoint appear too new.
@@ -246,8 +247,15 @@ impl TransactionLogStore {
             .await
             .map_err(|source| CommitError::Storage { source })?;
         let current = self.load_current_version().await?;
+        let target = requested.unwrap_or(current);
+        if target > current {
+            return Err(CommitError::VersionNotFound {
+                version: target,
+                current,
+            });
+        }
         let Some(contents) = pointer else {
-            return Ok((None, current));
+            return Ok((None, target));
         };
         #[cfg(feature = "s3")]
         let version = if let Some(store) = self.location().storage().conditional_store() {
@@ -261,6 +269,11 @@ impl TransactionLogStore {
         #[cfg(not(feature = "s3"))]
         let version = parse_checkpoint_version(&contents, current);
         let version = version.ok_or(CommitError::InvalidCheckpointPointer { contents, current })?;
+        // A newer checkpoint cannot reconstruct older schema or segment membership.
+        // Skip it before opening the file, even if its reader features have changed.
+        if version > target {
+            return Ok((None, target));
+        }
         let file = storage::open_regular_file(
             self.location().as_ref(),
             &layout::checkpoint_rel_path(version),
@@ -285,7 +298,7 @@ impl TransactionLogStore {
                     backtrace: Backtrace::capture(),
                 }
             })?;
-        Ok((Some(state), current))
+        Ok((Some(state), target))
     }
 }
 

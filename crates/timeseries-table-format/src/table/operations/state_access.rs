@@ -9,6 +9,7 @@ use crate::{
     table::{TableError, TimeSeriesTable},
     transaction_log::{
         CommitError, CommitHistoryEntry, IndexSpec, SnapshotRetention, TableKind, TableState,
+        TransactionLogStore,
     },
 };
 
@@ -55,17 +56,26 @@ impl TimeSeriesTable {
     /// Return the oldest version still retained by applied vacuum, including on a stale handle.
     /// An existing table with no published retention boundary starts at version 1.
     pub async fn oldest_retained_version(&self) -> Result<u64, TableError> {
-        self.log
-            .load_oldest_retained_version()
+        Self::load_oldest_retained(&self.log).await
+    }
+
+    async fn load_oldest_retained(log: &TransactionLogStore) -> Result<u64, TableError> {
+        log.load_oldest_retained_version()
             .await
             .map_err(TableStateAccessError::from)
             .context(crate::table::error::StateAccessSnafu)
     }
 
     /// Check this handle's version and return the oldest retained version.
-    pub(super) async fn ensure_snapshot_retained(&self) -> Result<u64, TableError> {
-        let oldest = self.oldest_retained_version().await?;
-        let version = self.state.version;
+    pub(crate) async fn ensure_snapshot_retained(&self) -> Result<u64, TableError> {
+        Self::ensure_version_retained(&self.log, self.state.version).await
+    }
+
+    pub(super) async fn ensure_version_retained(
+        log: &TransactionLogStore,
+        version: u64,
+    ) -> Result<u64, TableError> {
+        let oldest = Self::load_oldest_retained(log).await?;
         if version < oldest {
             return Err(TableStateAccessError::SnapshotExpired { version, oldest })
                 .context(crate::table::error::StateAccessSnafu);

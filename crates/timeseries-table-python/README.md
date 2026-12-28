@@ -20,24 +20,25 @@ DataFusion SQL. Query results are returned as `pyarrow.Table` objects.
 - Small-file compaction through `table.compact()`, including on tables without entity columns
 - Dry-run and apply vacuum modes for expired unreferenced table-managed files
 - DataFusion SQL over managed tables and standalone Parquet data
+- [Time travel](https://mag1cfrog.github.io/timeseries-table-format/guides/time_travel/) with `session.register_tstable("prices", root, version=42)`
 - Materialized and streaming Arrow result APIs
 - Explicit nullable-column addition through `table.add_columns(pyarrow.Schema)`
 - Atomic keyed value updates through `table.update_rows(source, columns=..., expected_version=...)`
 
-The current release does not support column dropping/renaming, automatic schema merging, row insertion/deletion through updates, merges,
-or time-travel queries.
+The current release does not support column dropping/renaming, automatic schema merging, row insertion/deletion through updates, or general merges.
 
 `add_columns` adds new nullable top-level fields after the first successful append establishes
 the schema. Historical rows read as null without rewriting data; later appends may omit nullable
 payload fields while retaining all keys and matching the types/nullability of provided fields.
-Replace SQL registrations with `Session.register_tstable` after adding columns. See the
+Re-register with `Session.register_tstable` to query newly added columns. See the
 [guide and runnable example](https://mag1cfrog.github.io/timeseries-table-format/guides/add_nullable_columns/).
 
 `update_rows` backfills or overwrites selected existing fields using complete entity and raw
 index keys. Capture the source version before reading and computing assignments; any intervening
 commit conflicts. The operation consumes Arrow batches incrementally and rewrites affected
 segments in one transaction. Explicit null clears a nullable destination, and unselected fields
-remain unchanged. Newly planned SQL queries see value changes without re-registration.
+remain unchanged. SQL registrations that follow new commits pick up the changes
+automatically. A registration with a fixed version keeps the original values.
 See the [update guide and runnable example](https://mag1cfrog.github.io/timeseries-table-format/guides/update_rows/)
 for error handling, report semantics, and scratch/rewrite costs.
 

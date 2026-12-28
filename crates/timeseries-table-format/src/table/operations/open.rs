@@ -4,7 +4,7 @@ use snafu::{ResultExt, Snafu};
 
 use crate::{
     storage::TableLocation,
-    table::{TableError, TimeSeriesTable},
+    table::{TableError, TableSnapshot, TimeSeriesTable, error::OpenSnafu},
     transaction_log::{CommitError, TableKind, TransactionLogStore},
 };
 
@@ -13,6 +13,10 @@ use crate::{
 #[snafu(module, visibility(pub(crate)))]
 #[non_exhaustive]
 pub enum OpenTableError {
+    /// Version zero denotes an uninitialized table.
+    #[snafu(display("Snapshot version must be at least 1"))]
+    InvalidVersion,
+
     /// The table location contains no commits.
     #[snafu(display("Cannot open table with no commits"))]
     EmptyTable,
@@ -35,6 +39,25 @@ pub enum OpenTableError {
 
 impl TimeSeriesTable {
     /// Open an existing time-series table at the given location.
+    pub async fn open(location: TableLocation) -> Result<Self, TableError> {
+        Self::open_selected(location, None).await
+    }
+
+    /// Open a read-only snapshot at a published version, starting at 1.
+    ///
+    /// The version stays fixed even if it was the latest when opened. Opening a
+    /// snapshot does not prevent vacuum from expiring it. An expired version
+    /// returns [`crate::TableStateAccessError::SnapshotExpired`]. A version ahead
+    /// of CURRENT returns [`CommitError::VersionNotFound`] through [`OpenTableError::Commit`].
+    pub async fn open_at_version(
+        location: TableLocation,
+        version: u64,
+    ) -> Result<TableSnapshot, TableError> {
+        Self::open_selected(location, Some(version))
+            .await
+            .map(TableSnapshot)
+    }
+
     #[tracing::instrument(
         name = "table.open",
         target = "timeseries_table_format::table",
@@ -46,29 +69,65 @@ impl TimeSeriesTable {
             outcome = tracing::field::Empty
         )
     )]
-    pub async fn open(location: TableLocation) -> Result<Self, TableError> {
-        let result: Result<Self, OpenTableError> = async {
+    async fn open_selected(
+        location: TableLocation,
+        requested: Option<u64>,
+    ) -> Result<Self, TableError> {
+        let result: Result<Self, TableError> = async {
             let log = TransactionLogStore::new(location);
-            let current_version = log
-                .load_current_version()
-                .await
-                .map_err(OpenTableError::from)?;
-            tracing::Span::current().record("table_version", current_version);
-            if current_version == 0 {
-                return Err(OpenTableError::EmptyTable);
+            let span = tracing::Span::current();
+            if let Some(version) = requested {
+                span.record("table_version", version);
+                if version == 0 {
+                    return Err(OpenTableError::InvalidVersion).context(OpenSnafu);
+                }
+                Self::ensure_version_retained(&log, version).await?;
+            } else {
+                // Probe CURRENT before any checkpoint paths. The CLI distinguishes
+                // an empty root from an inaccessible table using this read.
+                let current = log
+                    .load_current_version()
+                    .await
+                    .map_err(OpenTableError::from)
+                    .context(OpenSnafu)?;
+                span.record("table_version", current);
+                if current == 0 {
+                    return Err(OpenTableError::EmptyTable).context(OpenSnafu);
+                }
             }
 
+            // Replay reads CURRENT after the checkpoint pointer so a concurrent
+            // publisher cannot make a valid checkpoint appear too new.
             let state = log
-                .rebuild_table_state()
+                .rebuild_through(requested)
                 .await
-                .map_err(OpenTableError::from)?;
-            let index = match &state.table_meta.kind {
-                TableKind::TimeSeries(index) => index.clone(),
-                kind => return Err(OpenTableError::NotTimeSeries { kind: kind.clone() }),
+                .map_err(|error| match error {
+                    CommitError::UninitializedTableState { .. }
+                    | CommitError::VersionNotFound { current: 0, .. } => {
+                        span.record("table_version", 0_u64);
+                        OpenTableError::EmptyTable
+                    }
+                    other => OpenTableError::from(other),
+                })
+                .context(OpenSnafu)?;
+            span.record("table_version", state.version);
+            let TableKind::TimeSeries(index) = &state.table_meta.kind else {
+                return Err(OpenTableError::NotTimeSeries {
+                    kind: state.table_meta.kind.clone(),
+                })
+                .context(OpenSnafu);
             };
-            tracing::Span::current().record("index_kind", index.kind.name());
+            span.record("index_kind", index.kind.name());
 
-            Ok(Self { log, state, index })
+            // Vacuum may have advanced during a long replay.
+            if requested.is_some() {
+                Self::ensure_version_retained(&log, state.version).await?;
+            }
+            Ok(Self {
+                log,
+                index: index.clone(),
+                state,
+            })
         }
         .await;
         tracing::Span::current().record(
@@ -79,7 +138,7 @@ impl TimeSeriesTable {
                 "failed"
             },
         );
-        result.context(crate::table::error::OpenSnafu)
+        result
     }
 }
 

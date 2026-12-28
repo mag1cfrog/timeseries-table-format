@@ -77,6 +77,27 @@ replay starts at commit 1. An invalid pointer, a missing or unreadable published
 checkpoint, or a missing subsequent commit causes the read to fail. Empty logs return
 `OpenTableError::EmptyTable` inside `TableError::Open`.
 
+### Read a historical version
+
+```rust
+let snapshot = TimeSeriesTable::open_at_version(location, 42).await?;
+let history = snapshot.history(Some(1)).await?;
+let rows = snapshot.scan_range(start, end).await?;
+```
+
+`TableSnapshot` exposes the schema, segment set, deletion vectors and coverage at the
+requested version. It supports the same range, entity and coverage queries as a table
+handle. Its history stops at the selected commit. It has no write or refresh methods.
+
+The reader uses the published checkpoint if its version is at or before the target.
+Otherwise it replays from commit 1. On S3 it follows published parent links from
+`CURRENT`. A newer checkpoint never supplies an older snapshot's schema.
+
+Check `oldest_retained_version().await?` on a live table to find the retention boundary.
+Opening a historical snapshot and starting a scan or coverage query each check retention.
+Vacuum can still expire a version during a scan. Keep the retention window long enough
+for readers to finish.
+
 ### Write a checkpoint
 
 Call `write_checkpoint` from Rust after a batch of commits when you want to shorten
@@ -231,12 +252,13 @@ clean owned replacements and leave this handle unchanged. `CommitError::Ambiguou
 preserves potentially referenced files and leaves the handle unchanged: reopen and reconcile
 before deciding whether another attempt is needed.
 
-Old handles and already planned scans keep their snapshots. Reopened/refreshed handles and
-newly planned DataFusion queries see replacements; existing SQL registrations need no change
-because the schema is unchanged. Coverage, metadata, and required features are unchanged;
-updates introduce no reader/writer feature. Existing nullable-column requirements still apply.
+Old handles, fixed-version registrations and already planned scans keep their snapshots.
+Refreshing a table or opening the latest version reveals the replacements. DataFusion
+registrations that follow new commits pick up updates automatically because the schema
+stays the same. Updates preserve coverage, metadata and required reader/writer features.
+Existing nullable-column requirements still apply.
 Vacuum protects source files and sidecars used by retained snapshots. Choose a retention
-window long enough for active readers and writers. Updates do not introduce snapshot expiration. The Python adapter is a separate task.
+window long enough for active readers and writers. Only an applied vacuum can expire older snapshots.
 
 ## Error behavior (high level)
 - Missing coverage snapshot when segments exist yields a clear error.

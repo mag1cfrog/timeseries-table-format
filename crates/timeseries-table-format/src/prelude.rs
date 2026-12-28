@@ -11,7 +11,7 @@ pub use crate::{
     IntoRecordBatchReader, KeepExistingAppendReport, LogicalDataType, LogicalField, LogicalSchema,
     OpenTableError, OptimizeBudget, OptimizeError, OptimizeOutcome, OptimizePlan, OptimizeReport,
     ParquetCompression, ParseTimeIndexGranularityError, ScanError, SchemaEvolutionError,
-    TableError, TableLocation, TableMeta, TableProtocolError, TableStateAccessError,
+    TableError, TableLocation, TableMeta, TableProtocolError, TableSnapshot, TableStateAccessError,
     TimeIndexGranularity, TimeSeriesTable, UpdateKey, UpdateKeyValue, UpdateKeyViolation,
     UpdatePreparationError, UpdateRewriteError, UpdateRowsError, UpdateRowsReport, VacuumArtifact,
     VacuumArtifactDisposition, VacuumArtifactReason, VacuumError, VacuumMode, VacuumReport,

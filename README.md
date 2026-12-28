@@ -43,6 +43,7 @@ have at most one visible row per interval in a snapshot.
 |---|---|
 | Know whether a time range is covered | Coverage indexes and gap queries |
 | Enforce one row per identity and interval | Validation within and across appends |
+| Reproduce a query after a correction | [Time travel by table version](docs-site/docs/guides/time_travel.md) |
 | Query many Parquet segments | DataFusion SQL with segment pruning |
 | Inspect or remove interrupted-write artifacts | Retention-aware vacuum with dry-run and apply modes |
 | Run without Spark or a database server | Rust core, Python package, and CLI |
@@ -120,7 +121,7 @@ existing columns by complete row key; see the
 [Rust update guide](crates/timeseries-table-format/ENGINE.md#keyed-row-updates-rust).
 Rust, Python, and the CLI can compact small Parquet files per entity or across a table without entity columns.
 It does not yet support column dropping/renaming,
-automatic schema merging, row insertion through updates, merges, or time-travel queries.
+automatic schema merging, row insertion through updates, or general merges.
 
 For design details, read [How I built this](docs/blog/how-i-built-this/how-i-built-this.md)
 or view the [architecture diagram](docs/assets/high-level-architecture.png).

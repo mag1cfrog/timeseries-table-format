@@ -264,3 +264,40 @@ async fn replay_rejects_a_checkpoint_fifo_with_or_without_a_symlink() -> TestRes
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn historical_replay_uses_only_applicable_checkpoints_and_commits() -> TestResult {
+    let (tmp, store) = create_test_log_store();
+    let table = TimeSeriesTable::create(store.location().clone(), sample_table_meta()).await?;
+    let mut states = vec![table.state().clone()];
+    for version in 2..=4 {
+        store
+            .commit_with_expected_version(
+                version - 1,
+                vec![LogAction::AddSegment(sample_segment(
+                    &format!("s{version}"),
+                    version.try_into()?,
+                ))],
+            )
+            .await?;
+        states.push(store.rebuild_table_state().await?);
+        if version == 2 {
+            table.write_checkpoint().await?;
+        }
+    }
+    assert!(matches!(
+        store.rebuild_through(Some(5)).await,
+        Err(CommitError::VersionNotFound {
+            version: 5,
+            current: 4
+        })
+    ));
+    // A later commit must not be decoded when opening an older version.
+    fs::write(tmp.path().join(layout::commit_rel_path(4)), b"bad")?;
+    assert_eq!(store.rebuild_through(Some(1)).await?, states[0]);
+    fs::remove_file(tmp.path().join(layout::commit_rel_path(1)))?;
+    assert_eq!(store.rebuild_through(Some(2)).await?, states[1]);
+    assert_eq!(store.rebuild_through(Some(3)).await?, states[2]);
+    assert!(store.rebuild_through(Some(4)).await.is_err());
+    Ok(())
+}

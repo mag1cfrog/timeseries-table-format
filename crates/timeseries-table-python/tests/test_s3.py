@@ -371,3 +371,24 @@ def test_s3_publication_interruption(root, fault):
                 writer.join()
             server.shutdown()
             thread.join()
+
+
+def test_query_retained_s3_versions_after_revisions(root):
+    table = create(root)
+    table.append(batch([1, 2]))
+    old = ttf.TimeSeriesTable.open(root, version=2)
+    table.append(batch([2, 3]), on_existing="keep_new")
+    table.optimize()
+    session = ttf.Session()
+    session.register_tstable("initial", old.root(), version=old.version())
+    session.register_tstable("revised", root, version=3)
+    assert session.sql("select tick from initial order by tick").to_pydict() == {
+        "tick": [1, 2]
+    }
+    assert session.sql("select tick from revised order by tick").to_pydict() == {
+        "tick": [1, 2, 3]
+    }
+    assert [entry.version for entry in old.history()] == [2, 1]
+    table.vacuum(datetime.now(timezone.utc), apply=True)
+    with pytest.raises(ttf.SnapshotExpiredError):
+        session.sql("select * from initial")

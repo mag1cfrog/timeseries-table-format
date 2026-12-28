@@ -1,6 +1,18 @@
 # DataFusion integration
 
-Rust `TimeSeriesTable::update_rows` keeps the schema unchanged. Queries planned after a
+To query a fixed version, open a retained snapshot and register it under its own name.
+
+```rust
+let snapshot = TimeSeriesTable::open_at_version(location, 42).await?;
+let provider = TsTableProvider::try_from_snapshot(snapshot)?;
+ctx.register_table("prices_v42", Arc::new(provider))?;
+```
+
+Each scan checks retention and reads the selected schema and rows. A later schema
+change leaves this registration unchanged. With `TsTableProvider::try_new`, queries follow
+new commits instead.
+
+Rust `TimeSeriesTable::update_rows` keeps the schema unchanged. Live queries planned after a
 successful update refresh the registered provider's snapshot and see replacement values
 without re-registration. A physical scan planned before the update still reads the original
 files. If [vacuum](CLI.md) expires that snapshot and removes a file before the scan reads

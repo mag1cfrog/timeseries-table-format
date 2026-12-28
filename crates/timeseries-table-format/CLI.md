@@ -338,6 +338,7 @@ tstable query \
 |------|----------|-------------|
 | `--table` | Yes | Path to the table |
 | `--sql` | Yes | SQL query to execute |
+| `--version` | | Query a retained version (starting at 1). Defaults to the latest version. |
 | `--max-rows` | | Preview up to this many rows (default 10). Use `0` to hide preview rows. |
 | `--format` | | Output format: `csv` (default) or `jsonl` |
 | `--output` | | Write all result rows to a file. The preview and summary still appear on stdout. |
@@ -367,6 +368,9 @@ WHERE counter >= CAST('9223372036854775808' AS BIGINT UNSIGNED)
 **Examples:**
 
 ```bash
+# Query the schema and rows at version 42
+tstable query --table ./stocks --version 42 --sql "SELECT * FROM stocks LIMIT 10"
+
 # Show the total row count without displaying result rows
 tstable query \
   --table ./stocks \

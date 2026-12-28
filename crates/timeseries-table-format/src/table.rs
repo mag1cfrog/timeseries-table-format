@@ -6,6 +6,9 @@
 pub mod compaction;
 mod error;
 mod operations;
+mod snapshot;
+
+pub use snapshot::TableSnapshot;
 
 pub use compaction::CompactError;
 pub use operations::append;

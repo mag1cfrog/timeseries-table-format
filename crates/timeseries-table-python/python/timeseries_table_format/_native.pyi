@@ -29,6 +29,14 @@ class TimeseriesTableError(Exception):
 
 class StorageError(TimeseriesTableError): ...
 
+class SnapshotExpiredError(TimeseriesTableError):
+    version: int
+    oldest: int
+
+class VersionNotFoundError(TimeseriesTableError):
+    version: int
+    current: int
+
 class ConflictError(TimeseriesTableError):
     expected: int
     found: int
@@ -326,7 +334,9 @@ class Session:
         """
         ...
 
-    def register_tstable(self, name: str, table_root: str) -> None:
+    def register_tstable(
+        self, name: str, table_root: str, *, version: int | None = None
+    ) -> None:
         """Register a time-series table under a name for SQL queries.
 
         Parameters
@@ -335,6 +345,8 @@ class Session:
             SQL table name to register under.
         table_root:
             Local directory or S3 URI containing the table.
+        version:
+            Keep queries on this retained version. Omit to track new commits.
 
         Notes
         -----
@@ -430,6 +442,14 @@ class Session:
         """
         ...
 
+class TableSnapshot:
+    """Read-only view of a retained table version."""
+
+    def root(self) -> str: ...
+    def version(self) -> int: ...
+    def history(self, limit: int | None = None) -> list[CommitHistoryEntry]: ...
+    def index_spec(self) -> dict[str, object]: ...
+
 class TimeSeriesTable:
     @classmethod
     def create(
@@ -467,9 +487,16 @@ class TimeSeriesTable:
         """
         ...
 
+    @overload
     @classmethod
-    def open(cls, table_root: str) -> TimeSeriesTable:
-        """Open an existing time-series table at `table_root`."""
+    def open(cls, table_root: str, *, version: None = None) -> TimeSeriesTable:
+        """Open the latest published table."""
+        ...
+
+    @overload
+    @classmethod
+    def open(cls, table_root: str, *, version: int) -> TableSnapshot:
+        """Open a read-only snapshot at a retained version, starting at 1."""
         ...
 
     @overload

@@ -217,7 +217,10 @@ async fn provider_cache_is_primed_from_snapshot() -> DFResult<()> {
     reset_rebuild_table_state_count();
     let provider = TsTableProvider::try_new(Arc::new(table))?;
 
-    let _state = provider.latest_state().await?;
+    let SnapshotMode::Latest(cache) = &provider.mode else {
+        unreachable!("a live table must track the latest version");
+    };
+    let _state = provider.latest_state(cache).await?;
     assert_eq!(rebuild_table_state_count(), 0);
 
     Ok(())
@@ -251,15 +254,13 @@ async fn provider_scan_refresh_allows_unknown_writer_features() -> DFResult<()> 
     let session = SessionContext::new().state();
     provider.scan(&session, None, &[], None).await?;
 
-    let cache = provider.cache.read().await;
-    assert_eq!(cache.version, Some(2));
+    let SnapshotMode::Latest(cache) = &provider.mode else {
+        unreachable!("a live table must track the latest version");
+    };
+    let cache = cache.read().await;
+    assert_eq!(cache.version, 2);
     assert_eq!(
-        cache
-            .state
-            .as_ref()
-            .expect("refreshed state")
-            .table_meta
-            .required_writer_features(),
+        cache.table_meta.required_writer_features(),
         &["future_writer".to_string()].into_iter().collect()
     );
     Ok(())

@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -51,6 +52,7 @@ pub trait Engine: Send + Sync + 'static {
     /// Prepare a reusable session (e.g., for interactive shells).
     async fn prepare_session(
         &self,
+        version: Option<NonZeroU64>,
     ) -> Result<Box<dyn QuerySession<Error = Self::Error>>, Self::Error>;
 
     /// Prepare a session using an existing table snapshot, avoiding log replay.
@@ -59,7 +61,7 @@ pub trait Engine: Send + Sync + 'static {
         table: &TimeSeriesTable,
     ) -> Result<Box<dyn QuerySession<Error = Self::Error>>, Self::Error> {
         let _ = table;
-        self.prepare_session().await
+        self.prepare_session(None).await
     }
 }
 
@@ -225,36 +227,31 @@ impl DataFusionEngine {
         }
     }
 
-    async fn prepare_session_internal(&self) -> CliResult<DataFusionSession> {
+    async fn prepare_session_internal(
+        &self,
+        version: Option<NonZeroU64>,
+    ) -> CliResult<DataFusionSession> {
         let location = parse_table_root(&self.table_root)?;
-
-        let table = TimeSeriesTable::open(location)
-            .await
-            .context(OpenTableSnafu {
-                table: self.table_root.display().to_string(),
-            })?;
-
-        let table = Arc::new(table);
-        let provider = TsTableProvider::try_new(table).context(DataFusionSnafu)?;
-
-        let ctx = SessionContext::new_with_config(default_session_config());
-
-        ctx.register_table(self.table_name.as_str(), Arc::new(provider))
-            .context(DataFusionSnafu)?;
-
-        Ok(DataFusionSession {
-            ctx,
-            table_name: self.table_name.clone(),
-        })
+        let context = OpenTableSnafu {
+            table: self.table_root.display().to_string(),
+        };
+        let provider = match version {
+            Some(version) => {
+                let snapshot = TimeSeriesTable::open_at_version(location, version.get())
+                    .await
+                    .context(context)?;
+                TsTableProvider::try_from_snapshot(snapshot)
+            }
+            None => {
+                let table = TimeSeriesTable::open(location).await.context(context)?;
+                TsTableProvider::try_new(Arc::new(table))
+            }
+        }
+        .context(DataFusionSnafu)?;
+        self.register_provider(provider)
     }
 
-    async fn prepare_session_from_table_internal(
-        &self,
-        table: &TimeSeriesTable,
-    ) -> CliResult<DataFusionSession> {
-        let table = Arc::new(table.clone());
-        let provider = TsTableProvider::try_new(table).context(DataFusionSnafu)?;
-
+    fn register_provider(&self, provider: TsTableProvider) -> CliResult<DataFusionSession> {
         let ctx = SessionContext::new_with_config(default_session_config());
 
         ctx.register_table(self.table_name.as_str(), Arc::new(provider))
@@ -396,17 +393,18 @@ impl Engine for DataFusionEngine {
 
     async fn prepare_session(
         &self,
+        version: Option<NonZeroU64>,
     ) -> Result<Box<dyn QuerySession<Error = Self::Error>>, Self::Error> {
-        Ok(Box::new(self.prepare_session_internal().await?))
+        Ok(Box::new(self.prepare_session_internal(version).await?))
     }
 
     async fn prepare_session_from_table(
         &self,
         table: &TimeSeriesTable,
     ) -> Result<Box<dyn QuerySession<Error = Self::Error>>, Self::Error> {
-        Ok(Box::new(
-            self.prepare_session_from_table_internal(table).await?,
-        ))
+        let provider =
+            TsTableProvider::try_new(Arc::new(table.clone())).context(DataFusionSnafu)?;
+        Ok(Box::new(self.register_provider(provider)?))
     }
 }
 
@@ -538,7 +536,7 @@ mod tests {
         };
 
         let sql = format!("SELECT * FROM {} ORDER BY ts", table_ident);
-        let session = engine.prepare_session().await?;
+        let session = engine.prepare_session(None).await?;
         let res = session.run_query(&sql, &opts).await?;
 
         assert_eq!(res.total_rows, total as u64);
@@ -565,7 +563,7 @@ mod tests {
             output: Some(csv_path.clone()),
             format: OutputFormat::Csv,
         };
-        let session = engine.prepare_session().await?;
+        let session = engine.prepare_session(None).await?;
         let _ = session.run_query(&sql, &opts_csv).await?;
 
         let csv_contents = std::fs::read_to_string(&csv_path)?;
@@ -581,7 +579,7 @@ mod tests {
             output: Some(jsonl_path.clone()),
             format: OutputFormat::Jsonl,
         };
-        let session = engine.prepare_session().await?;
+        let session = engine.prepare_session(None).await?;
         let _ = session.run_query(&sql, &opts_jsonl).await?;
 
         let jsonl_contents = std::fs::read_to_string(&jsonl_path)?;
@@ -613,7 +611,7 @@ mod tests {
             table_ident
         );
 
-        let session = engine.prepare_session().await?;
+        let session = engine.prepare_session(None).await?;
         let res = session.run_query(&sql, &opts).await?;
         assert_eq!(res.total_rows, total as u64);
         assert_eq!(res.preview_rows.len(), 12);
@@ -640,7 +638,7 @@ mod tests {
         };
 
         let sql = format!("SELECT * FROM {} ORDER BY ts", table_ident);
-        let session = engine.prepare_session().await?;
+        let session = engine.prepare_session(None).await?;
         let res = session.run_query(&sql, &opts).await?;
 
         assert_eq!(res.columns.len(), 7);
@@ -664,7 +662,7 @@ mod tests {
         };
 
         let sql = format!("SELECT * FROM {} ORDER BY ts", table_ident);
-        let session = engine.prepare_session().await?;
+        let session = engine.prepare_session(None).await?;
         let res = session.run_query(&sql, &opts).await?;
 
         assert!(res.elapsed.is_some());
@@ -678,7 +676,7 @@ mod tests {
         let engine = super::DataFusionEngine::new(tmp.path());
         let table_name = default_table_name(tmp.path());
 
-        let session = engine.prepare_session().await?;
+        let session = engine.prepare_session(None).await?;
         assert_eq!(session.table_name(), Some(table_name.as_str()));
 
         Ok(())
@@ -691,7 +689,7 @@ mod tests {
         let (tmp, _total) = build_table_with_rows(2).await?;
 
         let engine = super::DataFusionEngine::new(tmp.path());
-        let session = engine.prepare_session().await?;
+        let session = engine.prepare_session(None).await?;
 
         // Should be able to query after prepare_session
         assert!(session.table_name().is_some());

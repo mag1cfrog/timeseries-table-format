@@ -9,6 +9,8 @@ error with a single `except ttf.TimeseriesTableError`.
 TimeseriesTableError
 |-- StorageError                - filesystem or I/O problem
 |   `-- VacuumApplyError        - vacuum stopped after apply began
+|-- SnapshotExpiredError        - vacuum expired the selected version
+|-- VersionNotFoundError        - requested version is newer than the table
 |-- ConflictError               - concurrent table metadata modification
 |-- IndexIntervalOverlapError   - incoming interval conflicts with committed data
 |-- DuplicateIndexIntervalError - incoming rows duplicate an identity and interval
@@ -17,6 +19,10 @@ TimeseriesTableError
 ```
 
 ## When you'll see each error
+
+For [historical queries](../guides/time_travel.md), `SnapshotExpiredError`
+reports `version` and `oldest`. `VersionNotFoundError` reports `version`
+and `current`. Both inherit from `TimeseriesTableError`.
 
 **`StorageError`** - a local or S3 operation failed. Check the reported path, the
 existence of the object and your access permissions.
@@ -111,6 +117,14 @@ SQL error (syntax error, type error, unknown column, etc.).
       show_source: false
 
 ::: timeseries_table_format.VacuumApplyError
+    options:
+      show_source: false
+
+::: timeseries_table_format.SnapshotExpiredError
+    options:
+      show_source: false
+
+::: timeseries_table_format.VersionNotFoundError
     options:
       show_source: false
 

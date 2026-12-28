@@ -63,7 +63,8 @@ mod _native {
     use crate::{
         exceptions::{
             ConflictError, DataFusionError, DuplicateIndexIntervalError, IndexIntervalOverlapError,
-            SchemaMismatchError, StorageError, TimeseriesTableError, VacuumApplyError,
+            SchemaMismatchError, SnapshotExpiredError, StorageError, TimeseriesTableError,
+            VacuumApplyError, VersionNotFoundError,
         },
         tokio_runner,
     };
@@ -873,6 +874,8 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
         ///     SQL table name to register under.
         /// table_root:
         ///     Local directory or S3 URI containing the table.
+        /// version:
+        ///     Fix all queries to this retained version. Omit to follow new commits.
         ///
         /// Notes
         /// -----
@@ -890,11 +893,13 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
         ///     If opening the table fails. The exception includes a `table_root` attribute.
         /// DataFusionError:
         ///     If provider creation or registration fails.
+        #[pyo3(signature = (name, table_root, *, version=None))]
         fn register_tstable(
             &self,
             py: Python<'_>,
             name: String,
             table_root: String,
+            version: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<()> {
             use timeseries_table_format::storage::TableLocation;
             use timeseries_table_format::table::TimeSeriesTable;
@@ -903,6 +908,7 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
                 return Err(PyValueError::new_err("name must be non-empty"));
             }
 
+            let version = version.map(|v| parse_version(v, "version")).transpose()?;
             let location = TableLocation::parse(&table_root)
                 .map_err(|err| storage_error_to_py_with_root(py, &table_root, err))?;
 
@@ -920,16 +926,23 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
                 py,
                 self.rt.as_ref(),
                 async move {
-                    // 1) IO: open table (async)
-                    let table = TimeSeriesTable::open(location)
-                        .await
-                        .map_err(RegisterTsTableError::Table)?;
+                    let provider = match version {
+                        Some(version) => {
+                            let snapshot = TimeSeriesTable::open_at_version(location, version)
+                                .await
+                                .map_err(RegisterTsTableError::Table)?;
+                            TsTableProvider::try_from_snapshot(snapshot)
+                        }
+                        None => {
+                            let table = TimeSeriesTable::open(location)
+                                .await
+                                .map_err(RegisterTsTableError::Table)?;
+                            TsTableProvider::try_new(Arc::new(table))
+                        }
+                    }
+                    .map_err(RegisterTsTableError::DataFusion)?;
 
-                    // 2) provider creation (sync)
-                    let provider = TsTableProvider::try_new(Arc::new(table))
-                        .map_err(RegisterTsTableError::DataFusion)?;
-
-                    // 3) atomic-ish replace (serialize this section per Session)
+                    // Serialize replacements per Session.
                     let provider: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(provider);
 
                     let _permit = sema.acquire_owned().await.map_err(|_| {
@@ -2004,6 +2017,114 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         now.trunc_subsecs(6) - TimeDelta::days(i64::from(CoreTable::DEFAULT_VACUUM_RETENTION_DAYS))
     }
 
+    fn parse_version(value: &Bound<'_, PyAny>, name: &str) -> PyResult<u64> {
+        if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+            return Err(PyTypeError::new_err(format!(
+                "{name} must be an integer, excluding bool"
+            )));
+        }
+        value
+            .extract::<u64>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!("{name} must be in 1..=18446744073709551615"))
+            })
+    }
+
+    fn read_history(
+        py: Python<'_>,
+        root: &str,
+        spec: &timeseries_table_format::IndexSpec,
+        future: impl Future<
+            Output = Result<
+                Vec<timeseries_table_format::transaction_log::CommitHistoryEntry>,
+                timeseries_table_format::TableError,
+            >,
+        > + Send,
+    ) -> PyResult<Vec<CommitHistoryEntry>> {
+        let rt = tokio_runner::global_runtime()?;
+        let entries = tokio_runner::run_blocking_map_err(py, rt.as_ref(), future, |py, error| {
+            table_error_to_py_with_root(py, root, &spec.entity_columns, error)
+        })?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| CommitHistoryEntry {
+                version: entry.version,
+                timestamp: entry.timestamp,
+                operation: entry.operation,
+                commit_metadata: entry.commit_metadata,
+            })
+            .collect())
+    }
+
+    fn index_dict<'py>(
+        py: Python<'py>,
+        spec: &timeseries_table_format::IndexSpec,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use timeseries_table_format::transaction_log::IndexKind;
+
+        let d = PyDict::new(py);
+        d.set_item("index_column", spec.column.clone())?;
+        d.set_item("entity_columns", spec.entity_columns.clone())?;
+        d.set_item("index_type", spec.kind.name())?;
+        match &spec.kind {
+            IndexKind::Timestamp {
+                index_granularity,
+                timezone,
+            } => {
+                d.set_item("index_granularity", index_granularity.to_string())?;
+                d.set_item("timezone", timezone.clone())?;
+            }
+            IndexKind::Int64 { index_granularity } | IndexKind::UInt64 { index_granularity } => {
+                d.set_item("index_granularity", index_granularity.get())?;
+            }
+        }
+
+        Ok(d)
+    }
+
+    /// Read-only view of a single published version. Use Session.register_tstable
+    /// with the same root and version to query its rows.
+    #[pyclass(frozen)]
+    struct TableSnapshot {
+        inner: timeseries_table_format::TableSnapshot,
+        table_root: String,
+    }
+
+    #[pymethods]
+    impl TableSnapshot {
+        /// Return the local path or S3 URI.
+        fn root(&self) -> &str {
+            &self.table_root
+        }
+
+        /// Return the fixed version selected at open.
+        fn version(&self) -> u64 {
+            self.inner.version()
+        }
+
+        /// Return commits through this version, newest first.
+        #[pyo3(signature = (limit=None))]
+        fn history(
+            &self,
+            py: Python<'_>,
+            limit: Option<usize>,
+        ) -> PyResult<Vec<CommitHistoryEntry>> {
+            read_history(
+                py,
+                &self.table_root,
+                self.inner.index_spec(),
+                self.inner.history(limit),
+            )
+        }
+
+        /// Return the ordered index definition for this version.
+        fn index_spec<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            index_dict(py, self.inner.index_spec())
+        }
+    }
+
     /// Time-series table rooted at a local directory or an S3 URI.
     ///
     /// Use `TimeSeriesTable` for table lifecycle operations (create/open/append Arrow data). For SQL
@@ -2207,40 +2328,38 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             })
         }
 
+        /// Open the latest table or a read-only TableSnapshot at a retained version.
+        /// The version starts at 1. Vacuum can expire an open snapshot.
         #[classmethod]
-        /// Open an existing time-series table at `table_root`.
-        ///
-        /// Raises
-        /// ------
-        /// TimeseriesTableError:
-        ///     If opening fails. The exception includes a `table_root` attribute.
-        fn open(_cls: &Bound<'_, PyType>, py: Python<'_>, table_root: String) -> PyResult<Self> {
-            use crate::tokio_runner;
-
-            use timeseries_table_format::{storage::TableLocation, table::TableError};
-
-            let table_root_for_err = table_root.clone();
-            let location = TableLocation::parse(&table_root)
-                .map_err(|err| storage_error_to_py_with_root(py, &table_root_for_err, err))?;
+        #[pyo3(signature = (table_root, *, version=None))]
+        fn open<'py>(
+            _cls: &Bound<'py, PyType>,
+            py: Python<'py>,
+            table_root: String,
+            version: Option<&Bound<'py, PyAny>>,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            let version = version.map(|v| parse_version(v, "version")).transpose()?;
+            let location = timeseries_table_format::TableLocation::parse(&table_root)
+                .map_err(|err| storage_error_to_py_with_root(py, &table_root, err))?;
             let rt = tokio_runner::global_runtime()?;
-            let table_root_for_err_cp = table_root_for_err.clone();
-
+            let map_error =
+                |py: Python<'_>, err| table_error_to_py_with_root(py, &table_root, &[], err);
+            if let Some(version) = version {
+                let inner = tokio_runner::run_blocking_map_err(
+                    py,
+                    rt.as_ref(),
+                    CoreTable::open_at_version(location, version),
+                    map_error,
+                )?;
+                return Ok(Bound::new(py, TableSnapshot { inner, table_root })?.into_any());
+            }
             let inner = tokio_runner::run_blocking_map_err(
                 py,
                 rt.as_ref(),
-                async move {
-                    let table =
-                        timeseries_table_format::table::TimeSeriesTable::open(location).await?;
-
-                    Ok::<_, TableError>(table)
-                },
-                move |py, err| table_error_to_py_with_root(py, &table_root_for_err_cp, &[], err),
+                CoreTable::open(location),
+                map_error,
             )?;
-
-            Ok(Self {
-                inner,
-                table_root: table_root_for_err,
-            })
+            Ok(Bound::new(py, Self { inner, table_root })?.into_any())
         }
 
         /// Return the table root path.
@@ -2265,29 +2384,12 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             py: Python<'_>,
             limit: Option<usize>,
         ) -> PyResult<Vec<CommitHistoryEntry>> {
-            let rt = tokio_runner::global_runtime()?;
-            let entries = tokio_runner::run_blocking_map_err(
+            read_history(
                 py,
-                rt.as_ref(),
+                &self.table_root,
+                self.inner.index_spec(),
                 self.inner.history(limit),
-                |py, error| {
-                    table_error_to_py_with_root(
-                        py,
-                        &self.table_root,
-                        &self.inner.index_spec().entity_columns,
-                        error,
-                    )
-                },
-            )?;
-            Ok(entries
-                .into_iter()
-                .map(|entry| CommitHistoryEntry {
-                    version: entry.version,
-                    timestamp: entry.timestamp,
-                    operation: entry.operation,
-                    commit_metadata: entry.commit_metadata,
-                })
-                .collect())
+            )
         }
 
         /// Return the index specification as a Python dict.
@@ -2331,28 +2433,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         ///     }
         ///     ```
         fn index_spec<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-            use timeseries_table_format::transaction_log::IndexKind;
-
-            let spec = self.inner.index_spec();
-            let d = PyDict::new(py);
-            d.set_item("index_column", spec.column.clone())?;
-            d.set_item("entity_columns", spec.entity_columns.clone())?;
-            d.set_item("index_type", spec.kind.name())?;
-            match &spec.kind {
-                IndexKind::Timestamp {
-                    index_granularity,
-                    timezone,
-                } => {
-                    d.set_item("index_granularity", index_granularity.to_string())?;
-                    d.set_item("timezone", timezone.clone())?;
-                }
-                IndexKind::Int64 { index_granularity }
-                | IndexKind::UInt64 { index_granularity } => {
-                    d.set_item("index_granularity", index_granularity.get())?;
-                }
-            }
-
-            Ok(d)
+            index_dict(py, self.inner.index_spec())
         }
 
         /// Append Arrow data to the table and return its commit report.
@@ -2527,22 +2608,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                     .cast::<PySequence>()
                     .map_err(|_| PyTypeError::new_err("columns must be a sequence of strings"))?;
                 let columns = sequence.extract::<Vec<String>>()?;
-                if expected_version.is_instance_of::<PyBool>()
-                    || !expected_version.is_instance_of::<PyInt>()
-                {
-                    return Err(PyTypeError::new_err(
-                        "expected_version must be an integer, excluding bool",
-                    ));
-                }
-                let version = expected_version
-                    .extract::<u64>()
-                    .ok()
-                    .filter(|v| *v > 0)
-                    .ok_or_else(|| {
-                        PyValueError::new_err(
-                            "expected_version must be in 1..=18446744073709551615",
-                        )
-                    })?;
+                let version = parse_version(expected_version, "expected_version")?;
                 Ok((columns, version))
             };
             let (columns, version) = representation().map_err(|error| {
@@ -3527,6 +3593,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         m.add_class::<VacuumArtifact>()?;
         m.add_class::<VacuumReport>()?;
         m.add_class::<TimeSeriesTable>()?;
+        m.add_class::<TableSnapshot>()?;
 
         // Export exception types
         let py = m.py();
@@ -3535,6 +3602,14 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             py.get_type::<TimeseriesTableError>(),
         )?;
 
+        m.add(
+            "SnapshotExpiredError",
+            py.get_type::<SnapshotExpiredError>(),
+        )?;
+        m.add(
+            "VersionNotFoundError",
+            py.get_type::<VersionNotFoundError>(),
+        )?;
         m.add("StorageError", py.get_type::<StorageError>())?;
         m.add("VacuumApplyError", py.get_type::<VacuumApplyError>())?;
         m.add("ConflictError", py.get_type::<ConflictError>())?;

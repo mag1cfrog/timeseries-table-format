@@ -4,7 +4,9 @@
 
 ## Register data sources
 
-- `register_tstable(...)` registers every committed segment in a managed table root.
+- `register_tstable(name, table_root)` follows new commits. Re-register after a schema change.
+- `register_tstable(name, table_root, version=N)` fixes the schema and rows at a
+  [retained version](../guides/time_travel.md) for both `sql` and `sql_reader`.
 - `register_parquet(...)` registers an unmanaged Parquet file or directory.
 
 Both sources use the same SQL query API.

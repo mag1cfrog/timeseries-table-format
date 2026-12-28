@@ -197,12 +197,24 @@ and its `path`; it does not invent a newer observed version. Table failures pres
 Reopen and reconcile before retrying a stale or ambiguous operation. `TimeseriesTableError` with
 an ambiguous-commit diagnostic does not guarantee rollback.
 
-After adding fields, replace SQL registrations with `Session.register_tstable(name, table_root)`.
-An old registration rejects newly planned scans when it detects a schema change. See
+After adding fields, re-register with `Session.register_tstable(name, table_root)` to use the new schema.
+An existing registration that follows new commits rejects scans when it detects a schema change.
+A fixed-version registration continues to read its original schema. See
 [Add nullable columns](../guides/add_nullable_columns.md) for a complete runnable workflow and
 [Table protocol compatibility](../concepts/table_protocol.md) for unsupported-client rejection.
 
 ::: timeseries_table_format.TimeSeriesTable
+    options:
+      members: true
+      show_source: false
+
+## TableSnapshot
+
+`TimeSeriesTable.open(table_root, version=N)` returns a read-only snapshot.
+Its `history()` ends at version `N`. Omit `version` to open a writable table
+on a backend that supports writes. See [Query a historical version](../guides/time_travel.md).
+
+::: timeseries_table_format.TableSnapshot
     options:
       members: true
       show_source: false

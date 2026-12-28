@@ -32,6 +32,7 @@ enum Fault {
     VacuumBeforePublish,
     RecoveryWarnings,
     PauseMaskPublication,
+    PauseHistoricalReplay,
 }
 
 #[derive(Debug)]
@@ -100,8 +101,12 @@ impl std::fmt::Display for FaultStore {
 #[async_trait::async_trait]
 impl ObjectStore for FaultStore {
     async fn get_opts(&self, path: &Key, opts: GetOptions) -> Result<GetResult> {
-        if matches!(self.fault, Fault::PauseMaskPublication)
-            && path.as_ref() == "_timeseries_log/0000000002.published"
+        if (matches!(self.fault, Fault::PauseMaskPublication)
+            && path.as_ref() == "_timeseries_log/0000000002.published")
+            || (matches!(self.fault, Fault::PauseHistoricalReplay)
+                && path
+                    .as_ref()
+                    .starts_with("_timeseries_log/commits/0000000001-"))
         {
             self.reached.notify_one();
             self.resume.notified().await;
@@ -491,5 +496,41 @@ async fn keeps_a_newer_object_even_when_size_and_etag_match() -> TestResult {
     assert_eq!(report.retained_files, 1);
     assert!(store.batch_sizes().is_empty());
     store.inner.head(&sidecar(0)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn historical_open_rechecks_retention_after_concurrent_publication() -> TestResult {
+    use crate::TableStateAccessError;
+
+    for expire in [false, true] {
+        let store = Arc::new(FaultStore::new(Fault::PauseHistoricalReplay));
+        let writer_location = object_table(&Arc::new(store.inner.clone()));
+        let mut writer = TimeSeriesTable::create(writer_location, make_basic_table_meta()).await?;
+        writer.append(sample_batch(vec![0], vec![1.])?).await?;
+        let expected = writer.state().clone();
+
+        let pending = TimeSeriesTable::open_at_version(object_table(&store), 2);
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = store.reached.notified() => {},
+            result = &mut pending => panic!("reader did not reach replay: {result:?}"),
+        }
+        writer
+            .append_keep_new(sample_batch(vec![0], vec![2.])?)
+            .await?;
+        if expire {
+            writer.vacuum(chrono::Utc::now(), VacuumMode::Apply).await?;
+        }
+        store.resume.notify_one();
+        if expire {
+            assert!(
+                matches!(pending.await, Err(TableError::StateAccess { source })
+                if matches!(*source, TableStateAccessError::SnapshotExpired {version: 2, oldest: 3}))
+            );
+        } else {
+            assert_eq!(pending.await?.state(), &expected);
+        }
+    }
     Ok(())
 }

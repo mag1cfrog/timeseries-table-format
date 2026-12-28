@@ -58,12 +58,12 @@ pub struct TableCoveragePointer {
 /// In-memory view of table metadata and live segments, reconstructed from the log.
 ///
 /// Invariant:
-/// - `version` matches the CURRENT pointer.
+/// - `version` identifies the last commit included in this snapshot.
 /// - `table_meta` and `segments` are the result of applying all commits from
 ///   version 1 through `version` in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableState {
-    /// Latest committed version recorded in CURRENT.
+    /// Published version selected for this snapshot.
     pub version: u64,
     /// Table-level metadata reconstructed from the log.
     pub table_meta: TableMeta,
@@ -93,8 +93,17 @@ impl TransactionLogStore {
     /// Without a checkpoint, replay starts at version 1. A broken published
     /// checkpoint or missing subsequent commit is reported as an error.
     pub async fn rebuild_table_state(&self) -> Result<TableState, CommitError> {
-        let (checkpoint, current) = self.load_checkpoint_for_replay().await?;
-        self.replay_commits(checkpoint, current, None, |_, _, _, _| {})
+        self.rebuild_through(None).await
+    }
+
+    /// Replay metadata through an inclusive published version. The table layer
+    /// separately checks retention before exposing data or coverage to readers.
+    pub(crate) async fn rebuild_through(
+        &self,
+        requested: Option<u64>,
+    ) -> Result<TableState, CommitError> {
+        let (checkpoint, target) = self.load_checkpoint_for_replay(requested).await?;
+        self.replay_commits(checkpoint, target, None, |_, _, _, _| {})
             .await
             .map(|(state, _)| state)
     }
