@@ -1,6 +1,8 @@
 # DataFusion integration
 
 To query a fixed version, open a retained snapshot and register it under its own name.
+The snapshot must already have a schema. Tables that adopt a schema on the first
+append cannot register earlier versions for SQL.
 
 ```rust
 let snapshot = TimeSeriesTable::open_at_version(location, 42).await?;

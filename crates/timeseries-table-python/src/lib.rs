@@ -955,9 +955,9 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
         /// -----
         /// If `name` is already registered, it is replaced atomically (with rollback on failure).
         ///
-        /// The table must have a canonical logical schema adopted (typically after the first
-        /// successful append). If the table has never had data appended, registration may fail with
-        /// a `DataFusionError`.
+        /// Registering a version without a canonical logical schema raises
+        /// `DataFusionError`, even when a later version has data. Most tables
+        /// adopt their schema on the first successful append.
         ///
         /// Raises
         /// ------

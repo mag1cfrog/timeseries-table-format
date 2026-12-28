@@ -354,7 +354,8 @@ class Session:
         -----
         If `name` is already registered, it is replaced atomically (with rollback on failure).
         An expired version raises SnapshotExpiredError. A version above the
-        latest commit raises VersionNotFoundError.
+        latest commit raises VersionNotFoundError. A retained version without
+        a schema raises DataFusionError.
         """
         ...
 

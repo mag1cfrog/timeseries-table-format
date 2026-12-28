@@ -327,6 +327,12 @@ fn cli_query_selects_a_retained_version() -> Result<(), Box<dyn std::error::Erro
     ];
     cli()
         .args(query)
+        .args(["--version", "1"])
+        .assert()
+        .failure()
+        .stderr(contains("no canonical logical schema"));
+    cli()
+        .args(query)
         .args(["--version", "2"])
         .assert()
         .success()

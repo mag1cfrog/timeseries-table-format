@@ -243,7 +243,8 @@ enum Command {
         #[arg(long)]
         table: PathBuf,
 
-        /// Read a retained table version instead of the latest one
+        /// Read a retained version with a schema. Defaults to the latest version.
+        /// Tables created by the CLI get their schema on the first append.
         #[arg(long, value_name = "N")]
         version: Option<NonZeroU64>,
 
