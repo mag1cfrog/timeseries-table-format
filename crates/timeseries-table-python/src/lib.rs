@@ -2275,14 +2275,19 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
             let invalid = |field: &str, reason: String| {
                 let text = table_root.to_string_lossy();
-                let table_root = diagnostic_root(&text);
+                let display = diagnostic_root(&text);
                 let msg = format!(
                     "invalid {field} for index_type {index_type:?} \
-                     (table_root={table_root}): {reason}"
+                     (table_root={display}): {reason}"
                 );
                 let py_err = TimeseriesTableError::new_err(msg);
                 let exc = py_err.value(py);
-                let _ = exc.setattr("table_root", table_root);
+                let root = if display == text {
+                    table_root.clone()
+                } else {
+                    PyString::new(py, display)
+                };
+                let _ = exc.setattr("table_root", root);
                 let _ = exc.setattr("index_type", index_type.clone());
                 py_err
             };
@@ -2406,12 +2411,10 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                     map_error,
                 )?;
                 let table_root = match inner.location().storage() {
-                    timeseries_table_format::storage::StorageLocation::Local(path)
-                        if !path.as_os_str().is_ascii()
-                            || path.as_os_str() != table_root.bind(py).extract::<OsString>()? =>
-                    {
+                    timeseries_table_format::storage::StorageLocation::Local(path) => {
                         resolved_local_root(py, path)?
                     }
+                    #[allow(unreachable_patterns, reason = "The core crate can omit S3 support")]
                     _ => table_root,
                 };
                 return Ok(Bound::new(py, TableSnapshot { inner, table_root })?.into_any());

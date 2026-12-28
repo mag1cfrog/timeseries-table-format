@@ -201,6 +201,14 @@ def test_resolved_snapshot_root_preserves_filesystem_bytes(tmp_path):
     with pytest.raises(ttf.VersionNotFoundError) as exc:
         ttf.TimeSeriesTable.open(snap.root(), version=3)
     assert getattr(exc.value, "table_root") == snap.root()
+    with pytest.raises(ttf.TimeseriesTableError) as invalid:
+        ttf.TimeSeriesTable.create(
+            table_root=snap.root(),
+            index_column="tick",
+            index_type="int64",
+            index_granularity=0,
+        )
+    assert getattr(invalid.value, "table_root") == snap.root()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires byte paths and locales")
@@ -254,6 +262,13 @@ ttf.TimeSeriesTable.create(
     table_root="new-\u00fe", index_column="tick", index_type="int64", index_granularity=1
 )
 assert os.path.isdir(b"new-\xc3\xbe")
+
+# A UTF-8 alias can point to a plain ASCII directory even when the process
+# cannot encode the alias in its current filesystem encoding.
+os.rename(b"new-\xc3\xbe", b"plain")
+os.symlink(b"plain", b"alias-\xe2\x82\xac")
+snap = ttf.TimeSeriesTable.open("alias-\u20ac", version=1)
+assert os.fsencode(snap.root()) == os.getcwdb() + b"/plain"
 """,
         ],
         cwd=tmp_path,
