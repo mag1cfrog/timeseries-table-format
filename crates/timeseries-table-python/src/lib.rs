@@ -10,7 +10,7 @@ mod tokio_runner;
 mod _native {
 
     use std::collections::{BTreeMap, BTreeSet};
-    use std::ffi::{OsStr, OsString, c_char, c_void};
+    use std::ffi::{OsString, c_char, c_void};
     use std::sync::{Arc, Mutex};
 
     use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
@@ -261,7 +261,7 @@ mod _native {
 
     fn py_error_with_table_root(
         py: Python<'_>,
-        table_root: &OsStr,
+        table_root: &Py<PyString>,
         message: String,
         py_err: PyErr,
     ) -> PyErr {
@@ -271,7 +271,10 @@ mod _native {
             return e;
         }
 
-        let msg = format!("{message} (table_root={})", table_root.to_string_lossy());
+        let msg = format!(
+            "{message} (table_root={})",
+            table_root.bind(py).to_string_lossy()
+        );
         if let Err(e) = exc.setattr("args", (msg,)) {
             return e;
         }
@@ -281,7 +284,7 @@ mod _native {
 
     fn table_error_to_py_with_root(
         py: Python<'_>,
-        table_root: &OsStr,
+        table_root: &Py<PyString>,
         entity_columns: &[String],
         err: timeseries_table_format::table::TableError,
     ) -> PyErr {
@@ -312,29 +315,70 @@ mod _native {
         if root != table_root {
             let message = "Expected s3://bucket/prefix without credentials, query or fragment";
             let error = crate::error_map::new_storage_py_error(py, message.into(), Some(root));
-            return py_error_with_table_root(py, root.as_ref(), message.into(), error);
+            return py_error_with_table_root(
+                py,
+                PyString::new(py, root).as_unbound(),
+                message.into(),
+                error,
+            );
         }
         let message = err.to_string();
         let py_err = storage_error_to_py(py, &err);
-        py_error_with_table_root(py, table_root.as_ref(), message, py_err)
+        py_error_with_table_root(
+            py,
+            PyString::new(py, table_root).as_unbound(),
+            message,
+            py_err,
+        )
     }
 
-    fn parse_read_root(root: &Bound<'_, PyString>) -> PyResult<(TableLocation, OsString)> {
-        match root.extract::<String>() {
+    fn parse_table_root(root: &Bound<'_, PyString>) -> PyResult<TableLocation> {
+        // Parse URIs as Unicode. Python's filesystem encoding is only for local paths.
+        match root.to_str() {
             Ok(text) => {
-                let location = TableLocation::parse(&text)
-                    .map_err(|err| storage_error_to_py_with_root(root.py(), &text, err))?;
-                Ok((location, text.into()))
+                let location = TableLocation::parse(text)
+                    .map_err(|err| storage_error_to_py_with_root(root.py(), text, err))?;
+                if !text.is_ascii()
+                    && matches!(
+                        location.storage(),
+                        timeseries_table_format::storage::StorageLocation::Local(_)
+                    )
+                {
+                    return Ok(TableLocation::local(root.extract::<OsString>()?));
+                }
+                Ok(location)
             }
             Err(err) => {
-                // A resolved symlink can contain non-UTF-8 bytes. Round-trip Python's
-                // filesystem encoding only for absolute paths, never for URIs.
+                // Python can represent otherwise undecodable bytes with surrogateescape.
                 let path = root.extract::<OsString>()?;
                 if !std::path::Path::new(&path).is_absolute() {
                     return Err(err);
                 }
-                Ok((TableLocation::local(&path), path))
+                Ok(TableLocation::local(path))
             }
+        }
+    }
+
+    fn resolved_local_root(py: Python<'_>, path: &std::path::Path) -> PyResult<Py<PyString>> {
+        // Even valid UTF-8 bytes can name a different file under another locale.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = PyBytes::new(py, path.as_os_str().as_bytes());
+            let root = py
+                .import("os")?
+                .call_method1("fsdecode", (bytes,))?
+                .cast_into::<PyString>()?;
+            if root.extract::<OsString>()? != path.as_os_str() {
+                return Err(PyValueError::new_err(
+                    "Resolved snapshot root cannot round-trip through the filesystem encoding",
+                ));
+            }
+            Ok(root.unbind())
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(path.as_os_str().into_pyobject(py)?.unbind())
         }
     }
 
@@ -927,7 +971,7 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
             }
 
             let version = version.map(|v| parse_version(v, "version")).transpose()?;
-            let (location, table_root_for_err) = parse_read_root(table_root)?;
+            let location = parse_table_root(table_root)?;
 
             let name_for_df = name.clone();
 
@@ -990,7 +1034,7 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
                 },
                 move |py, err| match err {
                     RegisterTsTableError::Table(e) => {
-                        table_error_to_py_with_root(py, &table_root_for_err, &[], e)
+                        table_error_to_py_with_root(py, table_root.as_unbound(), &[], e)
                     }
                     RegisterTsTableError::DataFusion(e) => {
                         crate::error_map::datafusion_error_to_py(py, e)
@@ -1960,7 +2004,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
     fn vacuum_error_to_py_with_root(
         py: Python<'_>,
-        table_root: &OsStr,
+        table_root: &Py<PyString>,
         entity_columns: &[String],
         error: timeseries_table_format::table::TableError,
     ) -> PyErr {
@@ -2050,7 +2094,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
     fn read_history(
         py: Python<'_>,
-        root: &OsStr,
+        root: &Py<PyString>,
         spec: &timeseries_table_format::IndexSpec,
         future: impl Future<
             Output = Result<
@@ -2105,13 +2149,13 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
     #[pyclass(frozen)]
     struct TableSnapshot {
         inner: timeseries_table_format::TableSnapshot,
-        table_root: OsString,
+        table_root: Py<PyString>,
     }
 
     #[pymethods]
     impl TableSnapshot {
         /// Return the resolved absolute local path or S3 URI for re-registration.
-        fn root(&self) -> &OsStr {
+        fn root(&self) -> &Py<PyString> {
             &self.table_root
         }
 
@@ -2150,7 +2194,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
     #[pyclass]
     struct TimeSeriesTable {
         inner: timeseries_table_format::table::TimeSeriesTable,
-        table_root: OsString,
+        table_root: Py<PyString>,
     }
 
     impl TimeSeriesTable {
@@ -2217,7 +2261,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         fn create(
             _cls: &Bound<'_, PyType>,
             py: Python<'_>,
-            table_root: String,
+            table_root: &Bound<'_, PyString>,
             index_column: String,
             index_type: String,
             index_granularity: &Bound<'_, PyAny>,
@@ -2233,7 +2277,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             };
 
             let invalid = |field: &str, reason: String| {
-                let table_root = diagnostic_root(&table_root);
+                let text = table_root.to_string_lossy();
+                let table_root = diagnostic_root(&text);
                 let msg = format!(
                     "invalid {field} for index_type {index_type:?} \
                      (table_root={table_root}): {reason}"
@@ -2318,8 +2363,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             };
             let meta = TableMeta::new_time_series(index);
 
-            let location = TableLocation::parse(&table_root)
-                .map_err(|err| storage_error_to_py_with_root(py, &table_root, err))?;
+            let location = parse_table_root(table_root)?;
             let rt = tokio_runner::global_runtime()?;
 
             let inner = tokio_runner::run_blocking_map_err(
@@ -2332,12 +2376,12 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
 
                     Ok::<_, TableError>(table)
                 },
-                |py, err| table_error_to_py_with_root(py, table_root.as_ref(), &[], err),
+                |py, err| table_error_to_py_with_root(py, table_root.as_unbound(), &[], err),
             )?;
 
             Ok(Self {
                 inner,
-                table_root: table_root.into(),
+                table_root: table_root.clone().unbind(),
             })
         }
 
@@ -2352,7 +2396,8 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             version: Option<&Bound<'py, PyAny>>,
         ) -> PyResult<Bound<'py, PyAny>> {
             let version = version.map(|v| parse_version(v, "version")).transpose()?;
-            let (location, table_root) = parse_read_root(table_root)?;
+            let location = parse_table_root(table_root)?;
+            let table_root = table_root.clone().unbind();
             let rt = tokio_runner::global_runtime()?;
             let map_error =
                 |py: Python<'_>, err| table_error_to_py_with_root(py, &table_root, &[], err);
@@ -2365,9 +2410,9 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 )?;
                 let table_root = match inner.location().storage() {
                     timeseries_table_format::storage::StorageLocation::Local(path)
-                        if path.as_os_str() != table_root =>
+                        if path.as_os_str() != table_root.bind(py).extract::<OsString>()? =>
                     {
-                        path.as_os_str().to_owned()
+                        resolved_local_root(py, path)?
                     }
                     _ => table_root,
                 };
@@ -2383,7 +2428,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         }
 
         /// Return the table root path.
-        fn root(&self) -> &OsStr {
+        fn root(&self) -> &Py<PyString> {
             &self.table_root
         }
 
@@ -2492,7 +2537,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             on_existing: &str,
         ) -> PyResult<PythonAppendResult> {
             let py = source.py();
-            let table_root_for_err = self.table_root.clone();
+            let table_root_for_err = self.table_root.clone_ref(py);
             let entity_columns_for_err = self.inner.index_spec().entity_columns.clone();
             self.inner.ensure_append_supported().map_err(|error| {
                 table_error_to_py_with_root(py, &table_root_for_err, &entity_columns_for_err, error)
@@ -2613,7 +2658,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         ) -> PyResult<UpdateRowsReport> {
             use timeseries_table_format::TableError;
 
-            let table_root = self.table_root.clone();
+            let table_root = self.table_root.clone_ref(py);
             let entity_columns = self.inner.index_spec().entity_columns.clone();
             let map_error = |py: Python<'_>, error: TableError| {
                 table_error_to_py_with_root(py, &table_root, &entity_columns, error)
@@ -2695,7 +2740,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 AddColumnsError, LogicalSchema, SchemaEvolutionError, TableError,
             };
 
-            let table_root = self.table_root.clone();
+            let table_root = self.table_root.clone_ref(py);
             let entity_columns = self.inner.index_spec().entity_columns.clone();
             let map_error = |py: Python<'_>, error: TableError| {
                 table_error_to_py_with_root(py, &table_root, &entity_columns, error)
@@ -2914,7 +2959,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 .transpose()?
                 .unwrap_or_else(|| default_vacuum_cutoff(Utc::now()));
             let rt = tokio_runner::global_runtime()?;
-            let table_root_for_err = self.table_root.clone();
+            let table_root_for_err = self.table_root.clone_ref(py);
             let entity_columns_for_err = self.inner.index_spec().entity_columns.clone();
             let mode = if apply {
                 CoreVacuumMode::Apply

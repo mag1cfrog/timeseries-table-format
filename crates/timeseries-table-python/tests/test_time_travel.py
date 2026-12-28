@@ -196,3 +196,46 @@ def test_resolved_snapshot_root_preserves_filesystem_bytes(tmp_path):
     with pytest.raises(ttf.VersionNotFoundError) as exc:
         ttf.TimeSeriesTable.open(snap.root(), version=3)
     assert getattr(exc.value, "table_root") == snap.root()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires byte paths and locales")
+def test_snapshot_paths_do_not_collide_in_non_utf8_locale(tmp_path):
+    # The same character has different byte sequences in Latin-1 and UTF-8.
+    for tick, suffix in [(10, b"\xfe"), (20, b"\xc3\xbe")]:
+        target = tmp_path / os.fsdecode(b"prices-" + suffix)
+        target.mkdir()
+        alias = tmp_path / f"alias{tick}"
+        alias.symlink_to(target, target_is_directory=True)
+        table = create(str(alias))
+        table.append(pa.table({"tick": [tick], "symbol": ["A"]}))
+
+    # Python selects its filesystem encoding at startup. Fall back to the C
+    # locale on Linux systems without a Latin-1 locale.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            r"""
+import os
+import sys
+import timeseries_table_format as ttf
+
+assert sys.getfilesystemencoding() != "utf-8"
+session = ttf.Session()
+for tick, suffix in [(10, b"\xfe"), (20, b"\xc3\xbe")]:
+    snap = ttf.TimeSeriesTable.open(f"alias{tick}", version=2)
+    session.register_tstable("prices", snap.root(), version=2)
+    assert session.sql("select tick from prices").to_pydict() == {"tick": [tick]}
+    assert os.fsencode(snap.root()) == os.getcwdb() + b"/prices-" + suffix
+    assert ttf.TimeSeriesTable.open(snap.root(), version=2).root() == snap.root()
+""",
+        ],
+        cwd=tmp_path,
+        env=dict(
+            os.environ,
+            LC_ALL="en_GB.ISO-8859-1",
+            PYTHONUTF8="0",
+            PYTHONCOERCECLOCALE="0",
+        ),
+        check=True,
+    )
