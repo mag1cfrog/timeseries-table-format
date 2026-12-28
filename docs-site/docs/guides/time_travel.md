@@ -8,15 +8,21 @@ or S3 table. Version numbers start at 1 and belong to a single table.
 
 Resolve the local directory before opening the table. Save both `root` and
 `version` with your results so a change to the working directory or a symlink
-won't redirect a later run. For S3, use the full `s3://` URI as `root` and
-skip `Path.resolve()`.
+won't redirect a later run. For S3, set `root` to the full `s3://` URI and
+skip the local path lookup.
 
 ```python
-from pathlib import Path
+import os
+import sys
 
 import timeseries_table_format as ttf
 
-root = str(Path("prices").resolve(strict=True))
+if os.name == "posix" and sys.getfilesystemencoding() != "utf-8":
+    # Preserve the directory's exact bytes even if the symlink target is non-ASCII.
+    root = os.path.realpath(b"prices", strict=True).decode("ascii", "surrogateescape")
+else:
+    root = os.path.realpath("prices", strict=True)
+
 table = ttf.TimeSeriesTable.open(root)
 version = table.version()
 session = ttf.Session()
