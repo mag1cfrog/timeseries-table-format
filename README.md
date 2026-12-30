@@ -43,6 +43,7 @@ have at most one visible row per interval in a snapshot.
 |---|---|
 | Know whether a time range is covered | Coverage indexes and gap queries |
 | Enforce one row per identity and interval | Validation within and across appends |
+| Delete or replace a complete range | [Correct one entity in a single commit](docs-site/docs/guides/reconcile_overlapping_downloads.md#replace-a-complete-range) |
 | Reproduce a query after a correction | [Time travel by table version](docs-site/docs/guides/time_travel.md) |
 | Query many Parquet segments | DataFusion SQL with segment pruning |
 | Inspect or remove interrupted-write artifacts | Retention-aware vacuum with dry-run and apply modes |

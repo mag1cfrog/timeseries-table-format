@@ -60,7 +60,8 @@ before preparing its input or creating artifacts.
 
 ## Partial row replacement
 
-The first `keep_new` append that replaces some of a segment's visible rows adds
+The first `keep_new` append, `delete_range` or `replace_range` that hides only
+some of a segment's visible rows adds
 `deletion_vectors` to both required feature sets in the same protocol-7 commit.
 The transaction log records a deletion-vector sidecar in the descriptor for that
 Parquet file. Its bitmap contains every row position hidden in that file for
@@ -157,7 +158,7 @@ to cover those operations.
 
 The canonical schema stores Arrow schema-level metadata and metadata on every supported field,
 including Struct children, List elements, and Map entries, keys, and values. The table records
-these annotations when a schema is supplied at creation, adopted by the first successful append,
+these annotations when a schema is supplied at creation, adopted by `append` or `replace_range`,
 or extended with annotated fields through `add_columns`. Metadata keys and values are UTF-8
 strings. Values are opaque: an annotation does not add support for a new data type or enable
 Arrow extension-type computation.

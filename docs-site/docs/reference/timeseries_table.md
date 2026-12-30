@@ -8,8 +8,8 @@ Parquet segment may contain rows for several identities. Different identities ma
 index interval. Each snapshot contains at most one visible row per identity and interval.
 
 Registered entity column types are Arrow `string`, `large_string`, `int32`, `int64`, and `uint64`.
-The first append preserves the Arrow string type. Use the same type for later appends
-and updates. A `large_string` field requires a client that supports the
+The first write preserves the Arrow string type. Use the same type for later writes.
+A `large_string` field requires a client that supports the
 [`large_utf8` reader feature](../concepts/table_protocol.md#protocol-7-metadata).
 Actual values must be non-null. Composite identity components follow the configured
 `entity_columns` order. Incoming integer columns may use the lossless widenings documented below,
@@ -78,10 +78,10 @@ After an explicit `add_columns` operation, append may omit nullable payload fiel
 pre-existing nullable fields. Missing keys and non-nullable fields remain errors. Baseline tables
 retain their strict missing-field behavior until the first addition.
 
-The first successful append preserves schema and field metadata, including supported nested
-annotations, in the canonical schema. Later appends inherit missing metadata keys. At each schema
-or field location with registered annotations, supplied keys must match the registered values;
-extra keys are rejected. Locations with no registered annotations retain legacy behavior and do
+The first successful `append` or `replace_range` preserves schema and field metadata, including
+supported nested annotations, in the canonical schema. Later writes inherit missing metadata keys.
+At each schema or field location with registered annotations, supplied keys must match the
+registered values. Extra keys are rejected. Locations with no registered annotations retain legacy behavior and do
 not adopt later metadata. Keys and values must be valid UTF-8. See
 [Schema and field metadata](../concepts/table_protocol.md#schema-and-field-metadata) for storage
 and compatibility rules.
@@ -132,6 +132,47 @@ raise `ValueError`; writer settings are validated before the source is exported 
 Table failures use the library's existing [exception hierarchy](exceptions.md). Boundary and
 mid-stream source failures do not commit a new version.
 
+## Delete or replace a range
+
+```text
+table.delete_range(*, start, end, expected_version, entity=None)
+table.replace_range(source, *, start, end, expected_version, entity=None)
+```
+
+Both methods select visible rows where `start <= index < end`. Null indexes
+stay in the table. The bounds must satisfy `start < end`.
+
+| Argument | Accepted values |
+|---|---|
+| `start`, `end` | For Int64 and UInt64, Python integers in the index domain, excluding bool. For timestamps, timezone-aware datetimes or Arrow timestamp scalars. Use `pyarrow.TimestampScalar` for nanosecond precision. |
+| `entity` | A dict with exactly the configured entity columns and their string or integer values. Omit it on tables without entity columns. |
+| `expected_version` | The positive integer version used to prepare the correction. Both the handle and the published table must match. |
+| `source` | A nonempty [Arrow input](#append-arrow-data) containing all desired rows for this entity and range. Append schema rules apply. |
+
+`replace_range` removes omitted rows and can insert new ones. On a table without
+a schema, a successful replacement adopts the input schema. Later calls to
+`append` and `replace_range` must match it. Each supplied row
+must have a non-null index inside the range and match the entity. Interval
+uniqueness still applies. For example, if a row at 10:05 survives a correction
+starting at 10:15, an hourly table rejects an incoming 10:20 row for that entity.
+
+Both calls return an immutable `RangeChangeReport` with `starting_version`,
+`committed_version`, `rows_removed`, `rows_written` and `no_op`. A deletion with
+no matches checks the version and returns `no_op=True` with equal versions.
+Every successful replacement commits once, even if the values are unchanged.
+In that case the report counts the rows on both sides of the replacement.
+
+A version change raises `ConflictError`. On local storage, a busy commit lock
+can raise `TimeseriesTableError` before the version changes. Neither operation
+retries automatically. Reopen and check the version before trying again.
+Python checks the handle version before opening the Arrow stream. It can
+export the stream before it detects a newer published version. If you retry
+`replace_range`, prepare a fresh stream from the corrected data.
+If publication has an uncertain outcome, reopen and check history before
+retrying. History records `delete_range` and `replace_range`. Each commit
+publishes the row changes and coverage together on local storage and S3.
+See [Replace a complete range](../guides/reconcile_overlapping_downloads.md#replace-a-complete-range).
+
 ## Update row values
 
 ```python
@@ -179,7 +220,7 @@ All counts are zero for empty input. The successful committed version equals `ta
 
 `TimeSeriesTable.add_columns(columns: pyarrow.Schema) -> int` adds the fields in one commit and
 updates the handle to that version. Pass only new nullable top-level fields. The table must have
-a canonical schema, normally established by its first successful append. Field order, exact
+a canonical schema, which either `append` or `replace_range` can establish. Field order, exact
 case-sensitive names, types, and nullability are preserved. Dots are literal name characters;
 use SQL quoting when needed.
 
@@ -215,6 +256,11 @@ A fixed-version registration continues to read its original schema. See
 `TimeSeriesTable.open(table_root, *, version=None)` accepts a local directory
 or an S3 URI. Omit `version` to open the latest published `TimeSeriesTable`.
 You can write through this handle if the backend supports writes.
+
+Local handles resolve the table directory once, at creation or open. Changing
+the working directory or redirecting the original symlink leaves the handle
+pointing at the same directory. Use `table.root()` to get that absolute path
+when registering the table for SQL. For S3, `table.root()` returns the S3 URI.
 
 Pass a positive integer to open a read-only [TableSnapshot](#tablesnapshot).
 Versions start at 1. An expired version raises `SnapshotExpiredError`.

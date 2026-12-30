@@ -89,7 +89,19 @@ impl TimeSeriesTable {
         }
     }
 
-    fn resolve_entity_identity(
+    pub(super) fn resolve_entity_identity(
+        &self,
+        components: &[(&str, EntityValue)],
+    ) -> Result<EntityIdentity, CoverageQueryError> {
+        let identity = self.ordered_entity_identity(components)?;
+        let schema = require_table_schema(&self.state().table_meta)
+            .context(query_error::SchemaCompatibilitySnafu)?;
+        ensure_entity_identity_matches_schema(schema, self.index_spec(), &identity)
+            .context(query_error::SchemaCompatibilitySnafu)?;
+        Ok(identity)
+    }
+
+    pub(super) fn ordered_entity_identity(
         &self,
         components: &[(&str, EntityValue)],
     ) -> Result<EntityIdentity, CoverageQueryError> {
@@ -128,10 +140,6 @@ impl TimeSeriesTable {
 
         let identity =
             EntityIdentity::try_new(ordered).context(query_error::InvalidEntityIdentitySnafu)?;
-        let schema = require_table_schema(&self.state().table_meta)
-            .context(query_error::SchemaCompatibilitySnafu)?;
-        ensure_entity_identity_matches_schema(schema, self.index_spec(), &identity)
-            .context(query_error::SchemaCompatibilitySnafu)?;
         Ok(identity)
     }
 

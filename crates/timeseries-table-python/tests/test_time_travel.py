@@ -36,6 +36,8 @@ def test_fixed_registration_preserves_rows_and_schema_across_writes(tmp_path):
         for op in (
             "append",
             "update_rows",
+            "delete_range",
+            "replace_range",
             "add_columns",
             "compact",
             "optimize",

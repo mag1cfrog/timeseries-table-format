@@ -2,6 +2,7 @@
 mod error_map;
 mod exceptions;
 mod python_logging;
+mod range;
 #[allow(dead_code)]
 mod sql_stream_reader;
 mod tokio_runner;
@@ -9,6 +10,7 @@ mod tokio_runner;
 #[pyo3::pymodule]
 mod _native {
 
+    use crate::range::{self, RangeChangeReport};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{OsString, c_char, c_void};
     use std::sync::{Arc, Mutex};
@@ -363,6 +365,28 @@ mod _native {
                 }
                 Ok(TableLocation::local(path))
             }
+        }
+    }
+
+    fn handle_root(
+        py: Python<'_>,
+        location: &TableLocation,
+        original: Py<PyString>,
+    ) -> PyResult<Py<PyString>> {
+        match location.storage() {
+            timeseries_table_format::storage::StorageLocation::Local(path) => {
+                // On Windows canonicalization prefixes even an ordinary absolute
+                // drive path. Keep its spelling when only that prefix changed.
+                #[cfg(windows)]
+                if let Some(canonical) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+                    && original.bind(py).to_str().is_ok_and(|s| s == canonical)
+                {
+                    return Ok(original);
+                }
+                resolved_local_root(py, path)
+            }
+            #[allow(unreachable_patterns, reason = "The core crate can omit S3 support")]
+            _ => Ok(original),
         }
     }
 
@@ -956,8 +980,8 @@ This project requires pyarrow>=23.0.0, so please upgrade your pyarrow installati
         /// If `name` is already registered, it is replaced atomically (with rollback on failure).
         ///
         /// Registering a version without a canonical logical schema raises
-        /// `DataFusionError`, even when a later version has data. Most tables
-        /// adopt their schema on the first successful append.
+        /// `DataFusionError`, even when a later version has data. The first
+        /// successful `append` or `replace_range` can establish the schema.
         ///
         /// Raises
         /// ------
@@ -2082,7 +2106,10 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             .transpose()
     }
 
-    fn datetime_to_utc(value: &Bound<'_, PyAny>, argument: &str) -> PyResult<DateTime<Utc>> {
+    pub(super) fn datetime_to_utc(
+        value: &Bound<'_, PyAny>,
+        argument: &str,
+    ) -> PyResult<DateTime<Utc>> {
         let value = value.cast::<PyDateTime>()?;
         if value.call_method0("utcoffset")?.is_none() {
             return Err(PyTypeError::new_err(format!(
@@ -2219,6 +2246,91 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
     }
 
     impl TimeSeriesTable {
+        fn change_range(
+            &mut self,
+            source: Option<&Bound<'_, PyAny>>,
+            start: &Bound<'_, PyAny>,
+            end: &Bound<'_, PyAny>,
+            expected_version: &Bound<'_, PyAny>,
+            entity: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<RangeChangeReport> {
+            use timeseries_table_format::table::{RangeChangeError, TableError};
+
+            let py = start.py();
+            let root = &self.table_root;
+            let columns = self.inner.index_spec().entity_columns.clone();
+            let map_error =
+                |py: Python<'_>, error| table_error_to_py_with_root(py, root, &columns, error);
+            self.inner
+                .ensure_append_supported()
+                .map_err(|err| map_error(py, err))?;
+            let attach_root = |err: PyErr| {
+                if err.is_instance_of::<PyException>(py) {
+                    py_error_with_table_root(py, root, err.to_string(), err)
+                } else {
+                    // Leave cancellation and process-control exceptions untouched.
+                    err
+                }
+            };
+            let version =
+                parse_version(expected_version, "expected_version").map_err(attach_root)?;
+            if version != self.version() {
+                let mismatch = RangeChangeError::SnapshotMismatch {
+                    expected: version,
+                    found: self.version(),
+                };
+                return Err(map_error(
+                    py,
+                    TableError::RangeChange {
+                        source: Box::new(mismatch),
+                    },
+                ));
+            }
+            let parse = || -> PyResult<_> {
+                let components = range::capture_entity(&columns, entity)?;
+                let kind = &self.inner.index_spec().kind;
+                let start = range::bound(kind, start, "start")?;
+                let end = range::bound(kind, end, "end")?;
+                timeseries_table_format::validate_index_range(kind, &start, &end)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                let meta = &self.inner.state().table_meta;
+                // An Arrow exporter may be single-use. Only a first write needs
+                // the incoming schema to resolve the entity's integer widths.
+                let export = || source.map(record_batch_reader_from_python).transpose();
+                let (reader, identity) = if meta.logical_schema().is_some() {
+                    let schema = meta
+                        .arrow_schema_ref()
+                        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                    let identity = range::typed_entity(components, Some(&schema))?;
+                    (export()?, identity)
+                } else {
+                    let reader = export()?;
+                    let schema = reader.as_ref().map(RecordBatchReader::schema);
+                    (reader, range::typed_entity(components, schema.as_deref())?)
+                };
+                Ok((reader, identity, start, end))
+            };
+            let (reader, identity, start, end) = parse().map_err(attach_root)?;
+            let rt = tokio_runner::global_runtime()?;
+            let table = &mut self.inner;
+            tokio_runner::run_blocking_map_err(
+                py,
+                rt.as_ref(),
+                async move {
+                    match reader {
+                        Some(reader) => {
+                            table
+                                .replace_range(reader, &identity, start, end, version)
+                                .await
+                        }
+                        None => table.delete_range(&identity, start, end, version).await,
+                    }
+                },
+                map_error,
+            )
+            .map(RangeChangeReport::from)
+        }
+
         fn optimize_layout(
             &mut self,
             py: Python<'_>,
@@ -2272,7 +2384,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         ///
         /// Notes
         /// -----
-        /// The table's canonical schema is typically adopted on the first successful append.
+        /// The first successful `append` or `replace_range` establishes the canonical schema.
         ///
         /// Raises
         /// ------
@@ -2406,6 +2518,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 |py, err| table_error_to_py_with_root(py, &table_root, &[], err),
             )?;
 
+            let table_root = handle_root(py, inner.location(), table_root)?;
             Ok(Self { inner, table_root })
         }
 
@@ -2436,13 +2549,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                     CoreTable::open_at_version(location, version),
                     map_error,
                 )?;
-                let table_root = match inner.location().storage() {
-                    timeseries_table_format::storage::StorageLocation::Local(path) => {
-                        resolved_local_root(py, path)?
-                    }
-                    #[allow(unreachable_patterns, reason = "The core crate can omit S3 support")]
-                    _ => table_root,
-                };
+                let table_root = handle_root(py, inner.location(), table_root)?;
                 return Ok(Bound::new(py, TableSnapshot { inner, table_root })?.into_any());
             }
             let inner = tokio_runner::run_blocking_map_err(
@@ -2451,10 +2558,11 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                 CoreTable::open(location),
                 map_error,
             )?;
+            let table_root = handle_root(py, inner.location(), table_root)?;
             Ok(Bound::new(py, Self { inner, table_root })?.into_any())
         }
 
-        /// Return the table root path.
+        /// Return the absolute local directory resolved at create or open, or the S3 URI.
         fn root(&self) -> &Py<PyString> {
             &self.table_root
         }
@@ -2654,6 +2762,35 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             )
         }
 
+        /// Remove one entity's rows in [start, end). A miss checks the version
+        /// and leaves the table unchanged. Omit entity only for a global index.
+        #[pyo3(signature = (*, start, end, expected_version, entity=None))]
+        fn delete_range(
+            &mut self,
+            start: &Bound<'_, PyAny>,
+            end: &Bound<'_, PyAny>,
+            expected_version: &Bound<'_, PyAny>,
+            entity: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<RangeChangeReport> {
+            self.change_range(None, start, end, expected_version, entity)
+        }
+
+        /// Atomically replace all rows in [start, end) for one complete entity.
+        /// Supply the entire desired range. Omitted rows disappear. Empty input
+        /// is rejected. Any intervening commit conflicts without retry.
+        /// A conflict can occur after export. Use a fresh stream for each attempt.
+        #[pyo3(signature = (source, *, start, end, expected_version, entity=None))]
+        fn replace_range(
+            &mut self,
+            source: &Bound<'_, PyAny>,
+            start: &Bound<'_, PyAny>,
+            end: &Bound<'_, PyAny>,
+            expected_version: &Bound<'_, PyAny>,
+            entity: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<RangeChangeReport> {
+            self.change_range(Some(source), start, end, expected_version, entity)
+        }
+
         /// Assign selected existing payload columns by complete entity and raw index keys.
         ///
         /// Accepts the same Arrow inputs as append. Required keyword arguments are
@@ -2736,7 +2873,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         /// no schema-level metadata. Names, order, types, nullability, and field
         /// metadata (including supported nested fields) are preserved. Metadata
         /// keys and values must be valid UTF-8. The table must already have a
-        /// canonical schema, normally established by its first successful append.
+        /// canonical schema, which either `append` or `replace_range` can establish.
         ///
         /// Historical rows read as null; no data or coverage files are rewritten.
         /// Later appends may omit nullable payload fields, but must supply all
@@ -3680,6 +3817,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         m.add_class::<AppendReport>()?;
         m.add_class::<KeepExistingAppendReport>()?;
         m.add_class::<CommitHistoryEntry>()?;
+        m.add_class::<RangeChangeReport>()?;
         m.add_class::<UpdateRowsReport>()?;
         m.add_class::<CompactReport>()?;
         m.add_class::<OptimizePlan>()?;

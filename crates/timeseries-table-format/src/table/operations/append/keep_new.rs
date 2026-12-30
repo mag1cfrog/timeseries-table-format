@@ -119,8 +119,23 @@ impl TimeSeriesTable {
                 self.validate_full_replacement(old).await?;
                 plan.removed.push(old.path.clone());
             } else {
-                self.mask_replaced_rows(old, &coverage, matched_rows, &mut plan)
+                let count = self
+                    .mask_rows(old, &mut plan, |identity, key| {
+                        let Some((_, id)) = key else { return Ok(false) };
+                        let keys = match &coverage {
+                            IncomingCoverage::Global(keys) => Some(*keys),
+                            IncomingCoverage::ByEntity(keys) => {
+                                identity.and_then(|entity| keys.get(entity))
+                            }
+                        };
+                        Ok(keys.is_some_and(|keys| keys.present().contains(id)))
+                    })
                     .await?;
+                if u128::from(count) != matched_rows {
+                    return Err(AppendError::ReplacementKeysMismatch {
+                        path: old.path.clone(),
+                    });
+                }
             }
             segment_matches += matched_rows;
         }
@@ -133,7 +148,10 @@ impl TimeSeriesTable {
         Ok(plan)
     }
 
-    async fn validate_full_replacement(&self, segment: &SegmentMeta) -> Result<(), AppendError> {
+    pub(super) async fn validate_full_replacement(
+        &self,
+        segment: &SegmentMeta,
+    ) -> Result<(), AppendError> {
         // Coverage omits null index values, so matching every key alone cannot prove
         // that every live physical row will be replaced.
         let mut file =
@@ -159,13 +177,17 @@ impl TimeSeriesTable {
         Ok(())
     }
 
-    async fn mask_replaced_rows(
+    // Read only the keys. Positions in a deletion vector always refer to the
+    // original physical file, even across repeated corrections.
+    pub(super) async fn mask_rows(
         &self,
         old: &SegmentMeta,
-        incoming: &IncomingCoverage<'_>,
-        expected_matches: u128,
         plan: &mut ReplacementPlan,
-    ) -> Result<(), AppendError> {
+        mut remove: impl FnMut(
+            Option<&EntityIdentity>,
+            Option<(&crate::IndexValue, u64)>,
+        ) -> Result<bool, AppendError>,
+    ) -> Result<u64, AppendError> {
         let index = self.index_spec();
         let file = open_parquet_reader(self.location().as_ref(), Path::new(&old.path)).await?;
         let parquet_error = |source| {
@@ -214,21 +236,17 @@ impl TimeSeriesTable {
                 if deleted.contains(physical_row) {
                     continue;
                 }
-                let interval = ordered
-                    .value(row, &old.path, index)?
-                    .map(|value| index_interval_id_for_value(&index.kind, &value))
+                let value = ordered.value(row, &old.path, index)?;
+                let interval = value
+                    .as_ref()
+                    .map(|value| index_interval_id_for_value(&index.kind, value))
                     .transpose()?;
-                let (identity, incoming_keys) = match incoming {
-                    IncomingCoverage::Global(keys) => (None, Some(*keys)),
-                    IncomingCoverage::ByEntity(keys) => {
-                        let identity = entity_identity_at(&entities, row, &old.path)?;
-                        let incoming_keys = keys.get(&identity);
-                        (Some(identity), incoming_keys)
-                    }
+                let identity = if index.entity_columns.is_empty() {
+                    None
+                } else {
+                    Some(entity_identity_at(&entities, row, &old.path)?)
                 };
-                if let (Some(keys), Some(id)) = (incoming_keys, interval)
-                    && keys.present().contains(id)
-                {
+                if remove(identity.as_ref(), value.as_ref().zip(interval))? {
                     deleted.insert(physical_row);
                     matches += 1;
                     continue;
@@ -243,10 +261,18 @@ impl TimeSeriesTable {
                 }
             }
         }
-        if position != physical_rows || matches != expected_matches {
+        if position != physical_rows {
             return Err(AppendError::ReplacementKeysMismatch {
                 path: old.path.clone(),
             });
+        }
+
+        if matches == 0 {
+            return Ok(0);
+        }
+        if matches == old.row_count {
+            plan.removed.push(old.path.clone());
+            return Ok(matches);
         }
 
         let mut masked = old.clone();
@@ -260,28 +286,24 @@ impl TimeSeriesTable {
             physical_row_count: physical_rows,
             checksum: blake3::hash(&deleted_bytes).to_hex().to_string(),
         });
-        let (coverage_bytes, content_id) = match incoming {
-            IncomingCoverage::Global(_) => {
-                let bytes = coverage_to_bytes(&Coverage::from_treemap(live_global))
-                    .map_err(CoverageSidecarError::from)?;
-                let id = segment_coverage_id_v2(index, &bytes);
-                (bytes, id)
+        let (coverage_bytes, content_id) = if index.entity_columns.is_empty() {
+            let bytes = coverage_to_bytes(&Coverage::from_treemap(live_global))
+                .map_err(CoverageSidecarError::from)?;
+            let id = segment_coverage_id_v2(index, &bytes);
+            (bytes, id)
+        } else {
+            let mut coverage = EntityCoverage::empty();
+            for (identity, keys) in live_entities {
+                coverage.union_coverage(identity, Coverage::from_treemap(keys));
             }
-            IncomingCoverage::ByEntity(_) => {
-                let mut coverage = EntityCoverage::empty();
-                for (identity, keys) in live_entities {
-                    coverage.union_coverage(identity, Coverage::from_treemap(keys));
-                }
-                if coverage.identity_count() == 1
-                    && let Some((identity, _)) = coverage.iter().next()
-                {
-                    masked.entity_layout = SegmentEntityLayout::Single(identity.clone());
-                }
-                let bytes =
-                    entity_coverage_to_bytes(&coverage).map_err(CoverageSidecarError::from)?;
-                let id = segment_entity_coverage_id_v1(index, &bytes);
-                (bytes, id)
+            if coverage.identity_count() == 1
+                && let Some((identity, _)) = coverage.iter().next()
+            {
+                masked.entity_layout = SegmentEntityLayout::Single(identity.clone());
             }
+            let bytes = entity_coverage_to_bytes(&coverage).map_err(CoverageSidecarError::from)?;
+            let id = segment_entity_coverage_id_v1(index, &bytes);
+            (bytes, id)
         };
         let coverage_path =
             segment_coverage_key(&coverage_file_id_for_attempt(&content_id, &attempt))
@@ -290,6 +312,6 @@ impl TimeSeriesTable {
         plan.sidecars.push((coverage_path, coverage_bytes));
         plan.sidecars.push((path, deleted_bytes));
         plan.masked.push(masked);
-        Ok(())
+        Ok(matches)
     }
 }

@@ -85,6 +85,14 @@ def test_read_only_s3_copy_rejects_writes_before_arrow_export(tmp_path, monkeypa
         table.append(source)
     with pytest.raises(ttf.StorageError, match="read-only"):
         table.update_rows(source, columns=["v"], expected_version=table.version())
+    with pytest.raises(ttf.StorageError, match="read-only"):
+        table.replace_range(
+            source, start=1, end=2, entity={"k": "x"}, expected_version=table.version()
+        )
+    with pytest.raises(ttf.StorageError, match="read-only"):
+        table.delete_range(
+            start=1, end=2, entity={"k": "x"}, expected_version=table.version()
+        )
     assert source.calls == 0
     assert table.version() == local.version()
 

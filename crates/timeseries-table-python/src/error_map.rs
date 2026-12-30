@@ -16,7 +16,7 @@ use timeseries_table_format::{
     coverage::{EntityIdentity, EntityValue, SegmentCoverageError, index_interval::IndexInterval},
     metadata::{logical_schema::LogicalTimestampUnit, schema_compat::SchemaCompatibilityError},
     storage::StorageError as CoreStorageError,
-    table::{AppendError, TableError},
+    table::{AppendError, RangeChangeError, TableError},
     transaction_log::CommitError,
 };
 
@@ -241,6 +241,25 @@ pub(crate) fn table_error_to_py(
 ) -> PyErr {
     let msg = err.to_string();
     let root = &err as &(dyn Error + 'static);
+
+    if let TableError::RangeChange { source } = &err {
+        let invalid_input = match source.as_ref() {
+            RangeChangeError::SnapshotMismatch { expected, found } => {
+                return new_conflict_py_error(py, msg, *expected, *found);
+            }
+            RangeChangeError::ZeroVersion
+            | RangeChangeError::Bounds { .. }
+            | RangeChangeError::Entity { .. }
+            | RangeChangeError::EmptyReplacement => true,
+            RangeChangeError::Write { source } => {
+                matches!(source.as_ref(), AppendError::ReplacementOutsideRange)
+            }
+            _ => false,
+        };
+        if invalid_input {
+            return pyo3::exceptions::PyValueError::new_err(msg);
+        }
+    }
 
     if let Some(CommitError::VersionNotFound { version, current }) =
         find_error_in_source_chain(root, |e| matches!(e, CommitError::VersionNotFound { .. }))

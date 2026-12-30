@@ -60,8 +60,9 @@ changes = session.sql("""
 This query compares rows present in both versions with the same symbol and
 exact timestamp. Include every entity column in the join. The historical
 registration keeps its original schema, so columns added later are absent.
-SQL registration requires a schema at the selected version. A table that
-adopts its schema on first append usually has no schema at version 1.
+SQL registration requires a schema at the selected version. If you created
+the table without a schema, select a version at or after the first successful
+`append` or `replace_range`.
 
 ## Keep the version available
 

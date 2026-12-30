@@ -68,9 +68,10 @@ impl TableLocation {
         StorageLocation::parse(spec).map(TableLocation)
     }
 
-    /// Bind a fixed snapshot to the local directory selected at open. Later
-    /// reads must not follow a changed working directory or a retargeted alias.
-    pub(crate) async fn resolve_snapshot_root(self) -> StorageResult<Self> {
+    /// Bind the handle to the local directory selected at create or open.
+    /// Subsequent reads and writes must not follow a changed working directory
+    /// or a retargeted alias. Resolve new directories before the first commit.
+    pub(crate) async fn resolve_root(self, create: bool) -> StorageResult<Self> {
         use crate::storage::{OtherIoSnafu, StorageBackendError, path_or_current_dir};
         use snafu::ResultExt;
 
@@ -81,12 +82,18 @@ impl TableLocation {
                     .with_context(|_| OtherIoSnafu {
                         path: root.display().to_string(),
                     })?;
-                let resolved = tokio::fs::canonicalize(path)
-                    .await
-                    .map_err(StorageBackendError::from)
-                    .with_context(|_| OtherIoSnafu {
-                        path: root.display().to_string(),
-                    })?;
+                if create {
+                    super::io::ensure_local_root(&path)?;
+                }
+                let resolved = tokio::fs::canonicalize(path).await.map_err(|source| {
+                    use snafu::IntoError;
+                    let path = root.display().to_string();
+                    if source.kind() == std::io::ErrorKind::NotFound {
+                        super::NotFoundSnafu { path }.into_error(source.into())
+                    } else {
+                        OtherIoSnafu { path }.into_error(source.into())
+                    }
+                })?;
                 Ok(Self::local(resolved))
             }
             #[cfg(feature = "s3")]

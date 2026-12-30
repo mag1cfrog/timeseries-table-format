@@ -52,6 +52,19 @@ pub mod storage;
 pub mod table;
 pub mod transaction_log;
 
+// Shared write helpers can run outside the instrumented operation, or with
+// its span filtered out. In both cases the current span may belong to the caller.
+fn operation_span(name: &str) -> tracing::Span {
+    let span = tracing::Span::current();
+    if span.metadata().is_some_and(|metadata| {
+        metadata.name() == name && metadata.target().starts_with("timeseries_table_format::")
+    }) {
+        span
+    } else {
+        tracing::Span::none()
+    }
+}
+
 pub use metadata::index::{
     IndexKind, IndexSpec, IndexSpecError, IndexValue, IndexValueError,
     ParseTimeIndexGranularityError, TimeIndexGranularity, validate_index_range,
@@ -65,11 +78,11 @@ pub use table::{
     AddColumnsError, AppendCommitReport, AppendError, AppendReport, AppendWriter,
     AppendWriterOptions, CheckpointError, CompactError, CompactReport, CoverageQueryError,
     CreateTableError, ExistingRowPolicy, KeepExistingAppendReport, OpenTableError, OptimizeBudget,
-    OptimizeError, OptimizeOutcome, OptimizePlan, OptimizeReport, ScanError, TableError,
-    TableSnapshot, TableStateAccessError, TimeSeriesTable, UpdateKey, UpdateKeyValue,
-    UpdateKeyViolation, UpdatePreparationError, UpdateRewriteError, UpdateRowsError,
-    UpdateRowsReport, VacuumArtifact, VacuumArtifactDisposition, VacuumArtifactReason, VacuumError,
-    VacuumMode, VacuumReport,
+    OptimizeError, OptimizeOutcome, OptimizePlan, OptimizeReport, RangeChangeError,
+    RangeChangeReport, ScanError, TableError, TableSnapshot, TableStateAccessError,
+    TimeSeriesTable, UpdateKey, UpdateKeyValue, UpdateKeyViolation, UpdatePreparationError,
+    UpdateRewriteError, UpdateRowsError, UpdateRowsReport, VacuumArtifact,
+    VacuumArtifactDisposition, VacuumArtifactReason, VacuumError, VacuumMode, VacuumReport,
     append::{AppendRequest, IntoRecordBatchReader, ParquetCompression},
 };
 

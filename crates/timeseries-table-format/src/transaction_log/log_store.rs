@@ -85,6 +85,15 @@ pub struct TransactionLogStore {
     location: TableLocation,
 }
 
+pub(crate) enum CommitFiles<'a> {
+    Staged,
+    /// One-for-one rewrites can reuse verified coverage from live sources.
+    SharedCoverage(&'a [&'a SegmentMeta]),
+    /// Log replay fixtures construct metadata without writing the data files.
+    #[cfg(test)]
+    Synthetic,
+}
+
 /// Track the first snapshot protected by a cutoff and any publication observations to repair.
 pub(crate) struct SnapshotRetention<'a> {
     cutoff: DateTime<Utc>,
@@ -218,7 +227,15 @@ impl TransactionLogStore {
     }
 
     pub(crate) async fn check_current_version(&self, expected: u64) -> Result<(), CommitError> {
-        let span = tracing::Span::current();
+        self.check_version_in_span(expected, &tracing::Span::none())
+            .await
+    }
+
+    async fn check_version_in_span(
+        &self,
+        expected: u64,
+        span: &tracing::Span,
+    ) -> Result<(), CommitError> {
         let current = self.load_current_version().await.inspect_err(|_| {
             span.record("failure_stage", "current_read");
             span.record("outcome", "failed");
@@ -453,8 +470,15 @@ impl TransactionLogStore {
         expected: u64,
         actions: Vec<LogAction>,
     ) -> Result<u64, CommitError> {
-        self.publish_commit(expected, "test", actions, BTreeMap::new(), || {})
-            .await
+        self.publish_commit_with_files(
+            expected,
+            "test",
+            actions,
+            BTreeMap::new(),
+            CommitFiles::Synthetic,
+            || {},
+        )
+        .await
     }
 
     /// Commit a new version with an optimistic concurrency guard.
@@ -482,19 +506,17 @@ impl TransactionLogStore {
         commit_metadata: BTreeMap<String, String>,
         preserve_referenced_paths: impl FnOnce(),
     ) -> Result<u64, CommitError> {
-        self.publish_commit_with_shared_coverage(
+        self.publish_commit_with_files(
             expected,
             operation,
             actions,
             commit_metadata,
-            &[],
+            CommitFiles::Staged,
             preserve_referenced_paths,
         )
         .await
     }
 
-    /// One-for-one rewrites can keep their source's immutable coverage.
-    /// Only pass live sources whose coverage the rewrite already verified.
     #[tracing::instrument(
         name = "transaction.commit",
         level = "debug",
@@ -510,25 +532,22 @@ impl TransactionLogStore {
             outcome = tracing::field::Empty
         )
     )]
-    pub(crate) async fn publish_commit_with_shared_coverage<F>(
+    pub(crate) async fn publish_commit_with_files<F>(
         &self,
         expected: u64,
         operation: &str,
         actions: Vec<LogAction>,
         commit_metadata: BTreeMap<String, String>,
-        shared_sources: &[&SegmentMeta],
+        files: CommitFiles<'_>,
         preserve_referenced_paths: F,
     ) -> Result<u64, CommitError>
     where
         F: FnOnce(),
     {
-        let span = tracing::Span::current();
-
-        debug_assert!(shared_sources.iter().all(|segment|
-            segment.deletion_vector.is_some() && segment.coverage_path.is_some()));
+        let span = crate::operation_span("transaction.commit");
 
         // Reject invalid input and stale handles before creating lock artifacts.
-        self.check_current_version(expected).await?;
+        self.check_version_in_span(expected, &span).await?;
 
         // 2) Compute next version with overflow guard
         let version = match checked_next_version(expected) {
@@ -575,6 +594,15 @@ impl TransactionLogStore {
             }
         };
 
+        let actions = commit.actions.as_slice();
+        let (local_actions, shared_sources) = match files {
+            CommitFiles::Staged => (actions, &[][..]),
+            CommitFiles::SharedCoverage(sources) => (actions, sources),
+            #[cfg(test)]
+            CommitFiles::Synthetic => (&[][..], &[][..]),
+        };
+        debug_assert!(shared_sources.iter().all(|segment|
+            segment.deletion_vector.is_some() && segment.coverage_path.is_some()));
         #[cfg(feature = "s3")]
         if let Some(store) = self.location.storage().conditional_store() {
             return self
@@ -588,8 +616,14 @@ impl TransactionLogStore {
                 .await;
         }
 
-        self.publish_local(expected, version, &json, preserve_referenced_paths)
-            .await
+        self.publish_local(
+            expected,
+            version,
+            &json,
+            local_actions,
+            preserve_referenced_paths,
+        )
+        .await
     }
 
     #[cfg(feature = "s3")]
@@ -601,7 +635,7 @@ impl TransactionLogStore {
         shared_sources: &[&SegmentMeta],
         preserve_referenced_paths: impl FnOnce(),
     ) -> Result<u64, CommitError> {
-        let span = tracing::Span::current();
+        let span = crate::operation_span("transaction.commit");
         let version = commit.version;
         let expected = commit.base_version;
         if expected == 0 {
@@ -725,6 +759,32 @@ impl TransactionLogStore {
         Ok(())
     }
 
+    async fn check_local_references(&self, actions: &[LogAction]) -> Result<(), StorageError> {
+        for action in actions {
+            let paths = match action {
+                LogAction::AddSegment(segment) => [
+                    Some(segment.path.as_str()),
+                    segment.coverage_path.as_deref(),
+                    segment.deletion_vector.as_ref().map(|v| v.path.as_str()),
+                ],
+                LogAction::UpdateTableCoverage { coverage_path, .. } => {
+                    [Some(coverage_path.as_str()), None, None]
+                }
+                _ => continue,
+            };
+            for path in paths.into_iter().flatten() {
+                if !storage::regular_file_exists(self.location.as_ref(), Path::new(path)).await? {
+                    return Err(StorageError::NotFound {
+                        path: path.to_owned(),
+                        source: std::io::Error::from(std::io::ErrorKind::NotFound).into(),
+                        backtrace: Backtrace::capture(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     // Local recovery and publication share an exclusive lock. Keep the guard
     // across the version recheck, CURRENT rename, directory sync and rollback.
     async fn publish_local(
@@ -732,9 +792,10 @@ impl TransactionLogStore {
         expected: u64,
         version: u64,
         json: &[u8],
+        actions: &[LogAction],
         preserve_referenced_paths: impl FnOnce(),
     ) -> Result<u64, CommitError> {
-        let span = tracing::Span::current();
+        let span = crate::operation_span("transaction.commit");
         let commit_lock = self.acquire_commit_lock().await.inspect_err(|error| {
             span.record("failure_stage", "commit_lock");
             span.record(
@@ -746,7 +807,17 @@ impl TransactionLogStore {
                 },
             );
         })?;
-        self.check_current_version(expected).await?;
+        self.check_version_in_span(expected, &span).await?;
+
+        // Vacuum shares this lock but can reclaim staged files before we
+        // acquire it. A matching CURRENT alone cannot establish they survived.
+        self.check_local_references(actions)
+            .await
+            .map_err(|source| {
+                span.record("failure_stage", "referenced_files");
+                span.record("outcome", "failed");
+                CommitError::Storage { source }
+            })?;
 
         self.record_missing_publication_time(expected, &commit_lock)
             .await

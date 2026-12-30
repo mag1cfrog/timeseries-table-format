@@ -11,12 +11,14 @@
 pub(super) mod error;
 mod keep_existing;
 mod keep_new;
+mod range;
 mod retry;
 mod writer;
 
 /// Report returned by [`TimeSeriesTable::append_keep_existing`].
 pub use AppendCommitReport as KeepExistingAppendReport;
 use keep_existing::KeepExistingFilter;
+pub use range::{RangeChangeError, RangeChangeReport};
 pub use writer::AppendWriter;
 
 use error::AppendError;
@@ -126,6 +128,10 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 struct AppendTelemetry {
+    operation: &'static str,
+    // A reader callback may start another write inside an outer append.
+    // Only the instrumented append entry point binds its own span.
+    span: tracing::Span,
     track_input_counts: bool,
     append_started: Instant,
     phase_started: Instant,
@@ -139,6 +145,13 @@ struct AppendTelemetry {
 }
 
 impl AppendTelemetry {
+    fn for_operation(operation: &'static str) -> Self {
+        Self {
+            operation,
+            ..Self::for_current_subscriber()
+        }
+    }
+
     fn for_current_subscriber() -> Self {
         let tracing_enabled = tracing::enabled!(
             target: "timeseries_table_format::table::append",
@@ -161,6 +174,8 @@ impl AppendTelemetry {
     fn new(track_input_counts: bool) -> Self {
         let now = Instant::now();
         Self {
+            operation: "append",
+            span: tracing::Span::none(),
             track_input_counts,
             append_started: now,
             phase_started: now,
@@ -183,10 +198,11 @@ impl AppendTelemetry {
         tracing::debug!(
             name: "table.append",
             target: "timeseries_table_format::table::append",
+            operation = self.operation,
             phase = self.phase,
             duration_ms = elapsed_ms(self.phase_started),
             outcome = "succeeded",
-            "Completed append phase"
+            "Completed write phase"
         );
         self.last_completed_phase = Some(self.phase);
     }
@@ -230,7 +246,7 @@ impl AppendTelemetry {
         let phase_duration_ms = self
             .failed_phase_duration_ms
             .unwrap_or_else(|| elapsed_ms(self.phase_started));
-        let span = tracing::Span::current();
+        let span = &self.span;
         span.record("outcome", outcome);
         span.record("failed_phase", self.phase);
         span.record("last_completed_phase", last_completed_phase);
@@ -251,6 +267,7 @@ impl AppendTelemetry {
         tracing::debug!(
             name: "table.append",
             target: "timeseries_table_format::table::append",
+            operation = self.operation,
             phase = self.phase,
             last_completed_phase,
             duration_ms = phase_duration_ms,
@@ -261,12 +278,12 @@ impl AppendTelemetry {
             cleanup_outcome,
             retained_path,
             outcome,
-            "Append phase failed"
+            "Write phase failed"
         );
     }
 
     fn record_result<T>(&self, result: &Result<T, AppendError>) {
-        let span = tracing::Span::current();
+        let span = &self.span;
         span.record("batches_consumed", self.batches_consumed);
         span.record("rows_consumed", self.rows_consumed);
         if let Err(error) = result {
@@ -384,6 +401,18 @@ impl AppendWriterOptions {
     }
 }
 
+// Sidecars, an optional Parquet file and the coverage pointer share a single
+// publication boundary. Only a definite failure permits removing staged files.
+struct SegmentChanges<'a> {
+    next_version: u64,
+    operation: &'static str,
+    replacements: keep_new::ReplacementPlan,
+    addition: Option<(SegmentMeta, &'a mut storage::FileCleanupGuard)>,
+    updated_meta: Option<crate::TableMeta>,
+    commit_metadata: BTreeMap<String, String>,
+    snapshot: Vec<u8>,
+}
+
 struct PendingAppendSegment {
     relative_path: String,
     data_guard: storage::FileCleanupGuard,
@@ -434,7 +463,9 @@ impl PendingAppendSegment {
             storage::layout::APPEND_DATA_DIR,
             Uuid::new_v4()
         );
-        tracing::Span::current().record("segment_path", relative_path.as_str());
+        telemetry
+            .span
+            .record("segment_path", relative_path.as_str());
         let mut data_guard = storage::FileCleanupGuard::new_disarmed(
             table.location().as_ref(),
             Path::new(&relative_path),
@@ -884,6 +915,23 @@ impl TimeSeriesTable {
         existing_rows: ExistingRowPolicy,
         telemetry: &mut AppendTelemetry,
     ) -> Result<AppendReport, AppendError> {
+        self.publish_segment(segment, next_version, existing_rows, None, telemetry)
+            .await
+    }
+
+    async fn publish_segment(
+        &mut self,
+        segment: &mut FinishedAppendSegment,
+        next_version: u64,
+        existing_rows: ExistingRowPolicy,
+        removal: Option<range::Removal>,
+        telemetry: &mut AppendTelemetry,
+    ) -> Result<AppendReport, AppendError> {
+        let operation = if removal.is_some() {
+            "replace_range"
+        } else {
+            "append"
+        };
         let relative_path = segment.relative_path.as_str();
         let writer_settings = segment.settings;
         let rel_path = Path::new(relative_path);
@@ -917,7 +965,7 @@ impl TimeSeriesTable {
         let meta_report = &prepared.report;
         let row_count = meta_report.row_count;
         let file_size_bytes = meta_report.file_size_bytes;
-        let span = tracing::Span::current();
+        let span = telemetry.span.clone();
         span.record("row_count", row_count);
         span.record("file_size_bytes", file_size_bytes);
 
@@ -931,13 +979,13 @@ impl TimeSeriesTable {
         // 2) Schema behavior (return maybe_updated_meta, but do NOT build actions yet).
         //
         // - logical_schema == None && version == 1:
-        //     first append after create(): adopt this segment's schema.
+        //     first write after create(): adopt this segment's schema.
         // - logical_schema == None && version != 1:
         //     table is in a bad state for v0.1: return an error.
         // - logical_schema == Some(..): enforce no schema evolution by field name.
         let maybe_table_schema = self.state.table_meta.logical_schema.as_ref();
 
-        let mut maybe_updated_meta = match maybe_table_schema {
+        let maybe_updated_meta = match maybe_table_schema {
             None if expected_version == 1 => {
                 let mut updated_meta = self.state.table_meta.clone();
                 updated_meta.logical_schema = Some(segment_schema.clone());
@@ -965,7 +1013,7 @@ impl TimeSeriesTable {
         telemetry.start_phase("coverage_and_overlap");
         let mut replacements = keep_new::ReplacementPlan::default();
         let (seg_cov_bytes, new_snap_cov_bytes, entity_layout) = if has_entity_columns {
-            let table_cov = self
+            let mut table_cov = self
                 .read_append_snapshot(self.load_entity_coverage_with_recovery::<AppendError>())
                 .await?;
 
@@ -978,6 +1026,10 @@ impl TimeSeriesTable {
                 ),
             };
             let entity_layout = classify_entity_layout(relative_path, segment_cov)?;
+            if let Some(removal) = &removal {
+                removal.validate_input(&segment_meta, &entity_layout, segment_cov.cardinality())?;
+                removal.subtract_entity(&mut table_cov)?;
+            }
 
             if existing_rows == ExistingRowPolicy::KeepNew {
                 replacements = self
@@ -1005,12 +1057,13 @@ impl TimeSeriesTable {
             let seg_bytes = entity_coverage_to_bytes(segment_cov)
                 .map_err(CoverageSidecarError::from)
                 .map_err(AppendError::from)?;
-            let snapshot_bytes = entity_coverage_to_bytes(&table_cov.union(segment_cov))
+            table_cov.union_inplace(segment_cov);
+            let snapshot_bytes = entity_coverage_to_bytes(&table_cov)
                 .map_err(CoverageSidecarError::from)
                 .map_err(AppendError::from)?;
             (seg_bytes, snapshot_bytes, entity_layout)
         } else {
-            let table_cov = self
+            let mut table_cov = self
                 .read_append_snapshot(self.load_global_coverage_with_recovery::<AppendError>())
                 .await?;
 
@@ -1023,6 +1076,14 @@ impl TimeSeriesTable {
                 ),
             };
 
+            if let Some(removal) = &removal {
+                removal.validate_input(
+                    &segment_meta,
+                    &SegmentEntityLayout::NotApplicable,
+                    u128::from(segment_cov.cardinality()),
+                )?;
+                removal.subtract_global(&mut table_cov)?;
+            }
             if existing_rows == ExistingRowPolicy::KeepNew {
                 replacements = self
                     .read_append_snapshot(self.plan_segment_replacements(
@@ -1050,7 +1111,8 @@ impl TimeSeriesTable {
             let seg_bytes = coverage_to_bytes(segment_cov)
                 .map_err(CoverageSidecarError::from)
                 .map_err(AppendError::from)?;
-            let snapshot_bytes = coverage_to_bytes(&table_cov.union(segment_cov))
+            table_cov.union_inplace(segment_cov);
+            let snapshot_bytes = coverage_to_bytes(&table_cov)
                 .map_err(CoverageSidecarError::from)
                 .map_err(AppendError::from)?;
             (
@@ -1082,158 +1144,30 @@ impl TimeSeriesTable {
             .map_err(CoverageSidecarError::from)
             .map_err(AppendError::from)?;
 
-        let snapshot_content_id = if has_entity_columns {
-            table_entity_coverage_id_v1(&self.index, &new_snap_cov_bytes)
-        } else {
-            table_coverage_id_v2(&self.index, &new_snap_cov_bytes)
-        };
-        let snapshot_file_id = coverage_file_id_for_attempt(&snapshot_content_id, &attempt_id);
-        let snapshot_path = table_snapshot_key(next_version, &snapshot_file_id)
-            .map_err(CoverageSidecarError::from)
-            .map_err(AppendError::from)?;
-
-        replacements
-            .sidecars
-            .push((seg_cov_path.clone(), seg_cov_bytes));
-        replacements
-            .sidecars
-            .push((snapshot_path.clone(), new_snap_cov_bytes));
-        let mut created_sidecars = Vec::new();
-        let mut sidecar_guards = Vec::<storage::FileCleanupGuard>::new();
-        for (path, bytes) in replacements.sidecars {
-            let mut guard = storage::FileCleanupGuard::new_disarmed(
-                self.location().as_ref(),
-                Path::new(&path),
-            )?;
-            if let Err(source) =
-                write_coverage_sidecar_new_bytes(self.location(), Path::new(&path), &bytes).await
-            {
-                if source.storage_cleanup_failed() {
-                    created_sidecars.push(path);
-                }
-                let cleanup_started = Instant::now();
-                let error = self
-                    .rollback_created_artifacts(&created_sidecars, source.into())
-                    .await;
-                telemetry.record_cleanup(cleanup_started, &error);
-                for guard in &mut sidecar_guards {
-                    guard.disarm();
-                }
-                return Err(error);
-            }
-            guard.arm();
-            sidecar_guards.push(guard);
-            created_sidecars.push(path);
+        if let Some(change) = removal {
+            replacements = change.plan;
         }
-        telemetry.complete_phase();
-
-        // 7) Build actions and atomically publish the commit.
-        segment_meta.coverage_path = Some(seg_cov_path);
+        segment_meta.coverage_path = Some(seg_cov_path.clone());
         segment_meta.entity_layout = entity_layout;
-
-        let mut actions = Vec::new();
-        let feature = crate::metadata::protocol::DELETION_VECTORS_FEATURE;
-        let table_meta = &self.state.table_meta;
-        if !replacements.masked.is_empty()
-            && !(table_meta.required_reader_features().contains(feature)
-                && table_meta.required_writer_features().contains(feature))
-        {
-            let meta = maybe_updated_meta.get_or_insert_with(|| self.state.table_meta.clone());
-            meta.required_reader_features.insert(feature.into());
-            meta.required_writer_features.insert(feature.into());
-        }
-        if let Some(updated_meta) = maybe_updated_meta.clone() {
-            actions.push(LogAction::UpdateTableMeta(updated_meta));
-        }
-
-        for path in &replacements.removed {
-            actions.push(LogAction::RemoveSegment { path: path.clone() });
-        }
-        for masked in &replacements.masked {
-            actions.push(LogAction::RemoveSegment {
-                path: masked.path.clone(),
-            });
-            actions.push(LogAction::AddSegment(masked.clone()));
-        }
-        actions.push(LogAction::AddSegment(segment_meta.clone()));
-        actions.push(LogAction::UpdateTableCoverage {
-            index_kind: self.index.kind.clone(),
-            coverage_path: snapshot_path.clone(),
-        });
-
-        telemetry.start_phase("transaction_commit");
-        let new_version = match self
-            .log
-            .publish_commit(
-                expected_version,
-                "append",
-                actions,
-                segment.commit_metadata.clone(),
-                || {
-                    segment.data_guard.disarm();
-                    for guard in &mut sidecar_guards {
-                        guard.disarm();
-                    }
+        replacements.sidecars.push((seg_cov_path, seg_cov_bytes));
+        let new_version = self
+            .publish_changes(
+                SegmentChanges {
+                    next_version,
+                    operation,
+                    replacements,
+                    addition: Some((segment_meta, &mut segment.data_guard)),
+                    updated_meta: maybe_updated_meta,
+                    commit_metadata: segment.commit_metadata.clone(),
+                    snapshot: new_snap_cov_bytes,
+                },
+                telemetry,
+                |source| AppendError::CommitAmbiguous {
+                    segment_path: relative_path.to_owned(),
+                    source: Box::new(source),
                 },
             )
-            .await
-        {
-            Ok(version) => version,
-            Err(source) if source.may_have_committed() => {
-                return Err(AppendError::CommitAmbiguous {
-                    segment_path: relative_path.to_string(),
-                    source: Box::new(source),
-                });
-            }
-            Err(source) => {
-                let error = AppendError::from(source);
-                let cleanup_started = Instant::now();
-                let error = self
-                    .rollback_created_artifacts(&created_sidecars, error)
-                    .await;
-                telemetry.record_cleanup(cleanup_started, &error);
-                for guard in &mut sidecar_guards {
-                    guard.disarm();
-                }
-                return Err(error);
-            }
-        };
-        telemetry.complete_phase();
-
-        // OCC invariant: a successful transaction commit must return
-        // the same "next" version we predicted when constructing `snapshot_path`.
-        // If this ever diverges, it indicates a severe bug between snapshot path
-        // construction and the transaction log implementation, so we panic rather
-        // than continuing with an inconsistent in-memory state.
-        assert_eq!(
-            new_version, next_version,
-            "transaction log returned unexpected version: expected {}, got {}",
-            next_version, new_version
-        );
-
-        // 8) Update in-memory state.
-        self.state.version = new_version;
-
-        if let Some(updated_meta) = maybe_updated_meta {
-            self.state.table_meta = updated_meta
-        }
-
-        for path in replacements.removed {
-            self.state.segments.remove(&path);
-        }
-        for masked in replacements.masked {
-            self.state.segments.insert(masked.path.clone(), masked);
-        }
-        self.state
-            .segments
-            .insert(segment_meta.path.clone(), segment_meta);
-
-        // Also update the snapshot pointer in state.
-        self.state.table_coverage = Some(TableCoveragePointer {
-            index_kind: self.index.kind.clone(),
-            coverage_path: snapshot_path,
-            version: new_version,
-        });
+            .await?;
 
         span.record("committed_version", new_version);
         span.record("outcome", "succeeded");
@@ -1241,6 +1175,7 @@ impl TimeSeriesTable {
         tracing::info!(
             name: "table.append",
             target: "timeseries_table_format::table::append",
+            operation,
             expected_version,
             committed_version = new_version,
             row_count,
@@ -1275,6 +1210,174 @@ impl TimeSeriesTable {
             max_rows_per_row_group: writer_settings.max_rows_per_row_group,
             max_bytes_per_row_group: writer_settings.max_bytes_per_row_group,
         })
+    }
+
+    // On an uncertain commit the log has already disarmed the artifact
+    // guards. Let the caller describe what it preserved, even for deletions
+    // with no new Parquet file.
+    async fn publish_changes<E: From<AppendError>>(
+        &mut self,
+        changes: SegmentChanges<'_>,
+        telemetry: &mut AppendTelemetry,
+        ambiguous: impl FnOnce(crate::transaction_log::CommitError) -> E,
+    ) -> Result<u64, E> {
+        let SegmentChanges {
+            next_version,
+            operation,
+            mut replacements,
+            mut addition,
+            updated_meta: mut maybe_updated_meta,
+            commit_metadata,
+            snapshot: new_snap_cov_bytes,
+        } = changes;
+        let expected_version = self.state.version;
+        let attempt_id = Uuid::new_v4();
+        let snapshot_content_id = if !self.index.entity_columns.is_empty() {
+            table_entity_coverage_id_v1(&self.index, &new_snap_cov_bytes)
+        } else {
+            table_coverage_id_v2(&self.index, &new_snap_cov_bytes)
+        };
+        let snapshot_file_id = coverage_file_id_for_attempt(&snapshot_content_id, &attempt_id);
+        let snapshot_path = table_snapshot_key(next_version, &snapshot_file_id)
+            .map_err(CoverageSidecarError::from)
+            .map_err(AppendError::from)?;
+
+        replacements
+            .sidecars
+            .push((snapshot_path.clone(), new_snap_cov_bytes));
+        let mut created_sidecars = Vec::new();
+        let mut sidecar_guards = Vec::<storage::FileCleanupGuard>::new();
+        for (path, bytes) in replacements.sidecars {
+            let mut guard =
+                storage::FileCleanupGuard::new_disarmed(self.location().as_ref(), Path::new(&path))
+                    .map_err(AppendError::from)?;
+            if let Err(source) =
+                write_coverage_sidecar_new_bytes(self.location(), Path::new(&path), &bytes).await
+            {
+                if source.storage_cleanup_failed() {
+                    created_sidecars.push(path);
+                }
+                let cleanup_started = Instant::now();
+                let error = self
+                    .rollback_created_artifacts(&created_sidecars, source.into())
+                    .await;
+                telemetry.record_cleanup(cleanup_started, &error);
+                for guard in &mut sidecar_guards {
+                    guard.disarm();
+                }
+                return Err(error.into());
+            }
+            guard.arm();
+            sidecar_guards.push(guard);
+            created_sidecars.push(path);
+        }
+        telemetry.complete_phase();
+
+        // 7) Build actions and atomically publish the commit.
+        let mut actions = Vec::new();
+        let feature = crate::metadata::protocol::DELETION_VECTORS_FEATURE;
+        let table_meta = &self.state.table_meta;
+        if !replacements.masked.is_empty()
+            && !(table_meta.required_reader_features().contains(feature)
+                && table_meta.required_writer_features().contains(feature))
+        {
+            let meta = maybe_updated_meta.get_or_insert_with(|| self.state.table_meta.clone());
+            meta.required_reader_features.insert(feature.into());
+            meta.required_writer_features.insert(feature.into());
+        }
+        if let Some(updated_meta) = maybe_updated_meta.clone() {
+            actions.push(LogAction::UpdateTableMeta(updated_meta));
+        }
+
+        for path in &replacements.removed {
+            actions.push(LogAction::RemoveSegment { path: path.clone() });
+        }
+        for masked in &replacements.masked {
+            actions.push(LogAction::RemoveSegment {
+                path: masked.path.clone(),
+            });
+            actions.push(LogAction::AddSegment(masked.clone()));
+        }
+        if let Some((segment, _)) = &addition {
+            actions.push(LogAction::AddSegment(segment.clone()));
+        }
+        actions.push(LogAction::UpdateTableCoverage {
+            index_kind: self.index.kind.clone(),
+            coverage_path: snapshot_path.clone(),
+        });
+
+        telemetry.start_phase("transaction_commit");
+        let new_version = match self
+            .log
+            .publish_commit(
+                expected_version,
+                operation,
+                actions,
+                commit_metadata,
+                || {
+                    if let Some((_, guard)) = &mut addition {
+                        guard.disarm();
+                    }
+                    for guard in &mut sidecar_guards {
+                        guard.disarm();
+                    }
+                },
+            )
+            .await
+        {
+            Ok(version) => version,
+            Err(source) if source.may_have_committed() => return Err(ambiguous(source)),
+            Err(source) => {
+                let error = AppendError::from(source);
+                let cleanup_started = Instant::now();
+                let error = self
+                    .rollback_created_artifacts(&created_sidecars, error)
+                    .await;
+                telemetry.record_cleanup(cleanup_started, &error);
+                for guard in &mut sidecar_guards {
+                    guard.disarm();
+                }
+                return Err(error.into());
+            }
+        };
+        telemetry.complete_phase();
+
+        // OCC invariant: a successful transaction commit must return
+        // the same "next" version we predicted when constructing `snapshot_path`.
+        // If this ever diverges, it indicates a severe bug between snapshot path
+        // construction and the transaction log implementation, so we panic rather
+        // than continuing with an inconsistent in-memory state.
+        assert_eq!(
+            new_version, next_version,
+            "transaction log returned unexpected version: expected {}, got {}",
+            next_version, new_version
+        );
+
+        // 8) Update in-memory state.
+        self.state.version = new_version;
+
+        if let Some(updated_meta) = maybe_updated_meta {
+            self.state.table_meta = updated_meta
+        }
+
+        for path in replacements.removed {
+            self.state.segments.remove(&path);
+        }
+        for masked in replacements.masked {
+            self.state.segments.insert(masked.path.clone(), masked);
+        }
+        if let Some((segment, _)) = addition {
+            self.state.segments.insert(segment.path.clone(), segment);
+        }
+
+        // Also update the snapshot pointer in state.
+        self.state.table_coverage = Some(TableCoveragePointer {
+            index_kind: self.index.kind.clone(),
+            coverage_path: snapshot_path,
+            version: new_version,
+        });
+
+        Ok(new_version)
     }
 
     /// Check whether this client supports appending to the current table.
@@ -1484,7 +1587,10 @@ impl TimeSeriesTable {
     where
         S: IntoRecordBatchReader<SourceKind>,
     {
-        let telemetry = AppendTelemetry::for_current_subscriber();
+        let telemetry = AppendTelemetry {
+            span: crate::operation_span("table.append"),
+            ..AppendTelemetry::for_current_subscriber()
+        };
         let preparation = (|| {
             self.check_append_support()?;
 
@@ -1492,7 +1598,7 @@ impl TimeSeriesTable {
             crate::transaction_log::log_store::validate_commit_metadata_size(&commit_metadata)
                 .map_err(AppendError::from)?;
             let writer_settings = AppendWriterOptions::from_source(&source).validate()?;
-            let span = tracing::Span::current();
+            let span = &telemetry.span;
             span.record("compression", writer_settings.compression.as_str());
             span.record(
                 "max_rows_per_row_group",
@@ -1524,12 +1630,7 @@ impl TimeSeriesTable {
             AppendWriter::new(self, reader.schema(), options, existing_rows, telemetry)
                 .context(crate::table::error::AppendSnafu)?;
         let append_result = async {
-            for batch in reader {
-                let batch = batch.context(ArrowInputSnafu)?;
-                writer.write_inner(&batch).await?;
-                drop(batch);
-                tokio::task::yield_now().await;
-            }
+            writer.write_reader(reader, |_, _| Ok(())).await?;
             let report = writer.commit_inner(commit_retries, commit_metadata).await?;
             if report.appended_segment.is_none() && report.rows_skipped == 0 {
                 return Err(AppendError::EmptyInput);
@@ -1551,6 +1652,7 @@ mod tests {
     mod finished_segment;
     mod keep_existing;
     mod keep_new;
+    mod range_change;
     mod retry;
     mod writer;
 

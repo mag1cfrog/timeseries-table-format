@@ -651,6 +651,36 @@ pub(super) fn path_or_current_dir(path: &Path) -> &Path {
     }
 }
 
+pub(super) fn ensure_local_root(root: &Path) -> StorageResult<()> {
+    let mut missing = Vec::new();
+    for ancestor in root.ancestors() {
+        if ancestor
+            .try_exists()
+            .map_err(StorageBackendError::from)
+            .context(OtherIoSnafu {
+                path: ancestor.display().to_string(),
+            })?
+        {
+            break;
+        }
+        missing.push(ancestor);
+    }
+    // Root creation and its syncs share one poll so cancellation cannot
+    // leave a background creator with unpersisted external directory links.
+    if !missing.is_empty() {
+        std::fs::create_dir_all(root)
+            .map_err(StorageBackendError::from)
+            .context(OtherIoSnafu {
+                path: root.display().to_string(),
+            })?;
+        for directory in missing {
+            sync_parent_dir(directory)?;
+        }
+    }
+
+    Ok(())
+}
+
 pub(super) async fn create_parent_dir(location: &StorageLocation, abs: &Path) -> StorageResult<()> {
     if let Some(parent) = abs.parent() {
         let root = location.staging_root()?;
@@ -672,31 +702,7 @@ pub(super) async fn create_parent_dir(location: &StorageLocation, abs: &Path) ->
             });
         }
 
-        let mut missing = Vec::new();
-        for ancestor in root.ancestors() {
-            if ancestor
-                .try_exists()
-                .map_err(StorageBackendError::from)
-                .context(OtherIoSnafu {
-                    path: ancestor.display().to_string(),
-                })?
-            {
-                break;
-            }
-            missing.push(ancestor);
-        }
-        // Root creation and its syncs share one poll so cancellation cannot
-        // leave a background creator with unpersisted external directory links.
-        if !missing.is_empty() {
-            std::fs::create_dir_all(&root)
-                .map_err(StorageBackendError::from)
-                .context(OtherIoSnafu {
-                    path: root.display().to_string(),
-                })?;
-            for directory in missing {
-                sync_parent_dir(directory)?;
-            }
-        }
+        ensure_local_root(&root)?;
 
         fs::create_dir_all(&parent)
             .await

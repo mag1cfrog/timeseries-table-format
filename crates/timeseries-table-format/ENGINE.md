@@ -126,8 +126,9 @@ including commits older than the latest checkpoint.
 
 ### Append (Arrow to Parquet)
 1. Validate the Arrow reader schema before consuming batches or creating output.
-2. On the first append, preserve and adopt that schema. Otherwise, match fields by name and
-   normalize exact or explicitly allowlisted lossless scalar types into registered field order.
+2. If the table has no schema, `append` or `replace_range` adopts the input schema.
+   Otherwise, match fields by name, apply only the permitted lossless scalar conversions
+   and put fields in the registered order.
 3. With `KeepExisting`, filter each batch against the snapshot's coverage bitmap and check
    the remaining keys for duplicates across batches. Stream retained rows into one Parquet
    segment. If every row was skipped, verify the snapshot version and return the skipped count.
@@ -195,6 +196,53 @@ Failed or cancelled commits do not expose a partially refreshed handle.
 - The ordered-index column must exist and have its configured integer or timestamp type.
 - If entity columns are configured, segments may contain multiple identities.
   Coverage overlap is checked independently for each `(identity, index interval)` pair.
+
+## Range corrections (Rust)
+
+Capture `table.state().version` before preparing a correction. For a table with an
+Int64 index and a single `symbol` column, the following function replaces ticks
+100 through 199 for AAPL. An explicit deletion clears the same range.
+
+```rust,no_run
+use arrow::record_batch::RecordBatch;
+use timeseries_table_format::{RangeChangeReport, TableError, TimeSeriesTable};
+
+async fn correct_ticks(
+    table: &mut TimeSeriesTable,
+    version: u64,
+    replacement: Option<RecordBatch>,
+) -> Result<RangeChangeReport, TableError> {
+    let entity = [("symbol", "AAPL".into())];
+    match replacement {
+        Some(batch) => table.replace_range(batch, &entity, 100_i64, 200_i64, version).await,
+        None => table.delete_range(&entity, 100_i64, 200_i64, version).await,
+    }
+}
+```
+
+Supply all entity columns by name with their registered types. Use `&[]` for a
+global index. Bounds select raw values in `[start, end)`. Null indexes survive.
+Pass `DateTime<Utc>` or `IndexValue::timestamp_nanos` for timestamp bounds.
+
+Replacement takes the same Arrow inputs as append. It removes every selected
+row, including keys omitted from the input. It accepts new keys in the range.
+Empty input, null indexes, rows outside the selection and duplicate intervals
+fail the operation. An interval occupied by a surviving row also blocks the
+replacement. Deleting an empty range of rows returns `no_op = true` after
+checking the version. The bounds must still satisfy `start < end`.
+
+Both operations first check the handle's version. A mismatch returns
+`RangeChangeError::SnapshotMismatch`. A change to the published version
+returns `CommitError::Conflict`. A local writer can instead encounter
+`CommitError::CommitInProgress` while another publisher holds the lock.
+Neither operation retries, even with an `AppendRequest` that requests retries.
+If either operation returns `RangeChangeError::CommitAmbiguous`, its changes
+may already be visible. Reopen and check history before retrying.
+
+The writer retires fully selected files. For partial files it reads the index
+and entity columns and records the original physical row positions in a deletion
+vector. Removed rows, replacement data and updated coverage become visible
+together. Retained snapshots keep their original data and deletion vectors.
 
 ## Keyed row updates (Rust)
 

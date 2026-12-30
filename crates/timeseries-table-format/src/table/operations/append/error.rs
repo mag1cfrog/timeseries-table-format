@@ -54,6 +54,12 @@ pub enum AppendError {
         backtrace: Backtrace,
     },
 
+    /// A range replacement must contain only complete keys in the selected range.
+    #[snafu(display(
+        "Replacement rows must have a non-null index in [start, end) and match the selected entity"
+    ))]
+    ReplacementOutsideRange,
+
     /// An append input contained no rows.
     #[snafu(display("Cannot append an empty Arrow input"))]
     EmptyInput,
@@ -200,6 +206,17 @@ pub enum AppendError {
     ReplacementKeysMismatch {
         /// Inconsistent existing segment.
         path: String,
+    },
+
+    /// The same interval was selected in more than one live segment.
+    #[snafu(display(
+        "Range correction matched {rows} rows but only {keys} distinct interval keys"
+    ))]
+    DuplicateRangeKeys {
+        /// Rows selected across all segments.
+        rows: u128,
+        /// Unique selected intervals for the target identity.
+        keys: u64,
     },
 
     /// A keep-new input row has no usable ordered index.
