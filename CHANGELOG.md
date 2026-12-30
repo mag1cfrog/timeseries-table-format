@@ -6,6 +6,16 @@ Rust library, CLI, and Python releases.
 
 ## Unreleased
 
+## 0.13.1
+
+
+### Features
+
+- Add time travel by table version for local and S3 tables ([#489](https://github.com/mag1cfrog/timeseries-table-format/pull/489)) ([69f2746](https://github.com/mag1cfrog/timeseries-table-format/commit/69f2746f9ca06d0e01b2cebb6d6036a49d33bf83))
+
+- Add atomic delete_range and replace_range for Rust and Python ([#491](https://github.com/mag1cfrog/timeseries-table-format/pull/491)) ([c6d6850](https://github.com/mag1cfrog/timeseries-table-format/commit/c6d685099796ea5a6a7ff4dcf65a32b26a9c6b47))
+
+
 ## 0.13.0
 
 
