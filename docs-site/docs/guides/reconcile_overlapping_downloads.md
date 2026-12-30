@@ -35,6 +35,50 @@ Every input key must be unique. Even an identical replay writes a new version.
 Both keep policies require a non-null ordered index. Plain `table.append(download)`
 uses `reject` and fails the whole append on a stored key.
 
+## Replace a complete range
+
+Suppose a vendor withdraws one trade and corrects two others. If the new file
+covers the entire trading day, use `replace_range`. The withdrawn trade disappears
+even though the file has no row for it. If the vendor sends only the two changed
+trades, use `keep_new` to preserve every other trade.
+
+For a table keyed by `symbol` and a UTC timestamp, capture the version before
+preparing the replacement. Check that the download covers the full day.
+The library rejects an empty download, but it cannot tell whether a nonempty
+download is complete.
+
+```python
+from datetime import datetime, timezone
+
+base = table.version()
+start = datetime(2026, 3, 2, tzinfo=timezone.utc)
+end = datetime(2026, 3, 3, tzinfo=timezone.utc)
+report = table.replace_range(
+    corrected_day,
+    entity={"symbol": "AAPL"},
+    start=start,
+    end=end,
+    expected_version=base,
+)
+print(report.committed_version, report.rows_removed, report.rows_written)
+```
+
+The call replaces AAPL rows from midnight on March 2 up to, but excluding,
+midnight on March 3. It leaves other symbols alone. To withdraw the entire
+day, use the following call **instead of** the replacement.
+
+```python
+report = table.delete_range(
+    entity={"symbol": "AAPL"}, start=start, end=end, expected_version=base
+)
+```
+
+On `ConflictError`, reopen the table and review the intervening changes before
+preparing another correction. Use [time travel](time_travel.md) to compare
+the original and corrected snapshots while both versions are retained.
+See the [range API](../reference/timeseries_table.md#delete-or-replace-a-range)
+for boundary rules and report fields.
+
 ## Review individual value changes
 
 Compare payloads explicitly when you need to report revisions, reject a changed

@@ -2,6 +2,7 @@
 mod error_map;
 mod exceptions;
 mod python_logging;
+mod range;
 #[allow(dead_code)]
 mod sql_stream_reader;
 mod tokio_runner;
@@ -9,6 +10,7 @@ mod tokio_runner;
 #[pyo3::pymodule]
 mod _native {
 
+    use crate::range::{self, RangeChangeReport};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{OsString, c_char, c_void};
     use std::sync::{Arc, Mutex};
@@ -2082,7 +2084,10 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
             .transpose()
     }
 
-    fn datetime_to_utc(value: &Bound<'_, PyAny>, argument: &str) -> PyResult<DateTime<Utc>> {
+    pub(super) fn datetime_to_utc(
+        value: &Bound<'_, PyAny>,
+        argument: &str,
+    ) -> PyResult<DateTime<Utc>> {
         let value = value.cast::<PyDateTime>()?;
         if value.call_method0("utcoffset")?.is_none() {
             return Err(PyTypeError::new_err(format!(
@@ -2219,6 +2224,53 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
     }
 
     impl TimeSeriesTable {
+        fn change_range(
+            &mut self,
+            source: Option<&Bound<'_, PyAny>>,
+            start: &Bound<'_, PyAny>,
+            end: &Bound<'_, PyAny>,
+            expected_version: &Bound<'_, PyAny>,
+            entity: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<RangeChangeReport> {
+            let py = start.py();
+            let root = &self.table_root;
+            let columns = self.inner.index_spec().entity_columns.clone();
+            let map_error =
+                |py: Python<'_>, error| table_error_to_py_with_root(py, root, &columns, error);
+            self.inner
+                .ensure_append_supported()
+                .map_err(|err| map_error(py, err))?;
+            let parse = || -> PyResult<_> {
+                let version = parse_version(expected_version, "expected_version")?;
+                let kind = &self.inner.index_spec().kind;
+                let start = range::bound(kind, start, "start")?;
+                let end = range::bound(kind, end, "end")?;
+                let reader = source.map(record_batch_reader_from_python).transpose()?;
+                let identity = range::entity(&self.inner, &columns, entity, reader.as_ref())?;
+                Ok((reader, identity, start, end, version))
+            };
+            let (reader, identity, start, end, version) =
+                parse().map_err(|err| py_error_with_table_root(py, root, err.to_string(), err))?;
+            let rt = tokio_runner::global_runtime()?;
+            let table = &mut self.inner;
+            tokio_runner::run_blocking_map_err(
+                py,
+                rt.as_ref(),
+                async move {
+                    match reader {
+                        Some(reader) => {
+                            table
+                                .replace_range(reader, &identity, start, end, version)
+                                .await
+                        }
+                        None => table.delete_range(&identity, start, end, version).await,
+                    }
+                },
+                map_error,
+            )
+            .map(RangeChangeReport::from)
+        }
+
         fn optimize_layout(
             &mut self,
             py: Python<'_>,
@@ -2652,6 +2704,34 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
                     )
                 },
             )
+        }
+
+        /// Remove one entity's rows in [start, end). A miss checks the version
+        /// and leaves the table unchanged. Omit entity only for a global index.
+        #[pyo3(signature = (*, start, end, expected_version, entity=None))]
+        fn delete_range(
+            &mut self,
+            start: &Bound<'_, PyAny>,
+            end: &Bound<'_, PyAny>,
+            expected_version: &Bound<'_, PyAny>,
+            entity: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<RangeChangeReport> {
+            self.change_range(None, start, end, expected_version, entity)
+        }
+
+        /// Atomically replace all rows in [start, end) for one complete entity.
+        /// Supply the entire desired range. Omitted rows disappear. Empty input
+        /// is rejected. Any intervening commit conflicts without retry.
+        #[pyo3(signature = (source, *, start, end, expected_version, entity=None))]
+        fn replace_range(
+            &mut self,
+            source: &Bound<'_, PyAny>,
+            start: &Bound<'_, PyAny>,
+            end: &Bound<'_, PyAny>,
+            expected_version: &Bound<'_, PyAny>,
+            entity: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<RangeChangeReport> {
+            self.change_range(Some(source), start, end, expected_version, entity)
         }
 
         /// Assign selected existing payload columns by complete entity and raw index keys.
@@ -3680,6 +3760,7 @@ Cast unsupported columns to supported Arrow types, or use Session.sql(...) to ma
         m.add_class::<AppendReport>()?;
         m.add_class::<KeepExistingAppendReport>()?;
         m.add_class::<CommitHistoryEntry>()?;
+        m.add_class::<RangeChangeReport>()?;
         m.add_class::<UpdateRowsReport>()?;
         m.add_class::<CompactReport>()?;
         m.add_class::<OptimizePlan>()?;

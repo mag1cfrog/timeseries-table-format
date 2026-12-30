@@ -132,6 +132,40 @@ raise `ValueError`; writer settings are validated before the source is exported 
 Table failures use the library's existing [exception hierarchy](exceptions.md). Boundary and
 mid-stream source failures do not commit a new version.
 
+## Delete or replace a range
+
+```text
+table.delete_range(*, start, end, expected_version, entity=None)
+table.replace_range(source, *, start, end, expected_version, entity=None)
+```
+
+Both methods select visible rows where `start <= index < end`. Null indexes
+stay in the table. The bounds must satisfy `start < end`.
+
+| Argument | Accepted values |
+|---|---|
+| `start`, `end` | For Int64 and UInt64, Python integers in the index domain, excluding bool. For timestamps, timezone-aware datetimes or Arrow timestamp scalars. Use `pyarrow.TimestampScalar` for nanosecond precision. |
+| `entity` | A dict with exactly the configured entity columns and their string or integer values. Omit it on tables without entity columns. |
+| `expected_version` | The positive integer version used to prepare the correction. Both the handle and the published table must match. |
+| `source` | A nonempty [Arrow input](#append-arrow-data) containing all desired rows for this entity and range. Append schema rules apply. |
+
+`replace_range` removes omitted rows and can insert new ones. Each supplied row
+must have a non-null index inside the range and match the entity. Interval
+uniqueness still applies. For example, if a row at 10:05 survives a correction
+starting at 10:15, an hourly table rejects an incoming 10:20 row for that entity.
+
+Both calls return an immutable `RangeChangeReport` with `starting_version`,
+`committed_version`, `rows_removed`, `rows_written` and `no_op`. A deletion with
+no matches checks the version and returns `no_op=True` with equal versions.
+Every successful replacement commits once, even if the values are unchanged.
+In that case the report counts the rows on both sides of the replacement.
+
+A concurrent commit raises `ConflictError` without an automatic retry.
+If publication has an uncertain outcome, reopen and check history before
+retrying. History records `delete_range` and `replace_range`. Each commit
+publishes the row changes and coverage together on local storage and S3.
+See [Replace a complete range](../guides/reconcile_overlapping_downloads.md#replace-a-complete-range).
+
 ## Update row values
 
 ```python

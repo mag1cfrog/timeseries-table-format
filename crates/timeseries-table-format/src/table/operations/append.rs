@@ -11,12 +11,14 @@
 pub(super) mod error;
 mod keep_existing;
 mod keep_new;
+mod range;
 mod retry;
 mod writer;
 
 /// Report returned by [`TimeSeriesTable::append_keep_existing`].
 pub use AppendCommitReport as KeepExistingAppendReport;
 use keep_existing::KeepExistingFilter;
+pub use range::{RangeChangeError, RangeChangeReport};
 pub use writer::AppendWriter;
 
 use error::AppendError;
@@ -382,6 +384,18 @@ impl AppendWriterOptions {
             .set_max_row_group_bytes(Some(self.max_bytes_per_row_group))
             .build()
     }
+}
+
+// Sidecars, an optional Parquet file and the coverage pointer share a single
+// publication boundary. Only a definite failure permits removing staged files.
+struct SegmentChanges<'a> {
+    next_version: u64,
+    operation: &'static str,
+    replacements: keep_new::ReplacementPlan,
+    addition: Option<(SegmentMeta, &'a mut storage::FileCleanupGuard)>,
+    updated_meta: Option<crate::TableMeta>,
+    commit_metadata: BTreeMap<String, String>,
+    snapshot: Vec<u8>,
 }
 
 struct PendingAppendSegment {
@@ -884,6 +898,23 @@ impl TimeSeriesTable {
         existing_rows: ExistingRowPolicy,
         telemetry: &mut AppendTelemetry,
     ) -> Result<AppendReport, AppendError> {
+        self.publish_segment(segment, next_version, existing_rows, None, telemetry)
+            .await
+    }
+
+    async fn publish_segment(
+        &mut self,
+        segment: &mut FinishedAppendSegment,
+        next_version: u64,
+        existing_rows: ExistingRowPolicy,
+        removal: Option<range::Removal>,
+        telemetry: &mut AppendTelemetry,
+    ) -> Result<AppendReport, AppendError> {
+        let operation = if removal.is_some() {
+            "replace_range"
+        } else {
+            "append"
+        };
         let relative_path = segment.relative_path.as_str();
         let writer_settings = segment.settings;
         let rel_path = Path::new(relative_path);
@@ -937,7 +968,7 @@ impl TimeSeriesTable {
         // - logical_schema == Some(..): enforce no schema evolution by field name.
         let maybe_table_schema = self.state.table_meta.logical_schema.as_ref();
 
-        let mut maybe_updated_meta = match maybe_table_schema {
+        let maybe_updated_meta = match maybe_table_schema {
             None if expected_version == 1 => {
                 let mut updated_meta = self.state.table_meta.clone();
                 updated_meta.logical_schema = Some(segment_schema.clone());
@@ -965,7 +996,7 @@ impl TimeSeriesTable {
         telemetry.start_phase("coverage_and_overlap");
         let mut replacements = keep_new::ReplacementPlan::default();
         let (seg_cov_bytes, new_snap_cov_bytes, entity_layout) = if has_entity_columns {
-            let table_cov = self
+            let mut table_cov = self
                 .read_append_snapshot(self.load_entity_coverage_with_recovery::<AppendError>())
                 .await?;
 
@@ -978,6 +1009,10 @@ impl TimeSeriesTable {
                 ),
             };
             let entity_layout = classify_entity_layout(relative_path, segment_cov)?;
+            if let Some(removal) = &removal {
+                removal.validate_input(&segment_meta, &entity_layout, segment_cov.cardinality())?;
+                removal.subtract_entity(&mut table_cov)?;
+            }
 
             if existing_rows == ExistingRowPolicy::KeepNew {
                 replacements = self
@@ -1005,12 +1040,13 @@ impl TimeSeriesTable {
             let seg_bytes = entity_coverage_to_bytes(segment_cov)
                 .map_err(CoverageSidecarError::from)
                 .map_err(AppendError::from)?;
-            let snapshot_bytes = entity_coverage_to_bytes(&table_cov.union(segment_cov))
+            table_cov.union_inplace(segment_cov);
+            let snapshot_bytes = entity_coverage_to_bytes(&table_cov)
                 .map_err(CoverageSidecarError::from)
                 .map_err(AppendError::from)?;
             (seg_bytes, snapshot_bytes, entity_layout)
         } else {
-            let table_cov = self
+            let mut table_cov = self
                 .read_append_snapshot(self.load_global_coverage_with_recovery::<AppendError>())
                 .await?;
 
@@ -1023,6 +1059,14 @@ impl TimeSeriesTable {
                 ),
             };
 
+            if let Some(removal) = &removal {
+                removal.validate_input(
+                    &segment_meta,
+                    &SegmentEntityLayout::NotApplicable,
+                    u128::from(segment_cov.cardinality()),
+                )?;
+                removal.subtract_global(&mut table_cov)?;
+            }
             if existing_rows == ExistingRowPolicy::KeepNew {
                 replacements = self
                     .read_append_snapshot(self.plan_segment_replacements(
@@ -1050,7 +1094,8 @@ impl TimeSeriesTable {
             let seg_bytes = coverage_to_bytes(segment_cov)
                 .map_err(CoverageSidecarError::from)
                 .map_err(AppendError::from)?;
-            let snapshot_bytes = coverage_to_bytes(&table_cov.union(segment_cov))
+            table_cov.union_inplace(segment_cov);
+            let snapshot_bytes = coverage_to_bytes(&table_cov)
                 .map_err(CoverageSidecarError::from)
                 .map_err(AppendError::from)?;
             (
@@ -1082,7 +1127,87 @@ impl TimeSeriesTable {
             .map_err(CoverageSidecarError::from)
             .map_err(AppendError::from)?;
 
-        let snapshot_content_id = if has_entity_columns {
+        if let Some(change) = removal {
+            replacements = change.plan;
+        }
+        segment_meta.coverage_path = Some(seg_cov_path.clone());
+        segment_meta.entity_layout = entity_layout;
+        replacements.sidecars.push((seg_cov_path, seg_cov_bytes));
+        let new_version = self
+            .publish_changes(
+                SegmentChanges {
+                    next_version,
+                    operation,
+                    replacements,
+                    addition: Some((segment_meta, &mut segment.data_guard)),
+                    updated_meta: maybe_updated_meta,
+                    commit_metadata: segment.commit_metadata.clone(),
+                    snapshot: new_snap_cov_bytes,
+                },
+                telemetry,
+            )
+            .await?;
+
+        span.record("committed_version", new_version);
+        span.record("outcome", "succeeded");
+        let row_group_statistics = meta_report.row_group_statistics;
+        tracing::info!(
+            name: "table.append",
+            target: "timeseries_table_format::table::append",
+            operation,
+            expected_version,
+            committed_version = new_version,
+            row_count,
+            batches_consumed = telemetry.batches_consumed,
+            row_group_count = meta_report.row_group_count,
+            row_group_rows_min = row_group_statistics.rows.min,
+            row_group_rows_median = row_group_statistics.rows.median,
+            row_group_rows_max = row_group_statistics.rows.max,
+            row_group_compressed_bytes_min = row_group_statistics.compressed_bytes.min,
+            row_group_compressed_bytes_median = row_group_statistics.compressed_bytes.median,
+            row_group_compressed_bytes_max = row_group_statistics.compressed_bytes.max,
+            row_group_uncompressed_bytes_min = row_group_statistics.uncompressed_bytes.min,
+            row_group_uncompressed_bytes_median = row_group_statistics.uncompressed_bytes.median,
+            row_group_uncompressed_bytes_max = row_group_statistics.uncompressed_bytes.max,
+            file_size_bytes,
+            entity_layout = entity_layout_name,
+            compression = writer_settings.compression.as_str(),
+            max_rows_per_row_group = writer_settings.max_rows_per_row_group,
+            max_bytes_per_row_group = writer_settings.max_bytes_per_row_group,
+            total_duration_ms = elapsed_ms(telemetry.append_started),
+            outcome = "succeeded",
+            "Appended Parquet segment"
+        );
+        Ok(AppendReport {
+            starting_version: expected_version,
+            committed_version: new_version,
+            segment_path: relative_path.to_string(),
+            row_count,
+            row_group_count: meta_report.row_group_count,
+            file_size_bytes,
+            compression: writer_settings.compression,
+            max_rows_per_row_group: writer_settings.max_rows_per_row_group,
+            max_bytes_per_row_group: writer_settings.max_bytes_per_row_group,
+        })
+    }
+
+    async fn publish_changes(
+        &mut self,
+        changes: SegmentChanges<'_>,
+        telemetry: &mut AppendTelemetry,
+    ) -> Result<u64, AppendError> {
+        let SegmentChanges {
+            next_version,
+            operation,
+            mut replacements,
+            mut addition,
+            updated_meta: mut maybe_updated_meta,
+            commit_metadata,
+            snapshot: new_snap_cov_bytes,
+        } = changes;
+        let expected_version = self.state.version;
+        let attempt_id = Uuid::new_v4();
+        let snapshot_content_id = if !self.index.entity_columns.is_empty() {
             table_entity_coverage_id_v1(&self.index, &new_snap_cov_bytes)
         } else {
             table_coverage_id_v2(&self.index, &new_snap_cov_bytes)
@@ -1092,9 +1217,6 @@ impl TimeSeriesTable {
             .map_err(CoverageSidecarError::from)
             .map_err(AppendError::from)?;
 
-        replacements
-            .sidecars
-            .push((seg_cov_path.clone(), seg_cov_bytes));
         replacements
             .sidecars
             .push((snapshot_path.clone(), new_snap_cov_bytes));
@@ -1128,9 +1250,6 @@ impl TimeSeriesTable {
         telemetry.complete_phase();
 
         // 7) Build actions and atomically publish the commit.
-        segment_meta.coverage_path = Some(seg_cov_path);
-        segment_meta.entity_layout = entity_layout;
-
         let mut actions = Vec::new();
         let feature = crate::metadata::protocol::DELETION_VECTORS_FEATURE;
         let table_meta = &self.state.table_meta;
@@ -1155,7 +1274,9 @@ impl TimeSeriesTable {
             });
             actions.push(LogAction::AddSegment(masked.clone()));
         }
-        actions.push(LogAction::AddSegment(segment_meta.clone()));
+        if let Some((segment, _)) = &addition {
+            actions.push(LogAction::AddSegment(segment.clone()));
+        }
         actions.push(LogAction::UpdateTableCoverage {
             index_kind: self.index.kind.clone(),
             coverage_path: snapshot_path.clone(),
@@ -1166,11 +1287,13 @@ impl TimeSeriesTable {
             .log
             .publish_commit(
                 expected_version,
-                "append",
+                operation,
                 actions,
-                segment.commit_metadata.clone(),
+                commit_metadata,
                 || {
-                    segment.data_guard.disarm();
+                    if let Some((_, guard)) = &mut addition {
+                        guard.disarm();
+                    }
                     for guard in &mut sidecar_guards {
                         guard.disarm();
                     }
@@ -1180,8 +1303,11 @@ impl TimeSeriesTable {
         {
             Ok(version) => version,
             Err(source) if source.may_have_committed() => {
+                let Some((segment, _)) = addition else {
+                    return Err(source.into());
+                };
                 return Err(AppendError::CommitAmbiguous {
-                    segment_path: relative_path.to_string(),
+                    segment_path: segment.path,
                     source: Box::new(source),
                 });
             }
@@ -1224,9 +1350,9 @@ impl TimeSeriesTable {
         for masked in replacements.masked {
             self.state.segments.insert(masked.path.clone(), masked);
         }
-        self.state
-            .segments
-            .insert(segment_meta.path.clone(), segment_meta);
+        if let Some((segment, _)) = addition {
+            self.state.segments.insert(segment.path.clone(), segment);
+        }
 
         // Also update the snapshot pointer in state.
         self.state.table_coverage = Some(TableCoveragePointer {
@@ -1235,46 +1361,7 @@ impl TimeSeriesTable {
             version: new_version,
         });
 
-        span.record("committed_version", new_version);
-        span.record("outcome", "succeeded");
-        let row_group_statistics = meta_report.row_group_statistics;
-        tracing::info!(
-            name: "table.append",
-            target: "timeseries_table_format::table::append",
-            expected_version,
-            committed_version = new_version,
-            row_count,
-            batches_consumed = telemetry.batches_consumed,
-            row_group_count = meta_report.row_group_count,
-            row_group_rows_min = row_group_statistics.rows.min,
-            row_group_rows_median = row_group_statistics.rows.median,
-            row_group_rows_max = row_group_statistics.rows.max,
-            row_group_compressed_bytes_min = row_group_statistics.compressed_bytes.min,
-            row_group_compressed_bytes_median = row_group_statistics.compressed_bytes.median,
-            row_group_compressed_bytes_max = row_group_statistics.compressed_bytes.max,
-            row_group_uncompressed_bytes_min = row_group_statistics.uncompressed_bytes.min,
-            row_group_uncompressed_bytes_median = row_group_statistics.uncompressed_bytes.median,
-            row_group_uncompressed_bytes_max = row_group_statistics.uncompressed_bytes.max,
-            file_size_bytes,
-            entity_layout = entity_layout_name,
-            compression = writer_settings.compression.as_str(),
-            max_rows_per_row_group = writer_settings.max_rows_per_row_group,
-            max_bytes_per_row_group = writer_settings.max_bytes_per_row_group,
-            total_duration_ms = elapsed_ms(telemetry.append_started),
-            outcome = "succeeded",
-            "Appended Parquet segment"
-        );
-        Ok(AppendReport {
-            starting_version: expected_version,
-            committed_version: new_version,
-            segment_path: relative_path.to_string(),
-            row_count,
-            row_group_count: meta_report.row_group_count,
-            file_size_bytes,
-            compression: writer_settings.compression,
-            max_rows_per_row_group: writer_settings.max_rows_per_row_group,
-            max_bytes_per_row_group: writer_settings.max_bytes_per_row_group,
-        })
+        Ok(new_version)
     }
 
     /// Check whether this client supports appending to the current table.
@@ -1524,12 +1611,7 @@ impl TimeSeriesTable {
             AppendWriter::new(self, reader.schema(), options, existing_rows, telemetry)
                 .context(crate::table::error::AppendSnafu)?;
         let append_result = async {
-            for batch in reader {
-                let batch = batch.context(ArrowInputSnafu)?;
-                writer.write_inner(&batch).await?;
-                drop(batch);
-                tokio::task::yield_now().await;
-            }
+            writer.write_reader(reader).await?;
             let report = writer.commit_inner(commit_retries, commit_metadata).await?;
             if report.appended_segment.is_none() && report.rows_skipped == 0 {
                 return Err(AppendError::EmptyInput);
@@ -1551,6 +1633,7 @@ mod tests {
     mod finished_segment;
     mod keep_existing;
     mod keep_new;
+    mod range_change;
     mod retry;
     mod writer;
 

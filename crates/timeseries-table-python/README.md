@@ -23,6 +23,7 @@ DataFusion SQL. Query results are returned as `pyarrow.Table` objects.
 - [Time travel](https://mag1cfrog.github.io/timeseries-table-format/guides/time_travel/) with `session.register_tstable("prices", root, version=42)`
 - Materialized and streaming Arrow result APIs
 - Explicit nullable-column addition through `table.add_columns(pyarrow.Schema)`
+- [Delete or replace a complete range](https://mag1cfrog.github.io/timeseries-table-format/guides/reconcile_overlapping_downloads/#replace-a-complete-range) with `table.delete_range` or `table.replace_range`
 - Atomic keyed value updates through `table.update_rows(source, columns=..., expected_version=...)`
 
 The current release does not support column dropping/renaming, automatic schema merging, row insertion/deletion through updates, or general merges.

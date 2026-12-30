@@ -10,7 +10,8 @@ use snafu::prelude::*;
 use super::compaction::CompactError;
 use super::operations::{
     AddColumnsError, AppendError, CheckpointError, CoverageQueryError, CreateTableError,
-    OpenTableError, OptimizeError, ScanError, TableStateAccessError, UpdateRowsError, VacuumError,
+    OpenTableError, OptimizeError, RangeChangeError, ScanError, TableStateAccessError,
+    UpdateRowsError, VacuumError,
 };
 
 /// Errors from high-level time-series table operations.
@@ -23,6 +24,13 @@ use super::operations::{
 #[snafu(visibility(pub(crate)))]
 #[non_exhaustive]
 pub enum TableError {
+    /// A range deletion or replacement failed.
+    #[snafu(display("Range change failed: {source}"))]
+    RangeChange {
+        /// Complete range validation or publication failure.
+        #[snafu(source(from(RangeChangeError, Box::new)), backtrace)]
+        source: Box<RangeChangeError>,
+    },
     /// An atomic keyed row update failed.
     #[snafu(display("Row update failed: {source}"))]
     UpdateRows {

@@ -140,6 +140,20 @@ class KeepExistingAppendReport:
         """Committed segment, or None when every input key was already present."""
         ...
 
+class RangeChangeReport:
+    """Counts visible rows removed and replacement rows written."""
+
+    @property
+    def starting_version(self) -> int: ...
+    @property
+    def committed_version(self) -> int: ...
+    @property
+    def rows_removed(self) -> int: ...
+    @property
+    def rows_written(self) -> int: ...
+    @property
+    def no_op(self) -> bool: ...
+
 class UpdateRowsReport:
     """Result of assigning selected payload columns by complete row keys."""
 
@@ -615,6 +629,40 @@ class TimeSeriesTable:
         the skipped count if the version is current or raises `ConflictError` if the
         table has advanced, regardless of `commit_retries`.
         A full replay publishes no commit.
+        """
+        ...
+
+    def delete_range(
+        self,
+        *,
+        start: int | datetime | pyarrow.TimestampScalar,
+        end: int | datetime | pyarrow.TimestampScalar,
+        expected_version: int,
+        entity: dict[str, str | int] | None = None,
+    ) -> RangeChangeReport:
+        """Remove visible rows in [start, end) for one complete entity.
+
+        Use raw integer values, aware datetimes or exact Arrow timestamp scalars.
+        Omit entity for a global index. A miss checks the version without a commit.
+        """
+        ...
+
+    def replace_range(
+        self,
+        source: pyarrow.RecordBatch
+        | pyarrow.Table
+        | pyarrow.RecordBatchReader
+        | _ArrowStreamExportable,
+        *,
+        start: int | datetime | pyarrow.TimestampScalar,
+        end: int | datetime | pyarrow.TimestampScalar,
+        expected_version: int,
+        entity: dict[str, str | int] | None = None,
+    ) -> RangeChangeReport:
+        """Replace the entire [start, end) range in one version-checked commit.
+
+        Bounds and entity follow delete_range. All input rows must belong to the
+        range. Omitted rows disappear. Empty input and null indexes are rejected.
         """
         ...
 

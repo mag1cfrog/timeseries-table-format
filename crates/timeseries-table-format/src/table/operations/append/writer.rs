@@ -119,6 +119,24 @@ impl<'a> AppendWriter<'a> {
         result.context(crate::table::error::AppendSnafu)
     }
 
+    pub(super) async fn write_reader(
+        &mut self,
+        reader: impl arrow::array::RecordBatchReader,
+    ) -> Result<(), AppendError> {
+        for batch in reader {
+            let batch = batch.context(ArrowInputSnafu)?;
+            self.write_inner(&batch).await?;
+            drop(batch);
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_pending(mut self) -> Option<(PendingAppendSegment, AppendTelemetry)> {
+        self.telemetry.complete_phase();
+        self.pending.take().map(|segment| (segment, self.telemetry))
+    }
+
     pub(super) async fn write_inner(
         &mut self,
         batch: &ArrowRecordBatch,

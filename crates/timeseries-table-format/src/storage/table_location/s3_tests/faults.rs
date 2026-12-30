@@ -534,3 +534,63 @@ async fn historical_open_rechecks_retention_after_concurrent_publication() -> Te
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn range_changes_preserve_sidecars_when_the_publication_response_is_lost() -> TestResult {
+    use super::collect_scan_rows;
+    use crate::{IndexValue, coverage::EntityValue};
+    let ms = IndexValue::timestamp_millis;
+    for replace in [false, true] {
+        for fault in [Fault::LoseReply, Fault::LoseReplyAndRead] {
+            let store = Arc::new(FaultStore::new(fault));
+            let normal = Arc::new(store.inner.clone());
+            let mut base =
+                TimeSeriesTable::create(object_table(&normal), make_basic_table_meta()).await?;
+            base.append(sample_batch(vec![0, 60_000], vec![1., 2.])?)
+                .await?;
+            base.write_checkpoint().await?;
+            let mut table = TimeSeriesTable::open(object_table(&store)).await?;
+            let entity = [("symbol", EntityValue::from("A"))];
+            let result = if replace {
+                table
+                    .replace_range(
+                        sample_batch(vec![1], vec![3.])?,
+                        &entity,
+                        ms(0)?,
+                        ms(60_000)?,
+                        2,
+                    )
+                    .await
+            } else {
+                table.delete_range(&entity, ms(0)?, ms(60_000)?, 2).await
+            };
+            assert!(store.lost_reply.load(Ordering::Acquire));
+            if matches!(fault, Fault::LoseReply) {
+                assert_eq!(result?.committed_version, 3);
+            } else {
+                assert!(matches!(result, Err(TableError::RangeChange { .. })));
+                assert_eq!(table.state().version, 2);
+            }
+            let fresh = TimeSeriesTable::open(object_table(&normal)).await?;
+            assert_eq!(fresh.state().version, 3);
+            let mut rows = collect_scan_rows(&fresh, ms(0)?, ms(120_000)?).await?;
+            rows.sort_by_key(|row| row.0);
+            let mut expected = vec![(60_000, "A".to_owned(), 2.)];
+            if replace {
+                expected.insert(0, (1, "A".to_owned(), 3.));
+            }
+            assert_eq!(rows, expected);
+            assert_eq!(
+                fresh
+                    .coverage_ratio_for_entity_range(&entity, ms(0)?, ms(120_000)?)
+                    .await?,
+                if replace { 1. } else { 0.5 }
+            );
+            assert_eq!(
+                collect_scan_rows(&base, ms(0)?, ms(120_000)?).await?.len(),
+                2
+            );
+        }
+    }
+    Ok(())
+}

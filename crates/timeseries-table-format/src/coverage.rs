@@ -154,6 +154,10 @@ impl Coverage {
         self.present
     }
 
+    pub(crate) fn subtract(&mut self, removed: &Self) {
+        self.present -= &removed.present;
+    }
+
     /// Return the union of two coverage sets.
     pub fn union(&self, other: &Self) -> Self {
         Self::from_treemap(&self.present | &other.present)
@@ -379,6 +383,19 @@ impl EntityCoverage {
             .entry(identity)
             .and_modify(|current| current.union_inplace(&coverage))
             .or_insert(coverage);
+    }
+
+    pub(crate) fn into_identity(mut self, identity: &EntityIdentity) -> Option<Coverage> {
+        self.by_identity.remove(identity)
+    }
+
+    pub(crate) fn subtract(&mut self, identity: &EntityIdentity, removed: &Coverage) {
+        if let Some(keys) = self.by_identity.get_mut(identity) {
+            keys.subtract(removed);
+            if keys.is_empty() {
+                self.by_identity.remove(identity);
+            }
+        }
     }
 
     /// Return the union of two entity-scoped coverage values.

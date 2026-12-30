@@ -38,6 +38,16 @@ pub(crate) fn global_runtime() -> PyResult<Arc<Runtime>> {
     ))
 }
 
+// An Arrow reader can invoke Python while a write is polling its input.
+// Allow that callback to use another table handle on the same thread.
+fn wait_for_operation<F>(py: Python<'_>, rt: &Runtime, fut: F) -> F::Output
+where
+    F: Future + Send,
+    F::Output: Send,
+{
+    py.detach(|| tokio::task::block_in_place(|| rt.block_on(fut)))
+}
+
 #[allow(dead_code)]
 pub(crate) fn run_blocking<T, E, F>(py: Python<'_>, rt: &Runtime, fut: F) -> PyResult<T>
 where
@@ -45,7 +55,7 @@ where
     T: Send,
     E: Display + Send,
 {
-    let result = py.detach(|| rt.block_on(fut));
+    let result = wait_for_operation(py, rt, fut);
     result.map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
@@ -62,7 +72,7 @@ where
     E: Send,
     MapErr: FnOnce(Python<'_>, E) -> PyErr,
 {
-    let result = py.detach(|| rt.block_on(fut));
+    let result = wait_for_operation(py, rt, fut);
     match result {
         Ok(v) => Ok(v),
         Err(e) => Err(map_err(py, e)),

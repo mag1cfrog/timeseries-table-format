@@ -60,7 +60,8 @@ before preparing its input or creating artifacts.
 
 ## Partial row replacement
 
-The first `keep_new` append that replaces some of a segment's visible rows adds
+The first `keep_new` append, `delete_range` or `replace_range` that hides only
+some of a segment's visible rows adds
 `deletion_vectors` to both required feature sets in the same protocol-7 commit.
 The transaction log records a deletion-vector sidecar in the descriptor for that
 Parquet file. Its bitmap contains every row position hidden in that file for

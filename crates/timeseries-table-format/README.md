@@ -28,6 +28,7 @@ use timeseries_table_format::{TableLocation, TimeSeriesTable};
 
 `table.append(source)` rejects overlaps by default. Use `table.append_keep_existing(source)`
 to retry a download or `table.append_keep_new(source)` to accept incoming replacements.
+Use [`delete_range` or `replace_range`](ENGINE.md#range-corrections-rust) to correct a whole range for one entity in a single version.
 For caller-controlled commits, pass an `ExistingRowPolicy` to `table.writer_with_policy`.
 
 The complete engine remains available through canonical module paths such as

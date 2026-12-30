@@ -196,6 +196,49 @@ Failed or cancelled commits do not expose a partially refreshed handle.
 - If entity columns are configured, segments may contain multiple identities.
   Coverage overlap is checked independently for each `(identity, index interval)` pair.
 
+## Range corrections (Rust)
+
+Capture `table.state().version` before preparing a correction. For a table with an
+Int64 index and a single `symbol` column, the following function replaces ticks
+100 through 199 for AAPL. An explicit deletion clears the same range.
+
+```rust,no_run
+use arrow::record_batch::RecordBatch;
+use timeseries_table_format::{RangeChangeReport, TableError, TimeSeriesTable};
+
+async fn correct_ticks(
+    table: &mut TimeSeriesTable,
+    version: u64,
+    replacement: Option<RecordBatch>,
+) -> Result<RangeChangeReport, TableError> {
+    let entity = [("symbol", "AAPL".into())];
+    match replacement {
+        Some(batch) => table.replace_range(batch, &entity, 100_i64, 200_i64, version).await,
+        None => table.delete_range(&entity, 100_i64, 200_i64, version).await,
+    }
+}
+```
+
+Supply all entity columns by name with their registered types. Use `&[]` for a
+global index. Bounds select raw values in `[start, end)`. Null indexes survive.
+Pass `DateTime<Utc>` or `IndexValue::timestamp_nanos` for timestamp bounds.
+
+Replacement takes the same Arrow inputs as append. It removes every selected
+row, including keys omitted from the input. It accepts new keys in the range.
+Empty input, null indexes, rows outside the selection and duplicate intervals
+fail the operation. An interval occupied by a surviving row also blocks the
+replacement. Deleting an empty range of rows returns `no_op = true` after
+checking the version. The bounds must still satisfy `start < end`.
+
+Both operations require the handle and published version to match. An intervening
+commit conflicts even when the source uses an `AppendRequest` with retries.
+Reopen and check history before retrying an ambiguous publication.
+
+The writer retires fully selected files. For partial files it reads the index
+and entity columns and records the original physical row positions in a deletion
+vector. Removed rows, replacement data and updated coverage become visible
+together. Retained snapshots keep their original data and deletion vectors.
+
 ## Keyed row updates (Rust)
 
 Use `update_rows(source, columns, expected_version)` to assign externally computed values to
