@@ -29,6 +29,14 @@ class TimeseriesTableError(Exception):
 
 class StorageError(TimeseriesTableError): ...
 
+class SnapshotExpiredError(TimeseriesTableError):
+    version: int
+    oldest: int
+
+class VersionNotFoundError(TimeseriesTableError):
+    version: int
+    current: int
+
 class ConflictError(TimeseriesTableError):
     expected: int
     found: int
@@ -326,7 +334,9 @@ class Session:
         """
         ...
 
-    def register_tstable(self, name: str, table_root: str) -> None:
+    def register_tstable(
+        self, name: str, table_root: str, *, version: int | None = None
+    ) -> None:
         """Register a time-series table under a name for SQL queries.
 
         Parameters
@@ -335,10 +345,17 @@ class Session:
             SQL table name to register under.
         table_root:
             Local directory or S3 URI containing the table.
+        version:
+            Keep queries on this retained version. Omit to track new commits.
+            A boolean or non-integer version raises TypeError. An integer
+            outside 1 through 2**64 - 1 raises ValueError.
 
         Notes
         -----
         If `name` is already registered, it is replaced atomically (with rollback on failure).
+        An expired version raises SnapshotExpiredError. A version above the
+        latest commit raises VersionNotFoundError. A retained version without
+        a schema raises DataFusionError.
         """
         ...
 
@@ -386,6 +403,7 @@ class Session:
         DataFusion infers placeholder types from context when possible (e.g. in `WHERE` clauses).
         If you use placeholders in a `SELECT` projection without type context, you may need an
         explicit cast, e.g. `SELECT CAST($1 AS BIGINT) AS x`.
+        Planning a scan of an expired fixed version raises SnapshotExpiredError.
         """
         ...
 
@@ -411,6 +429,7 @@ class Session:
         Unlike `Session.sql(...)`, this does not materialize the full result eagerly.
         Iterate batches incrementally or call `reader.read_all()` if you want a
         `pyarrow.Table`.
+        Planning a scan of an expired fixed version raises SnapshotExpiredError.
         """
         ...
 
@@ -429,6 +448,14 @@ class Session:
             If `name` is not registered.
         """
         ...
+
+class TableSnapshot:
+    """Read-only view of a retained table version."""
+
+    def root(self) -> str: ...
+    def version(self) -> int: ...
+    def history(self, limit: int | None = None) -> list[CommitHistoryEntry]: ...
+    def index_spec(self) -> dict[str, object]: ...
 
 class TimeSeriesTable:
     @classmethod
@@ -467,9 +494,16 @@ class TimeSeriesTable:
         """
         ...
 
+    @overload
     @classmethod
-    def open(cls, table_root: str) -> TimeSeriesTable:
-        """Open an existing time-series table at `table_root`."""
+    def open(cls, table_root: str, *, version: None = None) -> TimeSeriesTable:
+        """Open the latest published table."""
+        ...
+
+    @overload
+    @classmethod
+    def open(cls, table_root: str, *, version: int) -> TableSnapshot:
+        """Open a read-only snapshot at a retained version, starting at 1."""
         ...
 
     @overload
@@ -605,8 +639,10 @@ class TimeSeriesTable:
 
         Empty valid input is a version-checked no-op. Nonempty equal-value assignments
         still commit. Errors leave this handle unchanged. Reopen and reconcile ambiguous
-        outcomes before retrying; they do not guarantee rollback. Newly planned SQL queries
-        see updated values without re-registration. Vacuum keeps the original files while their snapshot is retained.
+        outcomes before retrying. An ambiguous outcome does not guarantee rollback.
+        SQL registrations that follow new commits see updates on the next scan.
+        Fixed versions keep their original values. Vacuum keeps the original files
+        while their snapshot is retained.
         """
         ...
 
@@ -621,8 +657,8 @@ class TimeSeriesTable:
 
         Historical rows read as null without rewriting data or coverage. Later appends
         may omit nullable payload fields; all keys and the types/nullability of supplied
-        fields remain required. Re-register SQL tables with `Session.register_tstable`
-        after each addition.
+        fields remain required. Re-register with `Session.register_tstable` to query
+        the new columns. Fixed versions keep their original schema.
 
         Uses this handle's version without refreshing or retrying. Reopen and reconcile
         before retrying a stale or ambiguous operation. An ambiguous outcome does not

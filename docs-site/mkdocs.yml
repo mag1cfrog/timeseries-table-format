@@ -66,6 +66,7 @@ nav:
       - Create your first table: tutorials/create_append_query.md
   - Common tasks:
       - Use S3 tables: guides/s3.md
+      - Query a historical version: guides/time_travel.md
       - Add nullable columns: guides/add_nullable_columns.md
       - Update row values: guides/update_rows.md
       - Incremental ingestion: tutorials/real_world_workflow.md

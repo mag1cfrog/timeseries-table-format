@@ -65,9 +65,12 @@ pub enum TableError {
     /// A table state access or refresh operation failed.
     ///
     /// A snapshot retention check returns [`TableStateAccessError::SnapshotExpired`] when
-    /// vacuum has expired the handle's version. Call [`refresh`](super::TimeSeriesTable::refresh)
-    /// and retry the query against the latest snapshot. If the retention boundary could
-    /// not be read, [`TableStateAccessError::Commit`] contains the underlying error.
+    /// vacuum has expired the handle's version. To query the latest version, call
+    /// [`TimeSeriesTable::refresh`](super::TimeSeriesTable::refresh) on a live table.
+    /// A fixed snapshot cannot refresh. Choose another retained version and call
+    /// [`TimeSeriesTable::open_at_version`](super::TimeSeriesTable::open_at_version).
+    /// If the retention boundary could not be read, [`TableStateAccessError::Commit`]
+    /// contains the underlying error.
     #[snafu(display("Table state access failed: {source}"))]
     StateAccess {
         /// Complete state-access failure.

@@ -41,9 +41,10 @@ required. A table without an explicit addition retains baseline strict missing-f
 
 ## Re-register queries and handle conflicts
 
-Call `Session.register_tstable` again with the same name and root after each addition. It replaces
-the registration and exposes the latest schema. Already built query plans keep their snapshots;
-newly planned scans through a stale registration report a schema change. A query naming a new field
+To query the latest schema, call `Session.register_tstable` again with the same name and root
+after each addition. Already built query plans and [fixed-version registrations](time_travel.md)
+keep their snapshots. New scans through a stale registration that tracks the latest version
+report a schema change. A query naming a new field
 may instead fail earlier during name resolution.
 
 `add_columns` uses the current handle's version and does not refresh or retry. On `ConflictError`,

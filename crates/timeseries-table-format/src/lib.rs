@@ -66,9 +66,10 @@ pub use table::{
     AppendWriterOptions, CheckpointError, CompactError, CompactReport, CoverageQueryError,
     CreateTableError, ExistingRowPolicy, KeepExistingAppendReport, OpenTableError, OptimizeBudget,
     OptimizeError, OptimizeOutcome, OptimizePlan, OptimizeReport, ScanError, TableError,
-    TableStateAccessError, TimeSeriesTable, UpdateKey, UpdateKeyValue, UpdateKeyViolation,
-    UpdatePreparationError, UpdateRewriteError, UpdateRowsError, UpdateRowsReport, VacuumArtifact,
-    VacuumArtifactDisposition, VacuumArtifactReason, VacuumError, VacuumMode, VacuumReport,
+    TableSnapshot, TableStateAccessError, TimeSeriesTable, UpdateKey, UpdateKeyValue,
+    UpdateKeyViolation, UpdatePreparationError, UpdateRewriteError, UpdateRowsError,
+    UpdateRowsReport, VacuumArtifact, VacuumArtifactDisposition, VacuumArtifactReason, VacuumError,
+    VacuumMode, VacuumReport,
     append::{AppendRequest, IntoRecordBatchReader, ParquetCompression},
 };
 

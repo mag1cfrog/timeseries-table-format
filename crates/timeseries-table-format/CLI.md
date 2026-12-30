@@ -338,6 +338,7 @@ tstable query \
 |------|----------|-------------|
 | `--table` | Yes | Path to the table |
 | `--sql` | Yes | SQL query to execute |
+| `--version` | | Query a retained version with a schema. Defaults to the latest version. |
 | `--max-rows` | | Preview up to this many rows (default 10). Use `0` to hide preview rows. |
 | `--format` | | Output format: `csv` (default) or `jsonl` |
 | `--output` | | Write all result rows to a file. The preview and summary still appear on stdout. |
@@ -345,6 +346,11 @@ tstable query \
 | `--timing` | | Print elapsed time |
 | `--pager` | | Pipe output through `less -S` for horizontal scrolling |
 | `--backend` | | Query backend; currently `data-fusion` only |
+
+Versions start at 1. A table created with `tstable create` gets its schema
+on the first successful append. SQL cannot query version 1 of such a table,
+even after newer versions have data. Use `tstable history` to find the first
+append and pass its version to `--version`.
 
 An export replaces the destination file after it finishes writing all rows. On Unix, the exported file has owner-only permissions. If an export is interrupted, retry with the same output path to clean up its temporary files. Cleanup requires permission to list the directory and only removes files the CLI can lock and delete.
 
@@ -367,6 +373,9 @@ WHERE counter >= CAST('9223372036854775808' AS BIGINT UNSIGNED)
 **Examples:**
 
 ```bash
+# Query the schema and rows at version 42
+tstable query --table ./stocks --version 42 --sql "SELECT * FROM stocks LIMIT 10"
+
 # Show the total row count without displaying result rows
 tstable query \
   --table ./stocks \

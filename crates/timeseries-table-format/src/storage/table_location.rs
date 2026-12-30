@@ -68,6 +68,32 @@ impl TableLocation {
         StorageLocation::parse(spec).map(TableLocation)
     }
 
+    /// Bind a fixed snapshot to the local directory selected at open. Later
+    /// reads must not follow a changed working directory or a retargeted alias.
+    pub(crate) async fn resolve_snapshot_root(self) -> StorageResult<Self> {
+        use crate::storage::{OtherIoSnafu, StorageBackendError, path_or_current_dir};
+        use snafu::ResultExt;
+
+        match self.storage() {
+            StorageLocation::Local(root) => {
+                let path = std::path::absolute(path_or_current_dir(root))
+                    .map_err(StorageBackendError::from)
+                    .with_context(|_| OtherIoSnafu {
+                        path: root.display().to_string(),
+                    })?;
+                let resolved = tokio::fs::canonicalize(path)
+                    .await
+                    .map_err(StorageBackendError::from)
+                    .with_context(|_| OtherIoSnafu {
+                        path: root.display().to_string(),
+                    })?;
+                Ok(Self::local(resolved))
+            }
+            #[cfg(feature = "s3")]
+            StorageLocation::S3(_) => Ok(self),
+        }
+    }
+
     /// Return the underlying StorageLocation
     pub fn storage(&self) -> &StorageLocation {
         &self.0

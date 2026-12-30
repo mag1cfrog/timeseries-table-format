@@ -135,8 +135,9 @@ impl TimeSeriesTable {
     /// Preparation spills to bounded scratch and affected immutable Parquet files
     /// are replaced in one log commit. An empty, fully validated stream rechecks
     /// CURRENT and returns a no-op. Nonempty equal-value assignments still commit.
-    /// Other handles and already planned scans retain their snapshots. Newly
-    /// planned DataFusion queries see the update without re-registering the table.
+    /// Other handles, fixed-version registrations and already planned scans retain
+    /// their snapshots. DataFusion registrations that follow new commits see the
+    /// update on the next scan without re-registration.
     /// File-byte report fields exclude scratch, sidecars, and discovery IO.
     ///
     /// # Errors

@@ -197,12 +197,42 @@ and its `path`; it does not invent a newer observed version. Table failures pres
 Reopen and reconcile before retrying a stale or ambiguous operation. `TimeseriesTableError` with
 an ambiguous-commit diagnostic does not guarantee rollback.
 
-After adding fields, replace SQL registrations with `Session.register_tstable(name, table_root)`.
-An old registration rejects newly planned scans when it detects a schema change. See
+After adding fields, re-register with `Session.register_tstable(name, table_root)` to use the new schema.
+An existing registration that follows new commits rejects scans when it detects a schema change.
+A fixed-version registration continues to read its original schema. See
 [Add nullable columns](../guides/add_nullable_columns.md) for a complete runnable workflow and
 [Table protocol compatibility](../concepts/table_protocol.md) for unsupported-client rejection.
 
 ::: timeseries_table_format.TimeSeriesTable
+    options:
+      members: true
+      show_source: false
+
+<a id="timeseries_table_format.TimeSeriesTable.open"></a>
+
+## TimeSeriesTable.open
+
+`TimeSeriesTable.open(table_root, *, version=None)` accepts a local directory
+or an S3 URI. Omit `version` to open the latest published `TimeSeriesTable`.
+You can write through this handle if the backend supports writes.
+
+Pass a positive integer to open a read-only [TableSnapshot](#tablesnapshot).
+Versions start at 1. An expired version raises `SnapshotExpiredError`.
+A version above the latest commit raises `VersionNotFoundError`.
+See [Query a historical version](../guides/time_travel.md).
+
+## TableSnapshot
+
+`history()` lists commits through the selected version, newest first.
+`root()` returns the absolute local directory resolved at open or the S3 URI.
+Pass `root()` and `version()` to `Session.register_tstable` to query that snapshot.
+
+On Unix, the Python API continues to interpret ordinary path strings as UTF-8
+even under a different locale. If a filename cannot round-trip that way,
+`root()` uses Python's `surrogateescape` convention to preserve the original
+bytes. Pass the returned string directly to `open` or `register_tstable`.
+
+::: timeseries_table_format.TableSnapshot
     options:
       members: true
       show_source: false

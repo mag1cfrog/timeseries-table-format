@@ -243,6 +243,11 @@ enum Command {
         #[arg(long)]
         table: PathBuf,
 
+        /// Read a retained version with a schema. Defaults to the latest version.
+        /// Tables created by the CLI get their schema on the first append.
+        #[arg(long, value_name = "N")]
+        version: Option<NonZeroU64>,
+
         #[arg(long)]
         sql: String,
 
@@ -296,6 +301,7 @@ struct Cli {
 
 struct QueryArgs {
     table: PathBuf,
+    version: Option<NonZeroU64>,
     sql: String,
     explain: bool,
     timing: bool,
@@ -706,11 +712,12 @@ async fn cmd_vacuum(table: &Path, older_than: DateTime<Utc>, apply: bool) -> Cli
 
 async fn cmd_query_with_engine(
     engine: &dyn engine::Engine<Error = CliError>,
+    version: Option<NonZeroU64>,
     sql: String,
     opts: QueryOpts,
     pager: bool,
 ) -> CliResult<()> {
-    let session = engine.prepare_session().await?;
+    let session = engine.prepare_session(version).await?;
     if let Some(name) = session.table_name() {
         let quoted = query::quote_identifier(name);
         eprintln!("Registered table as '{}' (quoted: {quoted})", name);
@@ -730,7 +737,7 @@ async fn cmd_query(args: QueryArgs) -> CliResult<()> {
     };
 
     let engine = make_engine(args.backend.into(), &args.table);
-    cmd_query_with_engine(engine.as_ref(), args.sql, opts, args.pager).await
+    cmd_query_with_engine(engine.as_ref(), args.version, args.sql, opts, args.pager).await
 }
 
 async fn run() -> CliResult<()> {
@@ -785,6 +792,7 @@ async fn run() -> CliResult<()> {
 
         Command::Query {
             table,
+            version,
             sql,
             explain,
             timing,
@@ -796,6 +804,7 @@ async fn run() -> CliResult<()> {
         } => {
             cmd_query(QueryArgs {
                 table,
+                version,
                 sql,
                 explain,
                 timing,

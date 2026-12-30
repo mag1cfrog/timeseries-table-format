@@ -57,3 +57,17 @@ create_exception!(
     TimeseriesTableError,
     "Raised when a DataFusion query or planning operation fails."
 );
+
+create_exception!(
+    _native,
+    SnapshotExpiredError,
+    TimeseriesTableError,
+    "Vacuum expired the selected snapshot."
+);
+
+create_exception!(
+    _native,
+    VersionNotFoundError,
+    TimeseriesTableError,
+    "The requested version is newer than the latest published commit."
+);

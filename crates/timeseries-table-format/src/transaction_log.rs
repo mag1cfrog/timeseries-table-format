@@ -98,6 +98,17 @@ use crate::{
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 pub enum CommitError {
+    /// A requested snapshot is beyond the published history.
+    #[snafu(display(
+        "Snapshot version {version} does not exist. The latest version is {current}."
+    ))]
+    VersionNotFound {
+        /// Version requested by the caller.
+        version: u64,
+        /// Latest published version.
+        current: u64,
+    },
+
     /// A restored checkpoint pointer still occupies a table root without commits.
     #[snafu(display("Cannot create a table in a root with an existing checkpoint LATEST pointer"))]
     ExistingCheckpointPointer,

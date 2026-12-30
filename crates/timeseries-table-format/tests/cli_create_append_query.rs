@@ -278,3 +278,80 @@ fn cli_query_with_sanitized_table_name() -> Result<(), Box<dyn std::error::Error
 
     Ok(())
 }
+
+#[test]
+fn cli_query_selects_a_retained_version() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let root = table_root(&tmp, "prices");
+    let table = root.to_string_lossy();
+    let input = tmp.path().join("data.parquet");
+    cli()
+        .args([
+            "create",
+            "--table",
+            &table,
+            "--index-column",
+            "ts",
+            "--index-type",
+            "timestamp",
+            "--index-granularity",
+            "1m",
+            "--entity",
+            "symbol",
+        ])
+        .assert()
+        .success();
+    for rows in [2, 5] {
+        write_parquet_rows(&input, rows)?;
+        cli()
+            .args([
+                "append",
+                "--table",
+                &table,
+                "--parquet",
+                &input.to_string_lossy(),
+                "--on-existing",
+                "keep_existing",
+            ])
+            .assert()
+            .success();
+    }
+    let query = [
+        "query",
+        "--table",
+        &table,
+        "--sql",
+        "SELECT * FROM prices",
+        "--max-rows",
+        "0",
+    ];
+    cli()
+        .args(query)
+        .args(["--version", "1"])
+        .assert()
+        .failure()
+        .stderr(contains("no canonical logical schema"));
+    cli()
+        .args(query)
+        .args(["--version", "2"])
+        .assert()
+        .success()
+        .stdout(contains("total_rows: 2"));
+    cli()
+        .args(query)
+        .assert()
+        .success()
+        .stdout(contains("total_rows: 5"));
+    cli()
+        .args(query)
+        .args(["--version", "4"])
+        .assert()
+        .failure()
+        .stderr(contains("does not exist"));
+    cli()
+        .args(query)
+        .args(["--version", "0"])
+        .assert()
+        .failure();
+    Ok(())
+}

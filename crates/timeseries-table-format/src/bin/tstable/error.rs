@@ -30,6 +30,28 @@ fn creation_outcome(error: &TableError) -> &'static str {
     "failed. Check the table location and write permissions."
 }
 
+// Only show version diagnostics here. Storage errors can contain provider details.
+fn open_diagnostic(error: &TableError) -> String {
+    use timeseries_table_format::{
+        OpenTableError, TableStateAccessError, transaction_log::CommitError,
+    };
+    if let TableError::Open { source } = error
+        && let OpenTableError::Commit { source } = source.as_ref()
+        && matches!(source.as_ref(), CommitError::VersionNotFound { .. })
+    {
+        return source.to_string();
+    }
+    if let TableError::StateAccess { source } = error
+        && matches!(
+            source.as_ref(),
+            TableStateAccessError::SnapshotExpired { .. }
+        )
+    {
+        return source.to_string();
+    }
+    "Ensure it is a valid timeseries-table-format table.".to_owned()
+}
+
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum CliError {
@@ -60,8 +82,8 @@ pub enum CliError {
     },
 
     #[snafu(display(
-        "Failed to open time-series table at {table}. \
-         Ensure it is a valid timeseries-table-format table."
+        "Failed to open time-series table at {table}. {}",
+        open_diagnostic(source)
     ))]
     OpenTable {
         table: String,

@@ -43,7 +43,7 @@ use datafusion::logical_expr::TableProviderFilterPushDown;
 
 use crate::metadata::index::{IndexKind, IndexSpec};
 use crate::metadata::schema_compat::validate_file_metadata;
-use crate::table::TimeSeriesTable;
+use crate::table::{TableSnapshot, TimeSeriesTable};
 use crate::transaction_log::SegmentMeta;
 use crate::transaction_log::TableState;
 use datafusion::logical_expr::utils::{conjunction, expr_to_columns};
@@ -62,13 +62,13 @@ use tokio::sync::RwLock;
 pub struct TsTableProvider {
     table: Arc<TimeSeriesTable>,
     schema: SchemaRef,
-    cache: RwLock<Cache>,
+    mode: SnapshotMode,
 }
 
 #[derive(Debug)]
-struct Cache {
-    version: Option<u64>,
-    state: Option<TableState>,
+enum SnapshotMode {
+    Latest(RwLock<Arc<TableState>>),
+    Fixed,
 }
 
 /// Creates Parquet readers that validate stored metadata against the table schema.
@@ -233,7 +233,17 @@ fn entity_literal_matches(
 impl TsTableProvider {
     /// Creates a new provider backed by the given `TimeSeriesTable`.
     pub fn try_new(table: Arc<TimeSeriesTable>) -> DFResult<Self> {
-        // Use the table's current in-memory snapshot to get schema.
+        let cached = Arc::new(table.state().clone());
+        Self::with_mode(table, SnapshotMode::Latest(RwLock::new(cached)))
+    }
+
+    /// Register a fixed version. Every new scan checks retention and uses the
+    /// original schema and files, even when a writer advances the table.
+    pub fn try_from_snapshot(snapshot: TableSnapshot) -> DFResult<Self> {
+        Self::with_mode(Arc::new(snapshot.0), SnapshotMode::Fixed)
+    }
+
+    fn with_mode(table: Arc<TimeSeriesTable>, mode: SnapshotMode) -> DFResult<Self> {
         table
             .state()
             .table_meta
@@ -245,36 +255,23 @@ impl TsTableProvider {
             .arrow_schema_ref()
             .map_err(df_external)?;
 
-        let state = table.state().clone();
-
         Ok(Self {
             table,
             schema,
-            cache: RwLock::new(Cache {
-                version: Some(state.version),
-                state: Some(state),
-            }),
+            mode,
         })
     }
 
-    async fn latest_state(&self) -> DFResult<TableState> {
+    async fn latest_state(&self, cache: &RwLock<Arc<TableState>>) -> DFResult<Arc<TableState>> {
         let current_version = self.table.current_version().await.map_err(df_external)?;
-
-        // Fast path: cache hit
         {
-            let cache = self.cache.read().await;
-            if cache.version == Some(current_version)
-                && let Some(st) = cache.state.clone()
-            {
-                return Ok(st);
+            let cached = cache.read().await;
+            if cached.version == current_version {
+                return Ok(Arc::clone(&cached));
             }
         }
-
-        // Refresh from log
-        let state = self.table.load_latest_state().await.map_err(df_external)?;
-        let mut cache = self.cache.write().await;
-        cache.version = Some(state.version);
-        cache.state = Some(state.clone());
+        let state = Arc::new(self.table.load_latest_state().await.map_err(df_external)?);
+        *cache.write().await = Arc::clone(&state);
         Ok(state)
     }
 
@@ -367,7 +364,20 @@ impl TableProvider for TsTableProvider {
         }
 
         // 1) Get a snapshot (TableState) from core table
-        let snapshot = self.latest_state().await?;
+        let latest;
+        let snapshot = match &self.mode {
+            SnapshotMode::Latest(cache) => {
+                latest = self.latest_state(cache).await?;
+                latest.as_ref()
+            }
+            SnapshotMode::Fixed => {
+                self.table
+                    .ensure_snapshot_retained()
+                    .await
+                    .map_err(df_external)?;
+                self.table.state()
+            }
+        };
         snapshot
             .table_meta
             .ensure_read_compatible()

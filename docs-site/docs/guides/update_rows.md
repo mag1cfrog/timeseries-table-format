@@ -86,11 +86,12 @@ measures the completed Rust operation on a 262,144-row workload with about 1 GiB
 The Python adapter uses that operation without collecting the input in Python.
 
 Vacuum can reclaim replaced files and sidecars once their last snapshot falls outside the
-retention window. Allow enough time for scans using older snapshots to finish. This API does not add
-time-travel queries, row insertion/deletion, merge/upsert, or automatic recomputation.
+retention window. Allow enough time for scans using older snapshots to finish.
+Use [time travel](time_travel.md) to compare values before and after an update.
+Updates cannot insert or delete rows, merge tables, or recompute values automatically.
 
-Value updates preserve schema and coverage. Newly planned SQL queries through an existing
-registration see the new values; already planned scans retain their snapshots. Re-register only
+Value updates preserve schema and coverage. Newly planned SQL queries through a
+registration without a fixed version see the new values. Already planned scans retain their snapshots. Re-register only
 after an explicit schema addition. No new reader/writer feature is activated by value updates;
 existing requirements still apply. See the Rust-owned
 [operation and protocol contract](https://github.com/mag1cfrog/timeseries-table-format/blob/main/crates/timeseries-table-format/ENGINE.md#keyed-row-updates-rust)

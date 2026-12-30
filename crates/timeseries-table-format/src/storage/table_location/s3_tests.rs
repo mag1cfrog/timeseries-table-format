@@ -547,3 +547,62 @@ async fn remote_export_rejects_directly_constructed_output_locations() -> TestRe
     assert!(storage::OutputLocation::parse("s3://test-bucket/report.csv").is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn s3_time_travel_follows_published_parents_across_replacements() -> TestResult {
+    use crate::{TableError, TableStateAccessError, VacuumMode};
+    use futures::TryStreamExt;
+
+    let store = Arc::new(InMemory::new());
+    let mut table = TimeSeriesTable::create(object_table(&store), make_basic_table_meta()).await?;
+    table
+        .append(sample_batch(vec![0, 60_000], vec![1., 2.])?)
+        .await?;
+    // A competing writer left a file for the same version. It is not an ancestor.
+    store
+        .put(
+            &Key::from(
+                "_timeseries_log/commits/0000000002-00000000-0000-4000-8000-000000000001.json",
+            ),
+            "orphan".into(),
+        )
+        .await?;
+    table
+        .append_keep_new(sample_batch(vec![0], vec![3.])?)
+        .await?;
+    assert!(
+        table
+            .state()
+            .segments
+            .values()
+            .any(|s| s.deletion_vector.is_some())
+    );
+    table.write_checkpoint().await?;
+    table.optimize().await?;
+    let start = utc_datetime(1970, 1, 1, 0, 0, 0);
+    let end = utc_datetime(1970, 1, 1, 0, 2, 0);
+    for (version, price) in [(2, 1.), (3, 3.), (4, 3.)] {
+        let snapshot = TimeSeriesTable::open_at_version(object_table(&store), version).await?;
+        let batches: Vec<_> = snapshot.scan_range(start, end).await?.try_collect().await?;
+        let mut prices = Vec::new();
+        for batch in batches {
+            let column = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<arrow::array::Float64Array>()
+                .ok_or("price")?;
+            prices.extend_from_slice(column.values());
+        }
+        prices.sort_by(f64::total_cmp);
+        let mut expected = [price, 2.];
+        expected.sort_by(f64::total_cmp);
+        assert_eq!(prices, expected);
+        assert_eq!(snapshot.history(None).await?.len() as u64, version);
+    }
+    table.vacuum(chrono::Utc::now(), VacuumMode::Apply).await?;
+    assert!(
+        matches!(TimeSeriesTable::open_at_version(object_table(&store), 2).await,
+        Err(TableError::StateAccess { source }) if matches!(*source, TableStateAccessError::SnapshotExpired { .. }))
+    );
+    Ok(())
+}

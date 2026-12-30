@@ -7,7 +7,8 @@ use pyo3::{
 
 use crate::exceptions::{
     ConflictError, DataFusionError, DuplicateIndexIntervalError, IndexIntervalOverlapError,
-    SchemaMismatchError, StorageError, TimeseriesTableError,
+    SchemaMismatchError, SnapshotExpiredError, StorageError, TimeseriesTableError,
+    VersionNotFoundError,
 };
 use timeseries_table_format::{
     SchemaEvolutionError, UpdateKey, UpdateKeyValue, UpdateKeyViolation, UpdatePreparationError,
@@ -21,10 +22,28 @@ use timeseries_table_format::{
 
 #[allow(dead_code)]
 pub(crate) fn datafusion_error_to_py(
-    _py: Python<'_>,
+    py: Python<'_>,
     err: datafusion::error::DataFusionError,
 ) -> PyErr {
-    DataFusionError::new_err(err.to_string())
+    snapshot_expired_error(py, &err).unwrap_or_else(|| DataFusionError::new_err(err.to_string()))
+}
+
+fn snapshot_expired_error(py: Python<'_>, root: &(dyn Error + 'static)) -> Option<PyErr> {
+    use timeseries_table_format::TableStateAccessError::SnapshotExpired;
+    let SnapshotExpired { version, oldest } =
+        find_error_in_source_chain(root, |e| matches!(e, SnapshotExpired { .. }))?
+    else {
+        return None;
+    };
+    let error = SnapshotExpiredError::new_err(root.to_string());
+    let exc = error.value(py);
+    if let Err(e) = exc
+        .setattr("version", *version)
+        .and_then(|()| exc.setattr("oldest", *oldest))
+    {
+        return Some(e);
+    }
+    Some(error)
 }
 
 pub(crate) fn storage_error_to_py(py: Python<'_>, err: &CoreStorageError) -> PyErr {
@@ -222,6 +241,24 @@ pub(crate) fn table_error_to_py(
 ) -> PyErr {
     let msg = err.to_string();
     let root = &err as &(dyn Error + 'static);
+
+    if let Some(CommitError::VersionNotFound { version, current }) =
+        find_error_in_source_chain(root, |e| matches!(e, CommitError::VersionNotFound { .. }))
+    {
+        let error = VersionNotFoundError::new_err(msg);
+        let exc = error.value(py);
+        if let Err(e) = exc
+            .setattr("version", *version)
+            .and_then(|()| exc.setattr("current", *current))
+        {
+            return e;
+        }
+        return error;
+    }
+
+    if let Some(error) = snapshot_expired_error(py, root) {
+        return error;
+    }
 
     // An ambiguous commit contains storage causes, but must retain its own
     // diagnostic rather than being presented as an ordinary storage failure.
