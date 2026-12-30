@@ -66,7 +66,7 @@ impl<'a> AppendWriter<'a> {
                 return Err(error);
             }
         };
-        let span = tracing::Span::current();
+        let span = &telemetry.span;
         span.record("compression", options.compression.as_str());
         span.record("max_rows_per_row_group", options.max_rows_per_row_group);
         span.record("max_bytes_per_row_group", options.max_bytes_per_row_group);
@@ -122,9 +122,11 @@ impl<'a> AppendWriter<'a> {
     pub(super) async fn write_reader(
         &mut self,
         reader: impl arrow::array::RecordBatchReader,
+        validate: impl Fn(&crate::IndexSpec, &ArrowRecordBatch) -> Result<(), AppendError>,
     ) -> Result<(), AppendError> {
         for batch in reader {
             let batch = batch.context(ArrowInputSnafu)?;
+            validate(self.table.index_spec(), &batch)?;
             self.write_inner(&batch).await?;
             drop(batch);
             tokio::task::yield_now().await;

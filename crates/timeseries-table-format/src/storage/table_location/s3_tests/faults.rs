@@ -538,7 +538,9 @@ async fn historical_open_rechecks_retention_after_concurrent_publication() -> Te
 #[tokio::test]
 async fn range_changes_preserve_sidecars_when_the_publication_response_is_lost() -> TestResult {
     use super::collect_scan_rows;
-    use crate::{IndexValue, coverage::EntityValue};
+    use crate::{
+        IndexValue, RangeChangeError, coverage::EntityValue, transaction_log::CommitError,
+    };
     let ms = IndexValue::timestamp_millis;
     for replace in [false, true] {
         for fault in [Fault::LoseReply, Fault::LoseReplyAndRead] {
@@ -568,7 +570,20 @@ async fn range_changes_preserve_sidecars_when_the_publication_response_is_lost()
             if matches!(fault, Fault::LoseReply) {
                 assert_eq!(result?.committed_version, 3);
             } else {
-                assert!(matches!(result, Err(TableError::RangeChange { .. })));
+                let Err(TableError::RangeChange { source }) = result else {
+                    panic!("expected an uncertain range commit, got {result:?}");
+                };
+                let RangeChangeError::CommitAmbiguous {
+                    segment_path,
+                    source: CommitError::PublicationUncertain { .. },
+                } = *source
+                else {
+                    panic!("unexpected range error: {source:?}");
+                };
+                assert_eq!(segment_path.is_some(), replace);
+                if let Some(path) = segment_path {
+                    normal.head(&Key::from(path)).await?;
+                }
                 assert_eq!(table.state().version, 2);
             }
             let fresh = TimeSeriesTable::open(object_table(&normal)).await?;

@@ -34,7 +34,9 @@ failed, the first file in the batch. The `partial_report` marks every confirmed 
 `removable` may already be gone. Run a fresh preview before retrying.
 
 **`IndexIntervalOverlapError`** - raised by default when an incoming row uses an identity
-and logical index interval already present in committed data. The exception carries:
+and logical index interval already present in committed data. For `replace_range`,
+only rows that survive the replacement can conflict with incoming rows. The exception carries
+the following attributes.
 
 - `segment_path` - the generated table-relative path for the rejected segment
 - `conflict_count` - the number of conflicting intervals, or identity and interval pairs
@@ -44,8 +46,9 @@ and logical index interval already present in committed data. The exception carr
   `[-20, -10)`, `[50460, 50470)`, or
   `[1970-01-01T00:00:00Z, 1970-01-01T01:00:00Z)`
 
-**`DuplicateIndexIntervalError`** - raised when two rows in one incoming append use the same
-complete identity and logical index interval. With `keep_existing`, this applies only to new keys.
+**`DuplicateIndexIntervalError`** - raised when two input rows in one `append` or
+`replace_range` call use the same complete identity and logical index interval.
+With `append(on_existing="keep_existing")`, this applies only to new keys.
 Occurrences of a stored key are all skipped. The exception carries `segment_path`, `example_identity`, and
 `example_index_interval`. It does not expose `conflict_count`.
 
@@ -53,10 +56,10 @@ These attributes are stable diagnostics. Inspect them directly instead of parsin
 messages. See [Index granularity and conflicts](../concepts/index_granularity_and_conflicts.md)
 for the uniqueness rule.
 
-**`SchemaMismatchError`** - raised when an Arrow source you try to append has a schema that
-conflicts with the table's established schema (set on the first successful append), or when
-`add_columns(...)` violates the nullable-addition contract. It also covers invalid destination
-selections and source/schema incompatibilities reported by `update_rows(...)`.
+**`SchemaMismatchError`** - raised when the Arrow input to `append` or `replace_range`
+conflicts with the table schema. If the table has no schema, the first successful
+write through either method establishes it. This error also covers invalid nullable
+column additions and incompatible column selections or source schemas in `update_rows`.
 
 **`ConflictError`** - raised when a concurrent modification to the table metadata is detected.
 In typical single-process usage this is rare; it can happen if two processes are appending to the
@@ -66,8 +69,9 @@ same table root simultaneously or adding columns through a stale handle. The exc
 On S3, vacuum can invalidate a write without changing the table version. In that case,
 `expected` and `found` are equal. Restart the write so it stages fresh files.
 
-For `update_rows`, `expected` is the explicit source version. `found` is the selected handle's
-version when that differs, or the observed published version when the handle matches. A create-only
+For `update_rows`, `delete_range` and `replace_range`, `expected` is the supplied
+`expected_version`. If the handle selects a different snapshot, `found` is the
+handle's version. Otherwise `found` is the observed published version. A create-only
 commit race that has no observed version remains `StorageError` with path context.
 
 **`TimeseriesTableError`** - also preserves protocol incompatibility and ambiguous commit

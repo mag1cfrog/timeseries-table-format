@@ -158,7 +158,7 @@ to cover those operations.
 
 The canonical schema stores Arrow schema-level metadata and metadata on every supported field,
 including Struct children, List elements, and Map entries, keys, and values. The table records
-these annotations when a schema is supplied at creation, adopted by the first successful append,
+these annotations when a schema is supplied at creation, adopted by `append` or `replace_range`,
 or extended with annotated fields through `add_columns`. Metadata keys and values are UTF-8
 strings. Values are opaque: an annotation does not add support for a new data type or enable
 Arrow extension-type computation.

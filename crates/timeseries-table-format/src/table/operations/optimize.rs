@@ -27,7 +27,7 @@ use crate::{
             staging::{CompactionFiles, stage_plan},
         },
     },
-    transaction_log::{CommitError, LogAction, SegmentMeta, TableState},
+    transaction_log::{CommitError, LogAction, SegmentMeta, TableState, log_store::CommitFiles},
 };
 
 /// Errors owned by an entity-layout optimization operation.
@@ -842,12 +842,12 @@ impl TimeSeriesTable {
             }
             report.committed_version = self
                 .log
-                .publish_commit_with_shared_coverage(
+                .publish_commit_with_files(
                     starting_version,
                     "optimize",
                     actions,
                     Default::default(),
-                    &plan.masked,
+                    CommitFiles::SharedCoverage(&plan.masked),
                     || {
                         for (_, guard) in &mut rewrite_files {
                             guard.disarm();

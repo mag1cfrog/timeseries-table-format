@@ -126,8 +126,9 @@ including commits older than the latest checkpoint.
 
 ### Append (Arrow to Parquet)
 1. Validate the Arrow reader schema before consuming batches or creating output.
-2. On the first append, preserve and adopt that schema. Otherwise, match fields by name and
-   normalize exact or explicitly allowlisted lossless scalar types into registered field order.
+2. If the table has no schema, `append` or `replace_range` adopts the input schema.
+   Otherwise, match fields by name, apply only the permitted lossless scalar conversions
+   and put fields in the registered order.
 3. With `KeepExisting`, filter each batch against the snapshot's coverage bitmap and check
    the remaining keys for duplicates across batches. Stream retained rows into one Parquet
    segment. If every row was skipped, verify the snapshot version and return the skipped count.
@@ -230,9 +231,13 @@ fail the operation. An interval occupied by a surviving row also blocks the
 replacement. Deleting an empty range of rows returns `no_op = true` after
 checking the version. The bounds must still satisfy `start < end`.
 
-Both operations require the handle and published version to match. An intervening
-commit conflicts even when the source uses an `AppendRequest` with retries.
-Reopen and check history before retrying an ambiguous publication.
+Both operations first check the handle's version. A mismatch returns
+`RangeChangeError::SnapshotMismatch`. A change to the published version
+returns `CommitError::Conflict`. A local writer can instead encounter
+`CommitError::CommitInProgress` while another publisher holds the lock.
+Neither operation retries, even with an `AppendRequest` that requests retries.
+If either operation returns `RangeChangeError::CommitAmbiguous`, its changes
+may already be visible. Reopen and check history before retrying.
 
 The writer retires fully selected files. For partial files it reads the index
 and entity columns and records the original physical row positions in a deletion

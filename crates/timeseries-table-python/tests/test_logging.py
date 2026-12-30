@@ -15,6 +15,76 @@ def _run_isolated(code: str) -> None:
     assert result.stderr == ""
 
 
+def test_vacuum_before_local_publication_cannot_break_range_changes():
+    _run_isolated(
+        """
+        import logging
+        import os
+        import tempfile
+        from pathlib import Path
+
+        import pyarrow as pa
+
+        class VacuumBeforeLock(logging.Handler):
+            def emit(self, record):
+                message = record.getMessage()
+                messages.append(message)
+                if message.startswith("transaction.commit; expected_version=2 "):
+                    # Age just one staged file past the default retention window.
+                    # Vacuum runs after staging but before the writer takes the lock.
+                    staged = set(Path(root).glob(pattern)) - existing
+                    assert len(staged) == 1
+                    os.utime(staged.pop(), (1000000000, 1000000000))
+                    reports.append(other.vacuum(apply=True))
+
+        logger = logging.getLogger("timeseries_table_format")
+        logger.setLevel(logging.DEBUG)
+        logger.addHandler(VacuumBeforeLock())
+        logger.propagate = False
+
+        import timeseries_table_format as ttf
+
+        for replace, pattern in [
+            (False, "_coverage/deletions/*.roar"),
+            (False, "_coverage/segments/*.roar"),
+            (False, "_coverage/table/*.roar"),
+            (True, "data/**/*.parquet"),
+        ]:
+            messages, reports = [], []
+            with tempfile.TemporaryDirectory() as root:
+                table = ttf.TimeSeriesTable.create(
+                    table_root=root, index_column="tick", index_type="int64",
+                    index_granularity=1,
+                )
+                original = pa.table({"tick": [0, 1, 2, 3]})
+                table.append(original)
+                other = ttf.TimeSeriesTable.open(root)
+                existing = set(Path(root).glob(pattern))
+                messages.clear()
+                opts = dict(start=1, end=3, expected_version=2)
+                try:
+                    if replace:
+                        table.replace_range(original.slice(1, 1), **opts)
+                    else:
+                        table.delete_range(**opts)
+                except ttf.StorageError:
+                    pass
+                else:
+                    raise AssertionError(f"published after vacuum: {reports}")
+                assert len(reports) == 1 and reports[0].deleted_files == 1
+                assert set(Path(root).glob(pattern)) == existing
+                assert table.version() == ttf.TimeSeriesTable.open(root).version() == 2
+                session = ttf.Session()
+                session.register_tstable("events", root)
+                assert session.sql("select * from events order by tick").equals(original)
+                if not replace:
+                    assert any('operation="delete_range"' in msg and 'phase="sidecar_write"' in msg
+                               for msg in messages)
+                    assert not any("source_schema_preparation" in msg for msg in messages)
+        """
+    )
+
+
 def test_import_preserves_root_logging_policy():
     _run_isolated(
         """

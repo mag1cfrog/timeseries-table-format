@@ -2,7 +2,11 @@
 
 import os
 import random
+import shutil
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -50,6 +54,70 @@ def batch(ticks, symbols=None):
     )
 
 
+def test_relative_handle_stays_on_its_table_when_exporter_changes_directory(tmp_path):
+    first = tmp_path / "first"
+    first.mkdir()
+    second = tmp_path / "second" / "events"
+    other = create(str(second))
+    other.append(batch([1]))
+    other.append(batch([2]))
+    # Keep process-wide directory changes out of the test runner.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import pyarrow as pa
+import timeseries_table_format as ttf
+
+def data(tick):
+    return pa.table({"tick": [tick], "symbol": ["A"]})
+
+class Move:
+    def __arrow_c_stream__(self, requested_schema=None):
+        os.chdir("../second")
+        return data(1).__arrow_c_stream__()
+
+table = ttf.TimeSeriesTable.create(
+    table_root="events", index_column="tick", index_type="int64", index_granularity=1
+)
+table.append(data(1))
+table.delete_range(start=1, end=2, expected_version=2)
+table.replace_range(Move(), start=1, end=2, expected_version=3)
+assert os.path.samefile(table.root(), "../first/events")
+""",
+        ],
+        cwd=first,
+        check=True,
+    )
+    target = str(first / "events")
+    assert ttf.TimeSeriesTable.open(target).version() == 4
+    assert rows(target) == batch([1]).to_pydict()
+    assert ttf.TimeSeriesTable.open(str(second)).version() == 3
+    assert rows(str(second)) == batch([1, 2]).to_pydict()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires directory symlinks")
+def test_delete_uses_directory_selected_when_opened(tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    create(str(first)).append(batch([1, 2]))
+    shutil.copytree(first, second)
+    alias = tmp_path / "alias"
+    alias.symlink_to(first, target_is_directory=True)
+    handle = ttf.TimeSeriesTable.open(str(alias))
+    alias.unlink()
+    alias.symlink_to(second, target_is_directory=True)
+    handle.delete_range(start=1, end=2, expected_version=2)
+    assert Path(handle.root()).samefile(first)
+    assert ttf.TimeSeriesTable.open(str(first)).version() == 3
+    assert rows(str(first)) == batch([2]).to_pydict()
+    assert ttf.TimeSeriesTable.open(str(second)).version() == 2
+    assert rows(str(second)) == batch([1, 2]).to_pydict()
+    handle.append(batch([1]))
+    assert rows(str(first)) == batch([1, 2]).to_pydict()
+
+
 def test_replace_then_delete_one_entity(root):
     table = create(root, ["symbol"])
     table.append(batch([3, 1, 2, 2], ["A", "A", "A", "B"]), max_rows_per_row_group=1)
@@ -60,6 +128,7 @@ def test_replace_then_delete_one_entity(root):
         batch([2, 4]).to_reader(max_chunksize=1), expected_version=before, **opts
     )
     assert isinstance(report, ttf.RangeChangeReport)
+    assert type(report).__module__ == ttf.UpdateRowsReport.__module__
     assert (report.starting_version, report.committed_version, report.no_op) == (
         before,
         before + 1,
@@ -105,6 +174,10 @@ def test_reject_unsafe_inputs_and_stale_no_op(root):
         batch([10], ["B"]),
         batch([10, 20], ["A", "B"]),
         batch([10, None]),
+        batch([None]),
+        batch([None, 10], ["B", "A"]),
+        batch([10], [None]),
+        batch([10, None]).to_reader(max_chunksize=1),
     ]:
         with pytest.raises(ValueError) as failure:
             table.replace_range(data, **opts)
@@ -133,13 +206,75 @@ def test_reject_unsafe_inputs_and_stale_no_op(root):
             table.delete_range(**(opts | invalid))
     assert table.version() == 2 and rows(root) == batch([1, 11, 21]).to_pydict()
     table.delete_range(**opts)
-    for handle in [stale, table]:
-        with pytest.raises(ttf.ConflictError) as failure:
+    # A stale handle with the correct expected version must not misreport CURRENT.
+    for handle, expected, found, diagnostic in [
+        (stale, 2, 3, "CURRENT"),
+        (stale, 3, 2, "handle"),
+        (table, 2, 3, "handle"),
+    ]:
+        opts["expected_version"] = expected
+        with pytest.raises(ttf.ConflictError, match=diagnostic) as failure:
             handle.delete_range(**opts)
-        assert (failure.value.expected, failure.value.found) == (2, 3)
-        with pytest.raises(ttf.ConflictError):
+        assert (failure.value.expected, failure.value.found) == (expected, found)
+        with pytest.raises(ttf.ConflictError, match=diagnostic) as failure:
             handle.replace_range(batch([10]), **opts)
+        assert (failure.value.expected, failure.value.found) == (expected, found)
+    assert ttf.TimeSeriesTable.open(root).version() == 3
     assert rows(root) == batch([1, 21]).to_pydict()
+
+
+@pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit, GeneratorExit])
+def test_replace_preserves_exporter_cancellation(tmp_path, kind):
+    root = str(tmp_path)
+    table = create(root)
+    cancellation = kind("cancel replacement")
+
+    class Interrupted:
+        def __arrow_c_stream__(self, requested_schema=None):
+            raise cancellation
+
+    with pytest.raises(kind) as failure:
+        table.replace_range(Interrupted(), start=1, end=3, expected_version=1)
+    assert failure.value is cancellation
+    assert failure.value.args == ("cancel replacement",)
+    assert not hasattr(failure.value, "table_root")
+    assert table.version() == ttf.TimeSeriesTable.open(root).version() == 1
+
+
+def test_exporter_cannot_retarget_the_selected_entity(root):
+    table = create(root, ["symbol"])
+    original = batch([1, 1, 2, 2], ["A", "B", "A", "B"])
+    table.append(original)
+    selection: dict[str, str] = {"symbol": "A"}
+
+    class Retarget:
+        def __arrow_c_stream__(self, requested_schema=None):
+            selection["symbol"] = "B"
+            return batch([1], ["B"]).__arrow_c_stream__()
+
+    with pytest.raises(ValueError):
+        table.replace_range(
+            Retarget(), entity=selection, start=1, end=3, expected_version=2
+        )
+    assert selection["symbol"] == "B"
+    assert table.version() == ttf.TimeSeriesTable.open(root).version() == 2
+    assert rows(root) == original.to_pydict()
+
+    selection["symbol"] = "A"
+    for entity, end in [({}, 3), (selection, 1), ({"symbol": 1}, 3)]:
+        with pytest.raises(ValueError):
+            table.replace_range(
+                Retarget(), entity=entity, start=1, end=end, expected_version=2
+            )
+        assert selection["symbol"] == "A"
+
+    with pytest.raises(ttf.ConflictError) as failure:
+        table.replace_range(
+            Retarget(), entity=selection, start=1, end=3, expected_version=1
+        )
+    assert (failure.value.expected, failure.value.found) == (1, 2)
+    assert getattr(failure.value, "table_root") == root
+    assert selection["symbol"] == "A"
 
 
 def test_timestamp_ns_and_null_index(root):
@@ -182,6 +317,20 @@ def test_timestamp_ns_and_null_index(root):
     session.register_tstable("events", root)
     raw = session.sql("select tick from events order by tick nulls last")
     assert raw.column("tick").cast(pa.int64()).to_pylist() == [1, None]
+
+
+def test_first_replacement_establishes_schema_for_both_writers(tmp_path):
+    root = str(tmp_path)
+    table = create(root)
+    original = batch([1])
+    table.replace_range(original, start=1, end=3, expected_version=1)
+    incompatible = pa.table({"tick": [2], "symbol": [123]})
+    with pytest.raises(ttf.SchemaMismatchError):
+        table.append(incompatible)
+    with pytest.raises(ttf.SchemaMismatchError):
+        table.replace_range(incompatible, start=1, end=3, expected_version=2)
+    assert table.version() == ttf.TimeSeriesTable.open(root).version() == 2
+    assert rows(root) == original.to_pydict()
 
 
 def test_unsigned_and_composite_entity_on_first_write(root):

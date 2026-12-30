@@ -208,6 +208,17 @@ pub enum AppendError {
         path: String,
     },
 
+    /// The same interval was selected in more than one live segment.
+    #[snafu(display(
+        "Range correction matched {rows} rows but only {keys} distinct interval keys"
+    ))]
+    DuplicateRangeKeys {
+        /// Rows selected across all segments.
+        rows: u128,
+        /// Unique selected intervals for the target identity.
+        keys: u64,
+    },
+
     /// A keep-new input row has no usable ordered index.
     #[snafu(display("keep_new requires a non-null ordered index in column {column}"))]
     NullKeepNewIndex {

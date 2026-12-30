@@ -118,6 +118,10 @@ impl TimeSeriesTable {
             }
             tracing::Span::current().record("index_kind", index.kind.name());
 
+            let location = location
+                .resolve_root(true)
+                .await
+                .map_err(|source| CommitError::Storage { source })?;
             let log = TransactionLogStore::new(location);
             log.ensure_writable()?;
             let current_version = log

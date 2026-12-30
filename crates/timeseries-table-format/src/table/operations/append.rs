@@ -128,6 +128,10 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 struct AppendTelemetry {
+    operation: &'static str,
+    // A reader callback may start another write inside an outer append.
+    // Only the instrumented append entry point binds its own span.
+    span: tracing::Span,
     track_input_counts: bool,
     append_started: Instant,
     phase_started: Instant,
@@ -141,6 +145,13 @@ struct AppendTelemetry {
 }
 
 impl AppendTelemetry {
+    fn for_operation(operation: &'static str) -> Self {
+        Self {
+            operation,
+            ..Self::for_current_subscriber()
+        }
+    }
+
     fn for_current_subscriber() -> Self {
         let tracing_enabled = tracing::enabled!(
             target: "timeseries_table_format::table::append",
@@ -163,6 +174,8 @@ impl AppendTelemetry {
     fn new(track_input_counts: bool) -> Self {
         let now = Instant::now();
         Self {
+            operation: "append",
+            span: tracing::Span::none(),
             track_input_counts,
             append_started: now,
             phase_started: now,
@@ -185,10 +198,11 @@ impl AppendTelemetry {
         tracing::debug!(
             name: "table.append",
             target: "timeseries_table_format::table::append",
+            operation = self.operation,
             phase = self.phase,
             duration_ms = elapsed_ms(self.phase_started),
             outcome = "succeeded",
-            "Completed append phase"
+            "Completed write phase"
         );
         self.last_completed_phase = Some(self.phase);
     }
@@ -232,7 +246,7 @@ impl AppendTelemetry {
         let phase_duration_ms = self
             .failed_phase_duration_ms
             .unwrap_or_else(|| elapsed_ms(self.phase_started));
-        let span = tracing::Span::current();
+        let span = &self.span;
         span.record("outcome", outcome);
         span.record("failed_phase", self.phase);
         span.record("last_completed_phase", last_completed_phase);
@@ -253,6 +267,7 @@ impl AppendTelemetry {
         tracing::debug!(
             name: "table.append",
             target: "timeseries_table_format::table::append",
+            operation = self.operation,
             phase = self.phase,
             last_completed_phase,
             duration_ms = phase_duration_ms,
@@ -263,12 +278,12 @@ impl AppendTelemetry {
             cleanup_outcome,
             retained_path,
             outcome,
-            "Append phase failed"
+            "Write phase failed"
         );
     }
 
     fn record_result<T>(&self, result: &Result<T, AppendError>) {
-        let span = tracing::Span::current();
+        let span = &self.span;
         span.record("batches_consumed", self.batches_consumed);
         span.record("rows_consumed", self.rows_consumed);
         if let Err(error) = result {
@@ -448,7 +463,9 @@ impl PendingAppendSegment {
             storage::layout::APPEND_DATA_DIR,
             Uuid::new_v4()
         );
-        tracing::Span::current().record("segment_path", relative_path.as_str());
+        telemetry
+            .span
+            .record("segment_path", relative_path.as_str());
         let mut data_guard = storage::FileCleanupGuard::new_disarmed(
             table.location().as_ref(),
             Path::new(&relative_path),
@@ -948,7 +965,7 @@ impl TimeSeriesTable {
         let meta_report = &prepared.report;
         let row_count = meta_report.row_count;
         let file_size_bytes = meta_report.file_size_bytes;
-        let span = tracing::Span::current();
+        let span = telemetry.span.clone();
         span.record("row_count", row_count);
         span.record("file_size_bytes", file_size_bytes);
 
@@ -962,7 +979,7 @@ impl TimeSeriesTable {
         // 2) Schema behavior (return maybe_updated_meta, but do NOT build actions yet).
         //
         // - logical_schema == None && version == 1:
-        //     first append after create(): adopt this segment's schema.
+        //     first write after create(): adopt this segment's schema.
         // - logical_schema == None && version != 1:
         //     table is in a bad state for v0.1: return an error.
         // - logical_schema == Some(..): enforce no schema evolution by field name.
@@ -1145,6 +1162,10 @@ impl TimeSeriesTable {
                     snapshot: new_snap_cov_bytes,
                 },
                 telemetry,
+                |source| AppendError::CommitAmbiguous {
+                    segment_path: relative_path.to_owned(),
+                    source: Box::new(source),
+                },
             )
             .await?;
 
@@ -1191,11 +1212,15 @@ impl TimeSeriesTable {
         })
     }
 
-    async fn publish_changes(
+    // On an uncertain commit the log has already disarmed the artifact
+    // guards. Let the caller describe what it preserved, even for deletions
+    // with no new Parquet file.
+    async fn publish_changes<E: From<AppendError>>(
         &mut self,
         changes: SegmentChanges<'_>,
         telemetry: &mut AppendTelemetry,
-    ) -> Result<u64, AppendError> {
+        ambiguous: impl FnOnce(crate::transaction_log::CommitError) -> E,
+    ) -> Result<u64, E> {
         let SegmentChanges {
             next_version,
             operation,
@@ -1223,10 +1248,9 @@ impl TimeSeriesTable {
         let mut created_sidecars = Vec::new();
         let mut sidecar_guards = Vec::<storage::FileCleanupGuard>::new();
         for (path, bytes) in replacements.sidecars {
-            let mut guard = storage::FileCleanupGuard::new_disarmed(
-                self.location().as_ref(),
-                Path::new(&path),
-            )?;
+            let mut guard =
+                storage::FileCleanupGuard::new_disarmed(self.location().as_ref(), Path::new(&path))
+                    .map_err(AppendError::from)?;
             if let Err(source) =
                 write_coverage_sidecar_new_bytes(self.location(), Path::new(&path), &bytes).await
             {
@@ -1241,7 +1265,7 @@ impl TimeSeriesTable {
                 for guard in &mut sidecar_guards {
                     guard.disarm();
                 }
-                return Err(error);
+                return Err(error.into());
             }
             guard.arm();
             sidecar_guards.push(guard);
@@ -1302,15 +1326,7 @@ impl TimeSeriesTable {
             .await
         {
             Ok(version) => version,
-            Err(source) if source.may_have_committed() => {
-                let Some((segment, _)) = addition else {
-                    return Err(source.into());
-                };
-                return Err(AppendError::CommitAmbiguous {
-                    segment_path: segment.path,
-                    source: Box::new(source),
-                });
-            }
+            Err(source) if source.may_have_committed() => return Err(ambiguous(source)),
             Err(source) => {
                 let error = AppendError::from(source);
                 let cleanup_started = Instant::now();
@@ -1321,7 +1337,7 @@ impl TimeSeriesTable {
                 for guard in &mut sidecar_guards {
                     guard.disarm();
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
         telemetry.complete_phase();
@@ -1571,7 +1587,10 @@ impl TimeSeriesTable {
     where
         S: IntoRecordBatchReader<SourceKind>,
     {
-        let telemetry = AppendTelemetry::for_current_subscriber();
+        let telemetry = AppendTelemetry {
+            span: crate::operation_span("table.append"),
+            ..AppendTelemetry::for_current_subscriber()
+        };
         let preparation = (|| {
             self.check_append_support()?;
 
@@ -1579,7 +1598,7 @@ impl TimeSeriesTable {
             crate::transaction_log::log_store::validate_commit_metadata_size(&commit_metadata)
                 .map_err(AppendError::from)?;
             let writer_settings = AppendWriterOptions::from_source(&source).validate()?;
-            let span = tracing::Span::current();
+            let span = &telemetry.span;
             span.record("compression", writer_settings.compression.as_str());
             span.record(
                 "max_rows_per_row_group",
@@ -1611,7 +1630,7 @@ impl TimeSeriesTable {
             AppendWriter::new(self, reader.schema(), options, existing_rows, telemetry)
                 .context(crate::table::error::AppendSnafu)?;
         let append_result = async {
-            writer.write_reader(reader).await?;
+            writer.write_reader(reader, |_, _| Ok(())).await?;
             let report = writer.commit_inner(commit_retries, commit_metadata).await?;
             if report.appended_segment.is_none() && report.rows_skipped == 0 {
                 return Err(AppendError::EmptyInput);

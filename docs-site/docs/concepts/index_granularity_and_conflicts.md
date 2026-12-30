@@ -26,8 +26,8 @@ written `[start, end)`, except that the final interval includes the index domain
 Timestamp intervals accept `ns`, `us`, `ms`, `s`, `m`, `h`, and `d`.
 Choose a bucket at least as wide as one tick of the index column. For example,
 a `timestamp[us]` column accepts `1us` and `1000ns` and rejects `1ns`.
-The table checks the width at creation if you supply a schema, or when the first
-append establishes the schema.
+The table checks the width at creation if you supply a schema. Otherwise it checks
+the width when `append` or `replace_range` first establishes the schema.
 
 Granularity does not resample, aggregate, sort, or repair input data. Parquet rows do not need to
 be sorted before append.

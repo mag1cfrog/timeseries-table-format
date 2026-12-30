@@ -28,8 +28,8 @@ DataFusion SQL. Query results are returned as `pyarrow.Table` objects.
 
 The current release does not support column dropping/renaming, automatic schema merging, row insertion/deletion through updates, or general merges.
 
-`add_columns` adds new nullable top-level fields after the first successful append establishes
-the schema. Historical rows read as null without rewriting data; later appends may omit nullable
+`add_columns` adds new nullable top-level fields once the table has a schema. Either `append` or
+`replace_range` can establish it. Historical rows read as null. Later appends may omit nullable
 payload fields while retaining all keys and matching the types/nullability of provided fields.
 Re-register with `Session.register_tstable` to query newly added columns. See the
 [guide and runnable example](https://mag1cfrog.github.io/timeseries-table-format/guides/add_nullable_columns/).

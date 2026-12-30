@@ -120,7 +120,8 @@ impl TimeSeriesTable {
                 plan.removed.push(old.path.clone());
             } else {
                 let count = self
-                    .mask_rows(old, &mut plan, |identity, _, id| {
+                    .mask_rows(old, &mut plan, |identity, key| {
+                        let Some((_, id)) = key else { return Ok(false) };
                         let keys = match &coverage {
                             IncomingCoverage::Global(keys) => Some(*keys),
                             IncomingCoverage::ByEntity(keys) => {
@@ -184,8 +185,7 @@ impl TimeSeriesTable {
         plan: &mut ReplacementPlan,
         mut remove: impl FnMut(
             Option<&EntityIdentity>,
-            &crate::IndexValue,
-            u64,
+            Option<(&crate::IndexValue, u64)>,
         ) -> Result<bool, AppendError>,
     ) -> Result<u64, AppendError> {
         let index = self.index_spec();
@@ -246,9 +246,7 @@ impl TimeSeriesTable {
                 } else {
                     Some(entity_identity_at(&entities, row, &old.path)?)
                 };
-                if let (Some(value), Some(id)) = (&value, interval)
-                    && remove(identity.as_ref(), value, id)?
-                {
+                if remove(identity.as_ref(), value.as_ref().zip(interval))? {
                     deleted.insert(physical_row);
                     matches += 1;
                     continue;

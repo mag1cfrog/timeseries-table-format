@@ -50,15 +50,15 @@ never converted into each other.
 See [Ordered indexes, granularity, and conflicts](concepts/index_granularity_and_conflicts.md)
 for the complete index rules.
 
-## `SchemaMismatchError` during append
+## `SchemaMismatchError` during append or range replacement
 
-The first successful append adopts the table's canonical schema when one is not
-already registered. Later appends must match its field names and nullability;
-types must match except for the documented
+If the table has no schema, the first successful `append` or `replace_range`
+establishes it. Later inputs must match its field names and nullability.
+Types must match except for the documented
 [lossless widenings](reference/timeseries_table.md#append-arrow-data). Compare
 the new source with an accepted segment and correct its schema before retrying.
 
-The rejected append is not committed. Avoid casting data automatically unless
+The rejected write leaves the table unchanged. Avoid casting data automatically unless
 the conversion is part of the intended table schema.
 
 ## A table root no longer opens

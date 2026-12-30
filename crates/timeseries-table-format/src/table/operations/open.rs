@@ -39,6 +39,8 @@ pub enum OpenTableError {
 
 impl TimeSeriesTable {
     /// Open an existing time-series table at the given location.
+    /// Local handles keep the absolute directory resolved at open, including
+    /// when a symlink used to open the table is later redirected.
     pub async fn open(location: TableLocation) -> Result<Self, TableError> {
         Self::open_selected(location, None).await
     }
@@ -76,21 +78,30 @@ impl TimeSeriesTable {
     ) -> Result<Self, TableError> {
         let result: Result<Self, TableError> = async {
             let span = tracing::Span::current();
-            let log = if let Some(version) = requested {
+            if let Some(version) = requested {
                 span.record("table_version", version);
                 if version == 0 {
                     return Err(OpenTableError::InvalidVersion).context(OpenSnafu);
                 }
-                let location = location
-                    .resolve_snapshot_root()
-                    .await
-                    .map_err(|source| OpenTableError::from(CommitError::Storage { source }))
-                    .context(OpenSnafu)?;
-                let log = TransactionLogStore::new(location);
+            }
+            let location = location
+                .resolve_root(false)
+                .await
+                .map_err(|source| {
+                    if requested.is_none()
+                        && matches!(source, crate::storage::StorageError::NotFound { .. })
+                    {
+                        span.record("table_version", 0_u64);
+                        OpenTableError::EmptyTable
+                    } else {
+                        OpenTableError::from(CommitError::Storage { source })
+                    }
+                })
+                .context(OpenSnafu)?;
+            let log = TransactionLogStore::new(location);
+            if let Some(version) = requested {
                 Self::ensure_version_retained(&log, version).await?;
-                log
             } else {
-                let log = TransactionLogStore::new(location);
                 // Probe CURRENT before any checkpoint paths. The CLI distinguishes
                 // an empty root from an inaccessible table using this read.
                 let current = log
@@ -102,8 +113,7 @@ impl TimeSeriesTable {
                 if current == 0 {
                     return Err(OpenTableError::EmptyTable).context(OpenSnafu);
                 }
-                log
-            };
+            }
 
             // Replay reads CURRENT after the checkpoint pointer so a concurrent
             // publisher cannot make a valid checkpoint appear too new.

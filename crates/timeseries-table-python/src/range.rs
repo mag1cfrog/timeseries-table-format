@@ -1,15 +1,14 @@
 //! Conversions for destructive, strictly scoped index operations.
-use arrow_array::RecordBatchReader;
 use chrono::DateTime;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Schema};
 use pyo3::{
     exceptions::{PyTypeError, PyValueError},
     prelude::*,
     types::{PyBool, PyDateTime, PyDict, PyInt, PyString},
 };
-use timeseries_table_format::{IndexKind, IndexValue, TimeSeriesTable, coverage::EntityValue};
+use timeseries_table_format::{IndexKind, IndexValue, coverage::EntityValue};
 
-#[pyclass(frozen, get_all)]
+#[pyclass(frozen, get_all, module = "_native")]
 pub(crate) struct RangeChangeReport {
     starting_version: u64,
     committed_version: u64,
@@ -106,13 +105,12 @@ pub(crate) fn bound(
     }
 }
 
-// Use the input schema only for first writes, before schema adoption.
-pub(crate) fn entity<'a>(
-    table: &TimeSeriesTable,
+// Freeze the selection before calling user datetime methods or Arrow
+// exporters. Both can run Python code that mutates the caller's dict.
+pub(crate) fn capture_entity<'a, 'py>(
     columns: &'a [String],
-    entity: Option<&Bound<'_, PyAny>>,
-    source: Option<&impl RecordBatchReader>,
-) -> PyResult<Vec<(&'a str, EntityValue)>> {
+    entity: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Vec<(&'a str, Bound<'py, PyAny>)>> {
     let Some(entity) = entity else {
         if columns.is_empty() {
             return Ok(vec![]);
@@ -121,45 +119,54 @@ pub(crate) fn entity<'a>(
             "entity must specify all columns {columns:?}"
         )));
     };
-    let entity = entity.cast::<PyDict>()?;
+    let entity = entity.cast::<PyDict>()?.copy()?;
     if columns.is_empty() || entity.len() != columns.len() {
         return Err(PyValueError::new_err(format!(
             "entity must specify exactly {columns:?}, or be omitted on a table without entity columns"
         )));
     }
-    let meta = &table.state().table_meta;
-    let schema = if meta.logical_schema().is_some() {
-        Some(
-            meta.arrow_schema_ref()
-                .map_err(|e| PyValueError::new_err(e.to_string()))?,
-        )
-    } else {
-        source.map(RecordBatchReader::schema)
-    };
     columns
         .iter()
         .map(|name| {
             let value = entity
                 .get_item(name)?
                 .ok_or_else(|| PyValueError::new_err(format!("entity is missing {name:?}")))?;
+            if !value.is_instance_of::<PyString>() {
+                require_integer(&value, name)?;
+            }
+            Ok((name.as_str(), value))
+        })
+        .collect()
+}
+
+// The first write gets its integer widths from the incoming Arrow schema.
+pub(crate) fn typed_entity<'a>(
+    components: Vec<(&'a str, Bound<'_, PyAny>)>,
+    schema: Option<&Schema>,
+) -> PyResult<Vec<(&'a str, EntityValue)>> {
+    components
+        .into_iter()
+        .map(|(name, value)| {
             let data_type = schema
-                .as_ref()
                 .and_then(|s| s.field_with_name(name).ok())
                 .map(|f| f.data_type());
-            let component = if value.is_instance_of::<PyString>() {
-                EntityValue::Utf8(value.extract()?)
-            } else {
-                require_integer(&value, name)?;
-                match data_type {
-                    Some(DataType::Int32) => EntityValue::Int32(value.extract()?),
-                    Some(DataType::UInt64) => EntityValue::UInt64(value.extract()?),
-                    None if value.extract::<i64>().is_err() => {
-                        EntityValue::UInt64(value.extract()?)
-                    }
-                    _ => EntityValue::Int64(value.extract()?),
+            let component = match (data_type, value.is_instance_of::<PyString>()) {
+                (Some(DataType::Utf8 | DataType::LargeUtf8) | None, true) => {
+                    EntityValue::Utf8(value.extract()?)
+                }
+                (Some(DataType::Int32), false) => EntityValue::Int32(value.extract()?),
+                (Some(DataType::UInt64), false) => EntityValue::UInt64(value.extract()?),
+                (None, false) if value.extract::<i64>().is_err() => {
+                    EntityValue::UInt64(value.extract()?)
+                }
+                (Some(DataType::Int64) | None, false) => EntityValue::Int64(value.extract()?),
+                (Some(expected), _) => {
+                    return Err(PyValueError::new_err(format!(
+                        "entity column {name:?} requires a value of type {expected}"
+                    )));
                 }
             };
-            Ok((name.as_str(), component))
+            Ok((name, component))
         })
         .collect()
 }

@@ -1,8 +1,8 @@
 //! Strict, single-commit corrections to a half-open range of one identity.
 use std::{collections::BTreeMap, path::Path};
 
-use arrow::array::RecordBatchReader;
-use snafu::{Backtrace, ResultExt, Snafu};
+use arrow::array::{RecordBatch, RecordBatchReader};
+use snafu::{ResultExt, Snafu};
 
 use super::{
     AppendError, AppendTelemetry, AppendWriter, AppendWriterOptions, Coverage,
@@ -52,6 +52,14 @@ pub enum RangeChangeError {
     #[snafu(display("Range expected_version must be greater than zero"))]
     ZeroVersion,
 
+    /// The handle does not select the snapshot the caller intended to change.
+    #[snafu(display("Range snapshot mismatch: expected version {expected}, handle is {found}"))]
+    SnapshotMismatch {
+        /// Version supplied by the caller.
+        expected: u64,
+        /// Version of this handle, independent of the published version.
+        found: u64,
+    },
     /// Invalid or mismatched ordered-index bounds.
     #[snafu(context(false), display("Invalid correction range: {source}"))]
     Bounds {
@@ -75,6 +83,17 @@ pub enum RangeChangeError {
         #[snafu(backtrace)]
         source: CommitError,
     },
+    /// Publication may have succeeded. Reopen and check history before retrying.
+    #[snafu(display(
+        "Range commit outcome is ambiguous. Reopen and reconcile before retrying. {source}"
+    ))]
+    CommitAmbiguous {
+        /// Preserved replacement file, or None for a deletion.
+        segment_path: Option<String>,
+        /// The transaction log could not establish the final outcome.
+        #[snafu(backtrace)]
+        source: CommitError,
+    },
     /// A shared segment writer, coverage check or transaction failed.
     #[snafu(context(false), display("Range write failed: {source}"))]
     Write {
@@ -82,6 +101,23 @@ pub enum RangeChangeError {
         #[snafu(source(from(AppendError, Box::new)), backtrace)]
         source: Box<AppendError>,
     },
+}
+
+// Reject null keys before Parquet metadata inference. A file or entity
+// with no observed index would otherwise report a different staging error.
+fn validate_non_null_keys(
+    index: &crate::IndexSpec,
+    batch: &RecordBatch,
+) -> Result<(), AppendError> {
+    for name in std::iter::once(&index.column).chain(&index.entity_columns) {
+        if batch
+            .column_by_name(name)
+            .is_some_and(|column| column.null_count() != 0)
+        {
+            return Err(AppendError::ReplacementOutsideRange);
+        }
+    }
+    Ok(())
 }
 
 struct Scope {
@@ -111,90 +147,125 @@ impl Scope {
         }
     }
 
+    fn overlaps(&self, old: &SegmentMeta) -> Result<bool, AppendError> {
+        let invalid = |source| IndexIntervalMappingError::IndexValue { source };
+        Ok(
+            !old.index_max.compare(&self.start).map_err(invalid)?.is_lt()
+                && old.index_min.compare(&self.end).map_err(invalid)?.is_lt(),
+        )
+    }
+
+    async fn segment_keys(
+        &self,
+        table: &TimeSeriesTable,
+        old: &SegmentMeta,
+    ) -> Result<Option<Coverage>, AppendError> {
+        let path = old
+            .coverage_path
+            .as_deref()
+            .ok_or_else(|| AppendError::missing_segment_coverage_path(old.path.clone()))?;
+        let read_error = |source| {
+            AppendError::segment_coverage_read_failed(old.path.clone(), path.to_owned(), source)
+        };
+        let source = CoverageSource::Segment(old);
+        let path = Path::new(path);
+        match &self.identity {
+            None => table
+                .read_global_coverage(path, source)
+                .await
+                .map(Some)
+                .map_err(read_error),
+            Some(id) => Ok(table
+                .read_entity_coverage(path, source)
+                .await
+                .map_err(read_error)?
+                .into_identity(id)),
+        }
+    }
+
     async fn plan(self, table: &TimeSeriesTable) -> Result<Removal, AppendError> {
         ensure_existing_segments_have_coverage(&table.state)?;
         let mut plan = ReplacementPlan::default();
         let mut removed = RoaringTreemap::new();
+        let mut matched_rows = 0_u128;
         // A raw timestamp bound can extend beyond the representable bucket
         // domain. In that case keep the raw comparisons and skip this pruning.
         let buckets = index_interval_id_range(&table.index.kind, &self.start, &self.end).ok();
+        let mut null_index_survives = false;
         for old in table.state.segments.values() {
-            let invalid = |source| IndexIntervalMappingError::IndexValue { source };
-            if old.index_max.compare(&self.start).map_err(invalid)?.is_lt()
-                || !old.index_min.compare(&self.end).map_err(invalid)?.is_lt()
-                || !self.may_contain_entity(&old.entity_layout)
-            {
+            if !self.may_contain_entity(&old.entity_layout) || !self.overlaps(old)? {
                 continue;
             }
-
-            let path = old
-                .coverage_path
-                .as_deref()
-                .ok_or_else(|| AppendError::missing_segment_coverage_path(old.path.clone()))?;
-            let read_error = |source| {
-                AppendError::segment_coverage_read_failed(old.path.clone(), path.to_owned(), source)
+            let Some(keys) = self.segment_keys(table, old).await? else {
+                continue;
             };
-            let keys = match &self.identity {
-                None => table
-                    .read_global_coverage(Path::new(path), CoverageSource::Segment(old))
-                    .await
-                    .map_err(read_error)?,
-                Some(identity) => {
-                    let coverage = table
-                        .read_entity_coverage(Path::new(path), CoverageSource::Segment(old))
-                        .await
-                        .map_err(read_error)?;
-                    let Some(keys) = coverage.into_identity(identity) else {
-                        continue;
-                    };
-                    keys
-                }
-            };
-            if keys.is_empty()
-                || buckets
-                    .as_ref()
-                    .is_some_and(|range| keys.covered_cardinality(range) == 0)
+            if keys.is_empty() {
+                null_index_survives = true;
+                continue;
+            }
+            if buckets
+                .as_ref()
+                .is_some_and(|range| keys.covered_cardinality(range) == 0)
             {
                 continue;
             }
             let mismatch = || AppendError::ReplacementKeysMismatch {
                 path: old.path.clone(),
             };
-            if keys.cardinality() > old.row_count {
+            let key_count = keys.cardinality();
+            if key_count > old.row_count {
                 return Err(mismatch());
             }
             // A complete file can be retired without decoding its rows. A
             // nullable index can leave unaddressed rows even in a single entity.
-            if keys.cardinality() == old.row_count
+            if key_count == old.row_count
                 && self.contains(&old.index_min)?
                 && self.contains(&old.index_max)?
             {
                 table.validate_full_replacement(old).await?;
-                if removed.intersection_len(keys.present()) != 0 {
-                    return Err(mismatch());
-                }
-                removed |= keys.into_treemap();
+                // Borrow the right operand. The owned union and a per-file
+                // intersection both rescan every accumulated partition.
+                removed |= keys.present();
+                matched_rows += u128::from(old.row_count);
                 plan.removed.push(old.path.clone());
                 continue;
             }
             // Boundaries may split an interval. Compare raw values and subtract
             // only the exact interval IDs of the visible rows that matched.
-            table
-                .mask_rows(old, &mut plan, |identity, value, id| {
-                    if identity != self.identity.as_ref() || !self.contains(value)? {
+            let matches = table
+                .mask_rows(old, &mut plan, |identity, key| {
+                    if identity != self.identity.as_ref() {
                         return Ok(false);
                     }
-                    if !keys.present().contains(id) || !removed.insert(id) {
+                    let Some((value, id)) = key else {
+                        null_index_survives = true;
+                        return Ok(false);
+                    };
+                    if !self.contains(value)? {
+                        return Ok(false);
+                    }
+                    if !keys.present().contains(id) {
                         return Err(mismatch());
                     }
+                    removed.insert(id);
                     Ok(true)
                 })
                 .await?;
+            matched_rows += u128::from(matches);
+        }
+        // Each selected row must contribute exactly one distinct interval.
+        let distinct = removed.len();
+        if matched_rows != u128::from(distinct) {
+            return Err(AppendError::DuplicateRangeKeys {
+                rows: matched_rows,
+                keys: distinct,
+            });
         }
         Ok(Removal {
             scope: self,
             plan,
             removed: Coverage::from_treemap(removed),
+            null_index_survives,
         })
     }
 }
@@ -203,6 +274,7 @@ pub(super) struct Removal {
     scope: Scope,
     pub(super) plan: ReplacementPlan,
     removed: Coverage,
+    null_index_survives: bool,
 }
 
 impl Removal {
@@ -253,12 +325,43 @@ impl Removal {
         Ok(())
     }
 
+    // Empty coverage and an absent identity are distinct on disk. Once the
+    // last indexed row goes away, an earlier correction may have left only
+    // nulls in a segment outside this range. Use its layout or verified keys.
+    async fn has_unindexed_rows(&self, table: &TimeSeriesTable) -> Result<bool, AppendError> {
+        if self.null_index_survives {
+            return Ok(true);
+        }
+        if let Some(schema) = table.state.table_meta.logical_schema()
+            && schema
+                .columns()
+                .iter()
+                .any(|field| field.name == table.index.column && !field.nullable)
+        {
+            return Ok(false);
+        }
+        for old in table.state.segments.values() {
+            if !self.scope.may_contain_entity(&old.entity_layout) || self.scope.overlaps(old)? {
+                continue;
+            }
+            if matches!(old.entity_layout, SegmentEntityLayout::Single(_))
+                || self.scope.segment_keys(table, old).await?.is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn snapshot_after_delete(&self, table: &TimeSeriesTable) -> Result<Vec<u8>, AppendError> {
-        let bytes = if self.scope.identity.is_some() {
+        let bytes = if let Some(id) = &self.scope.identity {
             let mut keys = table
                 .load_entity_coverage_with_recovery::<AppendError>()
                 .await?;
             self.subtract_entity(&mut keys)?;
+            if keys.get(id).is_none() && self.has_unindexed_rows(table).await? {
+                keys.union_coverage(id.clone(), Coverage::empty());
+            }
             entity_coverage_to_bytes(&keys)
         } else {
             let mut keys = table
@@ -284,12 +387,10 @@ impl TimeSeriesTable {
         }
         self.check_append_support()?;
         if self.state.version != expected {
-            return Err(CommitError::Conflict {
+            return Err(RangeChangeError::SnapshotMismatch {
                 expected,
                 found: self.state.version,
-                backtrace: Backtrace::capture(),
-            }
-            .into());
+            });
         }
         validate_index_range(&self.index.kind, &start, &end)?;
         let identity = if entity.is_empty() && self.index.entity_columns.is_empty() {
@@ -312,6 +413,8 @@ impl TimeSeriesTable {
     /// entity. Pass `&[]` for a table without entity columns. Null indexes stay.
     /// Both this handle and the published table must match `expected_version`.
     /// A deletion with no matches checks the version and creates no commit.
+    /// On [uncertain publication](RangeChangeError::CommitAmbiguous), reopen
+    /// and check history before retrying.
     pub async fn delete_range(
         &mut self,
         entity: &[(&str, EntityValue)],
@@ -331,6 +434,8 @@ impl TimeSeriesTable {
                 let snapshot = self
                     .read_append_snapshot(removal.snapshot_after_delete(self))
                     .await?;
+                let mut telemetry = AppendTelemetry::for_operation("delete_range");
+                telemetry.start_phase("sidecar_write");
                 self.publish_changes(
                     SegmentChanges {
                         next_version: checked_next_version(expected_version)?,
@@ -341,7 +446,11 @@ impl TimeSeriesTable {
                         commit_metadata: BTreeMap::new(),
                         snapshot,
                     },
-                    &mut AppendTelemetry::for_current_subscriber(),
+                    &mut telemetry,
+                    |source| RangeChangeError::CommitAmbiguous {
+                        segment_path: None,
+                        source,
+                    },
                 )
                 .await?
             };
@@ -383,15 +492,18 @@ impl TimeSeriesTable {
             let metadata = source.take_commit_metadata();
             validate_commit_metadata_size(&metadata)?;
             let options = AppendWriterOptions::from_source(&source).validate()?;
-            let reader = source.into_record_batch_reader()?;
+            let reader = match source.into_record_batch_reader() {
+                Err(AppendError::EmptyInput) => return Err(RangeChangeError::EmptyReplacement),
+                other => other?,
+            };
             let mut writer = AppendWriter::new(
                 self,
                 reader.schema(),
                 options,
                 ExistingRowPolicy::Reject,
-                AppendTelemetry::for_current_subscriber(),
+                AppendTelemetry::for_operation("replace_range"),
             )?;
-            if let Err(error) = writer.write_reader(reader).await {
+            if let Err(error) = writer.write_reader(reader, validate_non_null_keys).await {
                 return Err(writer.discard(error).await.into());
             }
             let (pending, mut telemetry) = writer
@@ -409,7 +521,15 @@ impl TimeSeriesTable {
                 .await
             {
                 Ok(report) => report,
-                Err(error @ AppendError::CommitAmbiguous { .. }) => return Err(error.into()),
+                Err(AppendError::CommitAmbiguous {
+                    segment_path,
+                    source,
+                }) => {
+                    return Err(RangeChangeError::CommitAmbiguous {
+                        segment_path: Some(segment_path),
+                        source: *source,
+                    });
+                }
                 Err(error) => {
                     return Err(finished.rollback(self, error, &mut telemetry).await.into());
                 }

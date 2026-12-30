@@ -244,6 +244,9 @@ pub(crate) fn table_error_to_py(
 
     if let TableError::RangeChange { source } = &err {
         let invalid_input = match source.as_ref() {
+            RangeChangeError::SnapshotMismatch { expected, found } => {
+                return new_conflict_py_error(py, msg, *expected, *found);
+            }
             RangeChangeError::ZeroVersion
             | RangeChangeError::Bounds { .. }
             | RangeChangeError::Entity { .. }

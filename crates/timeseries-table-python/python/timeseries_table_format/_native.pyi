@@ -1,9 +1,11 @@
 from collections.abc import Sequence
 from datetime import datetime
 from types import ModuleType
-from typing import Literal, Protocol, overload
+from typing import Literal, Protocol, TypeVar, overload
 
 import pyarrow
+
+_EntityValue = TypeVar("_EntityValue", bound=str | int)
 
 class _ArrowStreamExportable(Protocol):
     def __arrow_c_stream__(
@@ -504,7 +506,7 @@ class TimeSeriesTable:
 
         Notes
         -----
-        The table's canonical schema is typically adopted on the first successful append.
+        The first successful `append` or `replace_range` establishes the canonical schema.
         """
         ...
 
@@ -638,7 +640,7 @@ class TimeSeriesTable:
         start: int | datetime | pyarrow.TimestampScalar,
         end: int | datetime | pyarrow.TimestampScalar,
         expected_version: int,
-        entity: dict[str, str | int] | None = None,
+        entity: dict[str, _EntityValue] | None = None,
     ) -> RangeChangeReport:
         """Remove visible rows in [start, end) for one complete entity.
 
@@ -657,12 +659,13 @@ class TimeSeriesTable:
         start: int | datetime | pyarrow.TimestampScalar,
         end: int | datetime | pyarrow.TimestampScalar,
         expected_version: int,
-        entity: dict[str, str | int] | None = None,
+        entity: dict[str, _EntityValue] | None = None,
     ) -> RangeChangeReport:
         """Replace the entire [start, end) range in one version-checked commit.
 
         Bounds and entity follow delete_range. All input rows must belong to the
         range. Omitted rows disappear. Empty input and null indexes are rejected.
+        A conflict can occur after export. Use a fresh stream for each attempt.
         """
         ...
 
@@ -700,8 +703,8 @@ class TimeSeriesTable:
         `columns` describes only the new fields and must not contain schema-level
         metadata. Names, order, types, nullability, and field metadata (including
         supported nested fields) are preserved. Metadata keys and values must be
-        valid UTF-8. The table must already have a canonical schema, normally
-        established by its first successful append.
+        valid UTF-8. The table must already have a canonical schema, which either
+        `append` or `replace_range` can establish.
 
         Historical rows read as null without rewriting data or coverage. Later appends
         may omit nullable payload fields; all keys and the types/nullability of supplied
@@ -813,7 +816,7 @@ class TimeSeriesTable:
         ...
 
     def root(self) -> str:
-        """Return the table root path."""
+        """Return the absolute local directory resolved at create or open, or the S3 URI."""
         ...
 
     def version(self) -> int:

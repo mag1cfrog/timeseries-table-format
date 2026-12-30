@@ -4,7 +4,7 @@ use std::{num::NonZeroU64, sync::Arc};
 
 use arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use futures::TryStreamExt;
-use timeseries_table_format::{prelude::*, transaction_log::CommitError};
+use timeseries_table_format::{prelude::*, storage::StorageLocation, transaction_log::CommitError};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -37,17 +37,18 @@ async fn compete(location: TableLocation) -> TestResult {
     while let Some(next) = cause.source() {
         cause = next;
     }
-    assert!(
-        matches!(
-            cause.downcast_ref::<CommitError>(),
-            Some(CommitError::Conflict {
-                expected: 2,
-                found: 3,
-                ..
-            })
-        ),
-        "{loser:?}"
-    );
+    // A local writer can find the publication lock occupied before
+    // CURRENT advances. S3 resolves the race with a conditional update.
+    match cause.downcast_ref::<CommitError>() {
+        Some(CommitError::Conflict {
+            expected: 2,
+            found: 3,
+            ..
+        }) => {}
+        Some(CommitError::CommitInProgress { .. })
+            if matches!(location.storage(), StorageLocation::Local(_)) => {}
+        _ => return Err(loser.into()),
+    }
     let mut fresh = TimeSeriesTable::open(location.clone()).await?;
     assert_eq!(fresh.state().version, 3);
     assert_eq!(
